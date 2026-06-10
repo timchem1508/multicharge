@@ -31,7 +31,8 @@ module test_pbc
 
    public :: collect_pbc
 
-   real(wp), parameter :: thr = 1000 * epsilon(1.0_wp)
+   real(wp), parameter :: thr = 100 * epsilon(1.0_wp)
+   real(wp), parameter :: thr1 = 1e5 * epsilon(1.0_wp)
    real(wp), parameter :: thr2 = 10 * sqrt(epsilon(1.0_wp))
 
    integer, parameter :: znoh_num(3) = [30, 8, 1]
@@ -117,14 +118,14 @@ subroutine test_eeqbc_response_znoh(error)
       & periodic=[.true., .true., .true.])
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_dadr(error, mol, model)
+   call test_dadr(error, mol, model, thr_in=3*thr2)
    if (allocated(error)) return
-   call test_dadL(error, mol, model)
+   call test_dadL(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
-   call test_numdqdr(error, mol, model)
+   call test_numdqdr(error, mol, model, thr_in=thr2)
 end subroutine test_eeqbc_response_znoh
 
-subroutine gen_test(error, mol, model, qref, eref)
+subroutine gen_test(error, mol, model, qref, eref, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -141,10 +142,17 @@ subroutine gen_test(error, mol, model, qref, eref)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    real(wp), parameter :: cutoff = 25.0_wp
    real(wp), allocatable :: cn(:), qloc(:), trans(:, :)
    real(wp), allocatable :: energy(:)
    real(wp), allocatable :: qvec(:)
+   real(wp) :: thr_
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
@@ -166,7 +174,7 @@ subroutine gen_test(error, mol, model, qref, eref)
    if (allocated(error)) return
 
    if (present(qref)) then
-      if (any(abs(qvec - qref) > thr)) then
+      if (any(abs(qvec - qref) > thr_)) then
          call test_failed(error, "Partial charges do not match")
          print"(a)", "Charges:"
          print"(3es21.14)", qvec
@@ -179,7 +187,7 @@ subroutine gen_test(error, mol, model, qref, eref)
    if (allocated(error)) return
 
    if (present(eref)) then
-      if (any(abs(energy - eref) > thr)) then
+      if (any(abs(energy - eref) > thr_)) then
          call test_failed(error, "Energies do not match")
          print"(a)", "Energy:"
          print"(3es21.14)", energy
@@ -192,7 +200,7 @@ subroutine gen_test(error, mol, model, qref, eref)
 
 end subroutine gen_test
 
-subroutine test_numgrad(error, mol, model)
+subroutine test_numgrad(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -203,14 +211,21 @@ subroutine test_numgrad(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: iat, ic
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp
+   real(wp), parameter :: step = 5.0e-6_wp
    real(wp), allocatable :: cn(:), dcndr(:, :, :), dcndL(:, :, :), trans(:, :)
    real(wp), allocatable :: qloc(:), dqlocdr(:, :, :), dqlocdL(:, :, :)
    real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
    real(wp), allocatable :: numgrad(:, :)
    real(wp) :: er, el
+   real(wp) :: thr_
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
@@ -256,7 +271,7 @@ subroutine test_numgrad(error, mol, model)
       & dqlocdr, dqlocdL, energy, gradient, sigma)
    if (allocated(error)) return
 
-   if (any(abs(gradient(:, :) - numgrad(:, :)) > thr2)) then
+   if (any(abs(gradient(:, :) - numgrad(:, :)) > thr_)) then
       call test_failed(error, "Derivative of energy does not match")
       print"(a)", "gradient:"
       print"(3es21.14)", gradient
@@ -268,7 +283,7 @@ subroutine test_numgrad(error, mol, model)
 
 end subroutine test_numgrad
 
-subroutine test_numsigma(error, mol, model)
+subroutine test_numsigma(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -279,15 +294,22 @@ subroutine test_numsigma(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: ic, jc
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp, unity(3, 3) = reshape(&
+   real(wp), parameter :: step = 5.0e-6_wp, unity(3, 3) = reshape(&
       & [1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
    real(wp), allocatable :: cn(:), dcndr(:, :, :), dcndL(:, :, :), trans(:, :)
    real(wp), allocatable :: qloc(:), dqlocdr(:, :, :), dqlocdL(:, :, :)
    real(wp), allocatable :: energy(:), gradient(:, :)
    real(wp), allocatable :: lattr(:, :), xyz(:, :)
    real(wp) :: er, el, eps(3, 3), numsigma(3, 3), sigma(3, 3), lattice(3, 3)
+   real(wp) :: thr_
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
@@ -344,7 +366,7 @@ subroutine test_numsigma(error, mol, model)
       & dqlocdr, dqlocdL, energy, gradient, sigma)
    if (allocated(error)) return
 
-   if (any(abs(sigma(:, :) - numsigma(:, :)) > thr2)) then
+   if (any(abs(sigma(:, :) - numsigma(:, :)) > thr_)) then
       call test_failed(error, "Derivative of energy does not match")
       print"(a)", "sigma:"
       print"(3es21.14)", sigma
@@ -356,7 +378,7 @@ subroutine test_numsigma(error, mol, model)
 
 end subroutine test_numsigma
 
-subroutine test_dbdr(error, mol, model)
+subroutine test_dbdr(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -367,15 +389,22 @@ subroutine test_dbdr(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: iat, ic
+   real(wp) :: thr_
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp
+   real(wp), parameter :: step = 5.0e-6_wp
    real(wp), allocatable :: cn(:), dcndr(:, :, :), dcndL(:, :, :), trans(:, :)
    real(wp), allocatable :: qloc(:), dqlocdr(:, :, :), dqlocdL(:, :, :)
    real(wp), allocatable :: dbdr(:, :, :), dbdL(:, :, :)
    real(wp), allocatable :: numgrad(:, :, :), xvecr(:), xvecl(:)
    type(cache_container), allocatable :: cache
    allocate(cache)
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
@@ -421,7 +450,7 @@ subroutine test_dbdr(error, mol, model)
    call model%get_xvec(mol, cache, xvecl) ! need to call this for xtmp in cache (eeqbc)
    call model%get_xvec_derivs(mol, cache, dbdr, dbdL)
 
-   if (any(abs(dbdr(:, :, :) - numgrad(:, :, :)) > thr2)) then
+   if (any(abs(dbdr(:, :, :) - numgrad(:, :, :)) > thr_)) then
       call test_failed(error, "Derivative of the b vector does not match")
       print"(a)", "dbdr:"
       print"(3es21.14)", dbdr
@@ -433,7 +462,7 @@ subroutine test_dbdr(error, mol, model)
 
 end subroutine test_dbdr
 
-subroutine test_dbdL(error, mol, model)
+subroutine test_dbdL(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -444,9 +473,13 @@ subroutine test_dbdL(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: iat, ic, jc
+   real(wp) :: thr_
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp, unity(3, 3) = reshape(&
+   real(wp), parameter :: step = 5.0e-6_wp, unity(3, 3) = reshape(&
    & [1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
    real(wp), allocatable :: cn(:), dcndr(:, :, :), dcndL(:, :, :)
    real(wp), allocatable :: qloc(:), dqlocdr(:, :, :), dqlocdL(:, :, :)
@@ -457,6 +490,9 @@ subroutine test_dbdL(error, mol, model)
    real(wp) :: eps(3, 3)
    type(cache_container), allocatable :: cache
    allocate(cache)
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    allocate(cn(mol%nat), dcndr(3, mol%nat, mol%nat), dcndL(3, 3, mol%nat), &
       & qloc(mol%nat), dqlocdr(3, mol%nat, mol%nat), dqlocdL(3, 3, mol%nat), &
@@ -517,7 +553,7 @@ subroutine test_dbdL(error, mol, model)
    call model%get_xvec(mol, cache, xvecl) ! need to call this for xtmp in cache (eeqbc)
    call model%get_xvec_derivs(mol, cache, dbdr, dbdL)
 
-   if (any(abs(dbdL(:, :, :) - numsigma(:, :, :)) > thr2)) then
+   if (any(abs(dbdL(:, :, :) - numsigma(:, :, :)) > thr_)) then
       call test_failed(error, "Derivative of the b vector does not match")
       print"(a)", "dbdL:"
       print"(3es21.14)", dbdL
@@ -529,7 +565,7 @@ subroutine test_dbdL(error, mol, model)
 
 end subroutine test_dbdL
 
-subroutine test_dadr(error, mol, model)
+subroutine test_dadr(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -540,10 +576,13 @@ subroutine test_dadr(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: iat, ic, jat, kat
-   real(wp) :: thr2_local
+   real(wp) :: thr_
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp
+   real(wp), parameter :: step = 5.0e-6_wp
    real(wp), allocatable :: cn(:)
    real(wp), allocatable :: qloc(:)
    real(wp), allocatable :: trans(:, :)
@@ -558,13 +597,8 @@ subroutine test_dadr(error, mol, model)
       & dqlocdL(3, 3, mol%nat), dadr(3, mol%nat, mol%nat + 1), dadL(3, 3, mol%nat + 1), &
       & atrace(3, mol%nat), numtrace(3, mol%nat), numgrad(3, mol%nat, mol%nat + 1), qvec(mol%nat))
 
-   ! Set tolerance higher if testing eeqbc model
-   select type(model)
-   type is(eeqbc_model)
-      thr2_local = 3.0_wp * thr2
-   class default
-      thr2_local = thr2
-   end select
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
@@ -623,7 +657,7 @@ subroutine test_dadr(error, mol, model)
    end do
 
    ! higher tolerance for numerical gradient
-   if (any(abs(dadr(:, :, :) - numgrad(:, :, :)) > thr2_local)) then
+   if (any(abs(dadr(:, :, :) - numgrad(:, :, :)) > thr_)) then
       call test_failed(error, "Derivative of the A matrix does not match")
       print"(a)", "dadr:"
       print"(3es21.14)", dadr
@@ -635,7 +669,7 @@ subroutine test_dadr(error, mol, model)
 
 end subroutine test_dadr
 
-subroutine test_dadL(error, mol, model)
+subroutine test_dadL(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -646,9 +680,13 @@ subroutine test_dadL(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: ic, jc, iat
+   real(wp) :: thr_
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp, unity(3, 3) = reshape(&
+   real(wp), parameter :: step = 5.0e-6_wp, unity(3, 3) = reshape(&
    & [1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
    real(wp), allocatable :: cn(:), dcndr(:, :, :), dcndL(:, :, :)
    real(wp), allocatable :: qloc(:), dqlocdr(:, :, :), dqlocdL(:, :, :)
@@ -659,6 +697,9 @@ subroutine test_dadL(error, mol, model)
    real(wp) :: eps(3, 3)
    type(cache_container), allocatable :: cache
    allocate(cache)
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    allocate(cn(mol%nat), dcndr(3, mol%nat, mol%nat), dcndL(3, 3, mol%nat), &
       & qloc(mol%nat), dqlocdr(3, mol%nat, mol%nat), dqlocdL(3, 3, mol%nat), &
@@ -723,7 +764,7 @@ subroutine test_dadL(error, mol, model)
 
    call model%get_coulomb_derivs(mol, cache, qvec, dadr, dadL, atrace)
 
-   if (any(abs(dadL(:, :, :) - numsigma(:, :, :)) > thr2)) then
+   if (any(abs(dadL(:, :, :) - numsigma(:, :, :)) > thr_)) then
       call test_failed(error, "Derivative of the A matrix does not match")
       print"(a)", "dadL:"
       print"(3es21.14)", dadL
@@ -735,7 +776,7 @@ subroutine test_dadL(error, mol, model)
 
 end subroutine test_dadL
 
-subroutine test_numdqdr(error, mol, model)
+subroutine test_numdqdr(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -746,13 +787,20 @@ subroutine test_numdqdr(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: iat, ic
+   real(wp) :: thr_
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp
+   real(wp), parameter :: step = 5.0e-6_wp
    real(wp), allocatable :: cn(:), dcndr(:, :, :), dcndL(:, :, :), trans(:, :)
    real(wp), allocatable :: qloc(:), dqlocdr(:, :, :), dqlocdL(:, :, :)
    real(wp), allocatable :: ql(:), qr(:), dqdr(:, :, :), dqdL(:, :, :)
    real(wp), allocatable :: numdr(:, :, :)
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
@@ -790,7 +838,7 @@ subroutine test_numdqdr(error, mol, model)
    call model%solve(mol, error, cn, qloc, dcndr, dcndL, dqlocdr, dqlocdL, dqdr=dqdr, dqdL=dqdL)
    if (allocated(error)) return
 
-   if (any(abs(dqdr(:, :, :) - numdr(:, :, :)) > thr2)) then
+   if (any(abs(dqdr(:, :, :) - numdr(:, :, :)) > thr_)) then
       call test_failed(error, "Derivative of charges does not match")
       print"(a)", "dqdr:"
       print"(3es21.14)", dqdr
@@ -802,7 +850,7 @@ subroutine test_numdqdr(error, mol, model)
 
 end subroutine test_numdqdr
 
-subroutine test_numdqdL(error, mol, model)
+subroutine test_numdqdL(error, mol, model, thr_in)
 
    !> Molecular structure data
    type(structure_type), intent(inout) :: mol
@@ -813,15 +861,22 @@ subroutine test_numdqdL(error, mol, model)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Test threshold
+   real(wp), intent(in), optional :: thr_in
+
    integer :: ic, jc
+   real(wp) :: thr_
    real(wp), parameter :: cutoff = 25.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp, unity(3, 3) = reshape(&
+   real(wp), parameter :: step = 5.0e-6_wp, unity(3, 3) = reshape(&
       & [1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
    real(wp), allocatable :: cn(:), dcndr(:, :, :), dcndL(:, :, :), trans(:, :)
    real(wp), allocatable :: qloc(:), dqlocdr(:, :, :), dqlocdL(:, :, :)
    real(wp), allocatable :: qr(:), ql(:), dqdr(:, :, :), dqdL(:, :, :)
    real(wp), allocatable :: lattr(:, :), xyz(:, :), numdL(:, :, :)
    real(wp) :: eps(3, 3), lattice(3, 3)
+
+   thr_ = thr
+   if (present(thr_in)) thr_ = thr_in
 
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
@@ -873,7 +928,7 @@ subroutine test_numdqdL(error, mol, model)
       & dqlocdr, dqlocdL, dqdr=dqdr, dqdL=dqdL)
    if (allocated(error)) return
 
-   if (any(abs(dqdL(:, :, :) - numdL(:, :, :)) > thr2)) then
+   if (any(abs(dqdL(:, :, :) - numdL(:, :, :)) > thr_)) then
       call test_failed(error, "Derivative of charges does not match")
       print"(a)", "dqdL:"
       print"(3es21.14)", dqdL
@@ -911,7 +966,7 @@ subroutine test_eeq_q_cyanamide(error)
    call get_structure(mol, "X23", "cyanamide")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call gen_test(error, mol, model, qref=ref)
+   call gen_test(error, mol, model, qref=ref, thr_in=10*thr)
 
 end subroutine test_eeq_q_cyanamide
 
@@ -950,7 +1005,7 @@ subroutine test_eeq_dbdr_co2(error)
    call get_structure(mol, "X23", "CO2")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_dbdr(error, mol, model)
+   call test_dbdr(error, mol, model, thr_in=thr1*10)
 
 end subroutine test_eeq_dbdr_co2
 
@@ -965,7 +1020,7 @@ subroutine test_eeq_dbdL_co2(error)
    call get_structure(mol, "X23", "CO2")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_dbdL(error, mol, model)
+   call test_dbdL(error, mol, model, thr_in=thr1*10)
 
 end subroutine test_eeq_dbdL_co2
 
@@ -980,7 +1035,7 @@ subroutine test_eeq_dadr_ice(error)
    call get_structure(mol, "ICE10", "vi")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_dadr(error, mol, model)
+   call test_dadr(error, mol, model, thr_in=thr1*10)
 
 end subroutine test_eeq_dadr_ice
 
@@ -995,7 +1050,7 @@ subroutine test_eeq_dadL_ice(error)
    call get_structure(mol, "ICE10", "vi")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_dadL(error, mol, model)
+   call test_dadL(error, mol, model, thr_in=thr1*100)
 
 end subroutine test_eeq_dadL_ice
 
@@ -1010,7 +1065,7 @@ subroutine test_eeq_g_co2(error)
    call get_structure(mol, "X23", "CO2")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_numgrad(error, mol, model)
+   call test_numgrad(error, mol, model, thr_in=thr1*100)
 
 end subroutine test_eeq_g_co2
 
@@ -1025,7 +1080,7 @@ subroutine test_eeq_s_ice(error)
    call get_structure(mol, "ICE10", "vi")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_numsigma(error, mol, model)
+   call test_numsigma(error, mol, model, thr_in=thr1*100)
 
 end subroutine test_eeq_s_ice
 
@@ -1040,7 +1095,7 @@ subroutine test_eeq_dqdr_urea(error)
    call get_structure(mol, "X23", "urea")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_numdqdr(error, mol, model)
+   call test_numdqdr(error, mol, model, thr_in=thr1*100)
 
 end subroutine test_eeq_dqdr_urea
 
@@ -1055,7 +1110,7 @@ subroutine test_eeq_dqdL_oxacb(error)
    call get_structure(mol, "X23", "oxacb")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_numdqdL(error, mol, model)
+   call test_numdqdL(error, mol, model, thr_in=thr1*100)
 
 end subroutine test_eeq_dqdL_oxacb
 
@@ -1070,7 +1125,8 @@ subroutine test_eeqbc_dbdr_co2(error)
    call get_structure(mol, "X23", "CO2")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_dbdr(error, mol, model)
+
+   call test_dbdr(error, mol, model, thr_in=thr2)
 
 end subroutine test_eeqbc_dbdr_co2
 
@@ -1085,7 +1141,7 @@ subroutine test_eeqbc_dbdL_co2(error)
    call get_structure(mol, "X23", "CO2")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_dbdL(error, mol, model)
+   call test_dbdL(error, mol, model, thr_in=thr2)
 
 end subroutine test_eeqbc_dbdL_co2
 
@@ -1100,7 +1156,7 @@ subroutine test_eeqbc_dadr_ice(error)
    call get_structure(mol, "ICE10", "vi")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_dadr(error, mol, model)
+   call test_dadr(error, mol, model, thr_in=thr2)
 
 end subroutine test_eeqbc_dadr_ice
 
@@ -1115,7 +1171,7 @@ subroutine test_eeqbc_dadL_ice(error)
    call get_structure(mol, "ICE10", "vi")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_dadL(error, mol, model)
+   call test_dadL(error, mol, model, thr_in=thr2)
 
 end subroutine test_eeqbc_dadL_ice
 
@@ -1130,7 +1186,7 @@ subroutine test_eeqbc_g_co2(error)
    call get_structure(mol, "X23", "CO2")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_numgrad(error, mol, model)
+   call test_numgrad(error, mol, model, thr_in=thr1*100)
 
 end subroutine test_eeqbc_g_co2
 
@@ -1145,7 +1201,7 @@ subroutine test_eeqbc_s_ice(error)
    call get_structure(mol, "ICE10", "vi")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_numsigma(error, mol, model)
+   call test_numsigma(error, mol, model, thr_in=thr2)
 
 end subroutine test_eeqbc_s_ice
 
@@ -1160,7 +1216,7 @@ subroutine test_eeqbc_dqdr_urea(error)
    call get_structure(mol, "X23", "urea")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_numdqdr(error, mol, model)
+   call test_numdqdr(error, mol, model, thr_in=thr1*10)
 
 end subroutine test_eeqbc_dqdr_urea
 
@@ -1175,7 +1231,7 @@ subroutine test_eeqbc_dqdL_oxacb(error)
    call get_structure(mol, "X23", "oxacb")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_numdqdL(error, mol, model)
+   call test_numdqdL(error, mol, model, thr_in=thr1*10)
 
 end subroutine test_eeqbc_dqdL_oxacb
 
@@ -1192,28 +1248,38 @@ subroutine check_all_derivs(error, mol, model)
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: model
 
-   call test_dbdr(error, mol, model)
+   real(wp) :: thr_dadr
+
+   ! Set tolerance higher if testing eeqbc model
+   select type(model)
+   type is(eeqbc_model)
+      thr_dadr = 3.0_wp * thr2
+   class default
+      thr_dadr = thr2
+   end select
+
+   call test_dbdr(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_dbdL(error, mol, model)
+   call test_dbdL(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_dadr(error, mol, model)
+   call test_dadr(error, mol, model, thr_in=thr_dadr)
    if (allocated(error)) return
 
-   call test_dadL(error, mol, model)
+   call test_dadL(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model)
+   call test_numgrad(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model)
+   call test_numsigma(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numdqdr(error, mol, model)
+   call test_numdqdr(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numdqdL(error, mol, model)
+   call test_numdqdL(error, mol, model, thr_in=thr2)
 
 end subroutine check_all_derivs
 
@@ -1435,33 +1501,33 @@ subroutine test_anisotropic_skewed_pbc(error)
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model)
+   call test_numgrad(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model)
+   call test_numsigma(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
    call new(mol, znoh_num, xyz_2d, lattice=lat_2d, periodic=[.true., .true., .false.])
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model)
+   call test_numgrad(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model)
+   call test_numsigma(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numdqdL(error, mol, model)
+   call test_numdqdL(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
    call new(mol, znoh_num, znoh_xyz, lattice=lat_3d, periodic=[.true., .true., .true.])
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model)
+   call test_numgrad(error, mol, model, thr_in=thr2)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model)
+   call test_numsigma(error, mol, model, thr_in=thr2)
 
 end subroutine test_anisotropic_skewed_pbc
 
