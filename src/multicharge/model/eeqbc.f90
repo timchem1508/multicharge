@@ -46,14 +46,23 @@ module multicharge_model_eeqbc
       !> Bond capacitance
       real(wp), allocatable :: cap(:)
 
+      !> Local charge scaling factor for electronegativity
+      real(wp), allocatable :: kqchi(:)
+
+      !> Local charge scaling factor with tanh-clipping for chemical hardness
+      real(wp), allocatable :: kqeta(:)
+
+      !> Local charge scaling factor prefactor for chemical hardness
+      real(wp) :: kqeta_pre
+
+      !> CN scaling factor for charge width
+      real(wp), allocatable :: kcnrad(:)
+
       !> Average coordination number
       real(wp), allocatable :: avg_cn(:)
 
       !> Exponent of error function in bond capacitance
       real(wp) :: kbc
-
-      !> Exponent of the distance/CN normalization
-      real(wp) :: norm_exp
 
       !> vdW radii
       real(wp), allocatable :: rvdw(:, :)
@@ -104,9 +113,6 @@ module multicharge_model_eeqbc
    !> Origin, the displacement of an atom from its own periodic images
    real(wp), parameter :: zero(3) = 0.0_wp
 
-   !> Default exponent of distance/CN normalization
-   real(wp), parameter :: default_norm_exp = 1.0_wp
-
    !> Default exponent of error function in bond capacitance
    real(wp), parameter :: default_kbc = 0.65_wp
 
@@ -121,9 +127,8 @@ contains
 
 
 !> Create a new bond capacitor electronegativity equilibration model
-subroutine new_eeqbc_model(self, mol, error, chi, rad, &
-   & eta, kcnchi, kqchi, kqeta, kcnrad, cap, avg_cn, rvdw, &
-   & kbc, cutoff, cn_exp, rcov, en, cn_max, norm_exp)
+subroutine new_eeqbc_model(self, mol, error, chi, rad, eta, kcnchi, kqchi, kqeta, &
+   & kqeta_pre, kcnrad, cap, avg_cn, rvdw, kbc, cutoff, cn_exp, rcov, en, cn_max)
 
    !> Bond capacitor electronegativity equilibration model
    type(eeqbc_model), intent(out) :: self
@@ -149,11 +154,14 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, &
    !> Local charge scaling factor for electronegativity
    real(wp), intent(in) :: kqchi(:)
 
-   !> Local charge scaling factor for chemical hardness
+   !> Local charge scaling factor with tanh-clipping for chemical hardness
    real(wp), intent(in) :: kqeta(:)
 
+   !> Local charge scaling factor prefactor for chemical hardness
+   real(wp), intent(in) :: kqeta_pre
+
    !> CN scaling factor for charge width
-   real(wp), intent(in) :: kcnrad
+   real(wp), intent(in) :: kcnrad(:)
 
    !> Bond capacitance
    real(wp), intent(in) :: cap(:)
@@ -182,9 +190,6 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, &
    !> Maximum CN cutoff for CN
    real(wp), intent(in), optional :: cn_max
 
-   !> Exponent of the distance normalization
-   real(wp), intent(in), optional :: norm_exp
-
    self%label = label_eeqbc
    self%chi = chi
    self%rad = rad
@@ -192,6 +197,7 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, &
    self%kcnchi = kcnchi
    self%kqchi = kqchi
    self%kqeta = kqeta
+   self%kqeta_pre = kqeta_pre
    self%kcnrad = kcnrad
    self%cap = cap
    self%avg_cn = avg_cn
@@ -203,22 +209,14 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, &
       self%kbc = default_kbc
    end if
 
-   if (present(norm_exp)) then
-      self%norm_exp = norm_exp
-   else
-      self%norm_exp = default_norm_exp
-   end if
-
    ! Coordination number
    call new_ncoord(self%ncoord, mol, cn_count%erf, error, &
-      & cutoff=cutoff, kcn=cn_exp, rcov=rcov, cut=cn_max, &
-      & norm_exp=self%norm_exp)
+      & cutoff=cutoff, kcn=cn_exp, rcov=rcov, cut=cn_max)
    if (allocated(error)) return
 
    ! Electronegativity weighted coordination number for local charge
    call new_ncoord(self%ncoord_en, mol, cn_count%erf_en, error, &
-      & cutoff=cutoff, kcn=cn_exp, rcov=rcov, en=en, cut=cn_max, &
-      & norm_exp=self%norm_exp)
+      & cutoff=cutoff, kcn=cn_exp, rcov=rcov, en=en, cut=cn_max)
 
 end subroutine new_eeqbc_model
 
@@ -544,46 +542,59 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    integer :: nat, iat, jat, izp, jzp, itr
    logical :: periodic
    real(wp) :: rij(3), vec(3), uvec(3), r, gam, gi, gj, gii, gjj, gij, wpair
-   real(wp) :: val, dr, drr, dg, drg, dgg, cap, dcap, ddcap, k, t
+   real(wp) :: val, dr, drr, dg, drg, dgg, cap, dcap, ddcap, k, t, kw, th
    real(wp) :: udiff, piq, pjq, cross, term, ti, tj, li, lj, ri, rj, cij
-   real(wp), allocatable :: width(:), dw(:), v(:), hard(:), dh(:), ddh(:)
-   real(wp), allocatable :: dEdcn(:), dEdqloc(:), second(:, :)
+   real(wp), allocatable :: width(:), dw(:), ddw(:), v(:), hard(:), dh(:), ddh(:)
+   real(wp), allocatable :: dhq(:), ddhq(:)
+   real(wp), allocatable :: dEdcn(:), dEdqloc(:), second(:, :), second_loc(:, :)
    real(wp), allocatable :: mixed(:, :, :), mixed_loc(:, :, :), trans(:, :)
    real(wp), allocatable :: dEdcn_local(:), dEdqloc_local(:), second_diag_local(:)
+   real(wp), allocatable :: second_loc_diag_local(:)
    real(wp), allocatable :: mixed_diag_local(:, :), mixed_loc_diag_local(:, :)
    real(wp), allocatable :: diagonal_local(:, :, :)
 
    nat = mol%nat
    periodic = any(mol%periodic)
-   allocate(width(nat), dw(nat), v(nat), hard(nat), dh(nat), ddh(nat))
-   allocate(dEdcn(nat), dEdqloc(nat), second(nat, nat), source=0.0_wp)
+   allocate(width(nat), dw(nat), ddw(nat), v(nat), hard(nat), dh(nat), ddh(nat))
+   allocate(dhq(nat), ddhq(nat))
+   allocate(dEdcn(nat), dEdqloc(nat), second(nat, nat), second_loc(nat, nat), &
+      & source=0.0_wp)
    allocate(mixed(3, nat, nat), mixed_loc(3, nat, nat), source=0.0_wp)
 
    do iat = 1, nat
       izp = mol%id(iat)
-      dw(iat) = -self%rad(izp) * self%kcnrad / self%avg_cn(izp)**self%norm_exp
-      width(iat) = self%rad(izp) + dw(iat) * cache%cn(iat)
+      ! Charge width w = rad exp(-kcnrad cn / avg_cn) and its CN derivatives
+      kw = self%kcnrad(izp) / self%avg_cn(izp)
+      width(iat) = self%rad(izp) * exp(-kw * cache%cn(iat))
+      dw(iat) = -kw * width(iat)
+      ddw(iat) = kw * kw * width(iat)
       v(iat) = -self%chi(izp) + self%kcnchi(izp) * cache%cn(iat) &
          & + self%kqchi(izp) * cache%qloc(iat)
-      hard(iat) = self%eta(izp) + self%kqeta(izp) * cache%qloc(iat) &
-         & + sqrt2pi / width(iat)
+      ! Hardness with tanh-clipped local charge dependence
+      th = tanh(self%kqeta(izp) * cache%qloc(iat))
+      hard(iat) = self%eta(izp) + self%kqeta_pre * th + sqrt2pi / width(iat)
       dh(iat) = -sqrt2pi * dw(iat) / width(iat)**2
-      ddh(iat) = 2.0_wp * sqrt2pi * dw(iat)**2 / width(iat)**3
+      ddh(iat) = sqrt2pi * (2.0_wp * dw(iat)**2 / width(iat)**3 &
+         & - ddw(iat) / width(iat)**2)
+      dhq(iat) = self%kqeta_pre * self%kqeta(izp) * (1.0_wp - th * th)
+      ddhq(iat) = -2.0_wp * self%kqeta_pre * self%kqeta(izp)**2 * th * (1.0_wp - th * th)
    end do
 
    ! Pairs own their off-diagonal entries, the O(N) diagonals are summed per thread
    ! and only written in the critical region
    !$omp parallel default(none) &
-   !$omp shared(self, mol, cache, adj, hessian, periodic, width, dw, v, &
-   !$omp& hard, dh, ddh, second, mixed, mixed_loc, nat, dEdcn, dEdqloc) &
+   !$omp shared(self, mol, cache, adj, hessian, periodic, width, dw, ddw, v, &
+   !$omp& hard, dh, ddh, dhq, ddhq, second, second_loc, mixed, mixed_loc, nat, &
+   !$omp& dEdcn, dEdqloc) &
    !$omp private(iat, jat, izp, jzp, itr, rij, vec, uvec, r, gam, &
    !$omp& gi, gj, gii, gjj, gij, wpair, val, dr, drr, dg, drg, dgg, cap, dcap, &
    !$omp& ddcap, k, t, udiff, piq, pjq, cross, term, ti, tj, li, lj, ri, rj, cij) &
-   !$omp private(dEdcn_local, dEdqloc_local, second_diag_local, mixed_diag_local, &
-   !$omp& mixed_loc_diag_local, diagonal_local)
+   !$omp private(dEdcn_local, dEdqloc_local, second_diag_local, &
+   !$omp& second_loc_diag_local, mixed_diag_local, mixed_loc_diag_local, &
+   !$omp& diagonal_local)
    allocate(dEdcn_local(nat), dEdqloc_local(nat), second_diag_local(nat), &
-      & mixed_diag_local(3, nat), mixed_loc_diag_local(3, nat), &
-      & diagonal_local(3, 3, nat), source=0.0_wp)
+      & second_loc_diag_local(nat), mixed_diag_local(3, nat), &
+      & mixed_loc_diag_local(3, nat), diagonal_local(3, 3, nat), source=0.0_wp)
    !$omp do schedule(dynamic)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -593,15 +604,17 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
          gam = 1.0_wp / sqrt(width(iat)**2 + width(jat)**2)
          gi = -width(iat) * dw(iat) * gam**3
          gj = -width(jat) * dw(jat) * gam**3
-         gii = -dw(iat)**2 * gam**3 + 3.0_wp * (width(iat) * dw(iat))**2 * gam**5
-         gjj = -dw(jat)**2 * gam**3 + 3.0_wp * (width(jat) * dw(jat))**2 * gam**5
+         gii = -(dw(iat)**2 + width(iat) * ddw(iat)) * gam**3 &
+            & + 3.0_wp * (width(iat) * dw(iat))**2 * gam**5
+         gjj = -(dw(jat)**2 + width(jat) * ddw(jat)) * gam**3 &
+            & + 3.0_wp * (width(jat) * dw(jat))**2 * gam**5
          gij = 3.0_wp * width(iat) * width(jat) * dw(iat) * dw(jat) * gam**5
          udiff = adj(iat) - adj(jat)
          piq = adj(iat) * cache%vrhs(iat)
          pjq = adj(jat) * cache%vrhs(jat)
          cross = adj(iat) * cache%vrhs(jat) + adj(jat) * cache%vrhs(iat)
-         li = udiff * self%kqchi(izp) - piq * self%kqeta(izp)
-         lj = -udiff * self%kqchi(jzp) - pjq * self%kqeta(jzp)
+         li = udiff * self%kqchi(izp) - piq * dhq(iat)
+         lj = -udiff * self%kqchi(jzp) - pjq * dhq(jat)
          k = self%kbc / self%rvdw(izp, jzp)
          wpair = 1.0_wp
          if (iat == jat) wpair = 0.5_wp
@@ -627,6 +640,10 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
                & + cap * (-piq * ddh(iat) + cross * (dgg * gi * gi + dg * gii))
             second_diag_local(jat) = second_diag_local(jat) &
                & + cap * (-pjq * ddh(jat) + cross * (dgg * gj * gj + dg * gjj))
+            second_loc_diag_local(iat) = second_loc_diag_local(iat) &
+               & - cap * piq * ddhq(iat)
+            second_loc_diag_local(jat) = second_loc_diag_local(jat) &
+               & - cap * pjq * ddhq(jat)
             cij = cap * cross * (dgg * gi * gj + dg * gij)
 
             ! Self images contribute through CN and local charge only
@@ -663,12 +680,13 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    call add_diagonal_blocks(diagonal_local, hessian)
    do iat = 1, nat
       second(iat, iat) = second(iat, iat) + second_diag_local(iat)
+      second_loc(iat, iat) = second_loc(iat, iat) + second_loc_diag_local(iat)
       mixed(:, iat, iat) = mixed(:, iat, iat) + mixed_diag_local(:, iat)
       mixed_loc(:, iat, iat) = mixed_loc(:, iat, iat) + mixed_loc_diag_local(:, iat)
    end do
    !$omp end critical (eeqbc_add_model_hessian_)
-   deallocate(dEdcn_local, dEdqloc_local, second_diag_local, mixed_diag_local, &
-      & mixed_loc_diag_local, diagonal_local)
+   deallocate(dEdcn_local, dEdqloc_local, second_diag_local, second_loc_diag_local, &
+      & mixed_diag_local, mixed_loc_diag_local, diagonal_local)
    !$omp end parallel
 
    ! The coordination numbers use their own cutoff, not the capacitance cutoff
@@ -680,7 +698,7 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    call self%ncoord_en%add_coordination_number_hessian(mol, trans, dEdqloc, &
       & hessian)
    call add_chain_hessian(cache%dcndr, mixed, hessian, second)
-   call add_chain_hessian(cache%dqlocdr, mixed_loc, hessian)
+   call add_chain_hessian(cache%dqlocdr, mixed_loc, hessian, second_loc)
 
 end subroutine add_model_hessian
 
@@ -747,15 +765,15 @@ subroutine get_amat_0d(self, mol, cn, qloc, cmat, amat)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       ! Effective charge width of i
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      radi = self%rad(izp) * (1.0_wp - self%kcnrad * cn(iat) * norm_cn)
+      norm_cn = 1.0_wp / self%avg_cn(izp)
+      radi = self%rad(izp) * exp(-self%kcnrad(izp) * cn(iat) * norm_cn)
       do jat = 1, iat - 1
          jzp = mol%id(jat)
          vec = mol%xyz(:, jat) - mol%xyz(:, iat)
          r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
          ! Effective charge width of j
-         norm_cn = cn(jat) / self%avg_cn(jzp)**self%norm_exp
-         radj = self%rad(jzp) * (1.0_wp - self%kcnrad * norm_cn)
+         norm_cn = 1.0_wp / self%avg_cn(jzp)
+         radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * cn(jat) * norm_cn)
          ! Coulomb interaction of Gaussian charges
          gam2 = 1.0_wp / (radi**2 + radj**2)
          tmp = erf(sqrt(r2 * gam2)) / sqrt(r2) * cmat(jat, iat)
@@ -763,7 +781,8 @@ subroutine get_amat_0d(self, mol, cn, qloc, cmat, amat)
          amat(iat, jat) = tmp
       end do
       ! Effective hardness
-      tmp = self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi
+      tmp = self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
+         & + sqrt2pi / radi
       amat(iat, iat) = tmp * cmat(iat, iat) + 1.0_wp
    end do
    !$omp end parallel do
@@ -806,16 +825,16 @@ subroutine get_amat_3d(self, mol, dtrans, cn, qloc, cmat, amat)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       ! Effective charge width of i
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      radi = self%rad(izp) * (1.0_wp - self%kcnrad * cn(iat) * norm_cn)
+      norm_cn = 1.0_wp / self%avg_cn(izp)
+      radi = self%rad(izp) * exp(-self%kcnrad(izp) * cn(iat) * norm_cn)
       capi = self%cap(izp)
       do jat = 1, iat - 1
          jzp = mol%id(jat)
          ! Van-der-Waals distance in Angstrom (approximate factor 2)
          rvdw = self%rvdw(izp, jzp)
          ! Effective charge width of j
-         norm_cn = cn(jat) / self%avg_cn(jzp)**self%norm_exp
-         radj = self%rad(jzp) * (1.0_wp - self%kcnrad * norm_cn)
+         norm_cn = 1.0_wp / self%avg_cn(jzp)
+         radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * cn(jat) * norm_cn)
          capj = self%cap(jzp)
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
@@ -831,7 +850,8 @@ subroutine get_amat_3d(self, mol, dtrans, cn, qloc, cmat, amat)
       call get_amat_dir_3d(zero, gam, dtrans, self%kbc, rvdw, capi, capi, tmp)
 
       ! Effective hardness
-      dtmp = self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi
+      dtmp = self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
+         & + sqrt2pi / radi
       amat(iat, iat) = tmp + cmat(iat, iat) * dtmp + 1.0_wp
    end do
    !$omp end parallel do
@@ -988,18 +1008,18 @@ subroutine get_damat_0d(self, mol, cn, qloc, qvec, dcndr, dcndL, &
    do iat = 1, mol%nat
       izp = mol%id(iat)
       ! Effective charge width of i
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      radi = self%rad(izp) * (1.0_wp - self%kcnrad * cn(iat) * norm_cn)
-      dradi = -self%rad(izp) * self%kcnrad * norm_cn
+      norm_cn = 1.0_wp / self%avg_cn(izp)
+      radi = self%rad(izp) * exp(-self%kcnrad(izp) * cn(iat) * norm_cn)
+      dradi = -self%kcnrad(izp) * norm_cn * radi
       do jat = 1, iat - 1
          jzp = mol%id(jat)
          vec = mol%xyz(:, jat) - mol%xyz(:, iat)
          r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
          r1 = sqrt(r2)
          ! Effective charge width of j
-         norm_cn = 1.0_wp / self%avg_cn(jzp)**self%norm_exp
-         radj = self%rad(jzp) * (1.0_wp - self%kcnrad * cn(jat) * norm_cn)
-         dradj = -self%rad(jzp) * self%kcnrad * norm_cn
+         norm_cn = 1.0_wp / self%avg_cn(jzp)
+         radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * cn(jat) * norm_cn)
+         dradj = -self%kcnrad(jzp) * norm_cn * radj
 
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
@@ -1052,17 +1072,18 @@ subroutine get_damat_0d(self, mol, cn, qloc, qvec, dcndr, dcndL, &
          dadL_local(:, :, jat) = -dtmp * qvec(iat) * dS + dadL_local(:, :, jat)
 
          ! Capacitance derivative diagonal
-         dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
-            & * qvec(iat)
+         dtmp = (self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
+            & + sqrt2pi / radi) * qvec(iat)
          dadr_local(:, jat, iat) = -dtmp * dcdr(:, jat, iat) + dadr_local(:, jat, iat)
 
-         dtmp = (self%eta(jzp) + self%kqeta(jzp) * qloc(jat) + sqrt2pi / radj) &
-            & * qvec(jat)
+         dtmp = (self%eta(jzp) + self%kqeta_pre * tanh(self%kqeta(jzp) * qloc(jat)) &
+            & + sqrt2pi / radj) * qvec(jat)
          dadr_local(:, iat, jat) = -dtmp * dcdr(:, iat, jat) + dadr_local(:, iat, jat)
       end do
 
       ! Hardness derivative
-      dtmp = self%kqeta(izp) * qvec(iat) * cmat(iat, iat)
+      dtmp = self%kqeta_pre * self%kqeta(izp) / cosh(self%kqeta(izp) * qloc(iat))**2 &
+         & * qvec(iat) * cmat(iat, iat)
       dadr_local(:, :, iat) = +dtmp * dqlocdr(:, :, iat) + dadr_local(:, :, iat)
       dadL_local(:, :, iat) = +dtmp * dqlocdL(:, :, iat) + dadL_local(:, :, iat)
 
@@ -1072,8 +1093,8 @@ subroutine get_damat_0d(self, mol, cn, qloc, qvec, dcndr, dcndL, &
       dadL_local(:, :, iat) = +dtmp * dcndL(:, :, iat) + dadL_local(:, :, iat)
 
       ! Capacitance derivative
-      dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
-         & * qvec(iat)
+      dtmp = (self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
+         & + sqrt2pi / radi) * qvec(iat)
       dadr_local(:, iat, iat) = +dtmp * dcdr(:, iat, iat) + dadr_local(:, iat, iat)
       dadL_local(:, :, iat) = +dtmp * dcdL(:, :, iat) + dadL_local(:, :, iat)
 
@@ -1164,9 +1185,9 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
    do iat = 1, mol%nat
       izp = mol%id(iat)
       ! Effective charge width of i
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      radi = self%rad(izp) * (1.0_wp - self%kcnrad * cn(iat) * norm_cn)
-      dradi = -self%rad(izp) * self%kcnrad * norm_cn
+      norm_cn = 1.0_wp / self%avg_cn(izp)
+      radi = self%rad(izp) * exp(-self%kcnrad(izp) * cn(iat) * norm_cn)
+      dradi = -self%kcnrad(izp) * norm_cn * radi
       capi = self%cap(izp)
       do jat = 1, iat - 1
          jzp = mol%id(jat)
@@ -1174,9 +1195,9 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
          rvdw = self%rvdw(izp, jzp)
 
          ! Effective charge width of j
-         norm_cn = 1.0_wp / self%avg_cn(jzp)**self%norm_exp
-         radj = self%rad(jzp) * (1.0_wp - self%kcnrad * cn(jat) * norm_cn)
-         dradj = -self%rad(jzp) * self%kcnrad * norm_cn
+         norm_cn = 1.0_wp / self%avg_cn(jzp)
+         radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * cn(jat) * norm_cn)
+         dradj = -self%kcnrad(jzp) * norm_cn * radj
 
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
@@ -1218,11 +1239,11 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
          call get_dcpair_dir(self%kbc, rij, dtrans, rvdw, capi, capj, dG, dS)
 
          ! Capacitance derivative diagonal
-         dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
-            & * qvec(iat)
+         dtmp = (self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
+            & + sqrt2pi / radi) * qvec(iat)
          dadr_local(:, jat, iat) = +dtmp * dG(:) + dadr_local(:, jat, iat)
-         dtmp = (self%eta(jzp) + self%kqeta(jzp) * qloc(jat) + sqrt2pi / radj) &
-            & * qvec(jat)
+         dtmp = (self%eta(jzp) + self%kqeta_pre * tanh(self%kqeta(jzp) * qloc(jat)) &
+            & + sqrt2pi / radj) * qvec(jat)
          dadr_local(:, iat, jat) = -dtmp * dG(:) + dadr_local(:, iat, jat)
       end do
 
@@ -1245,7 +1266,8 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
       dadL_local(:, :, iat) = -qvec(iat) * dS + dadL_local(:, :, iat)
 
       ! Hardness derivative
-      dtmp = self%kqeta(izp) * qvec(iat) * cmat(iat, iat)
+      dtmp = self%kqeta_pre * self%kqeta(izp) / cosh(self%kqeta(izp) * qloc(iat))**2 &
+         & * qvec(iat) * cmat(iat, iat)
       dadr_local(:, :, iat) = +dtmp * dqlocdr(:, :, iat) + dadr_local(:, :, iat)
       dadL_local(:, :, iat) = +dtmp * dqlocdL(:, :, iat) + dadL_local(:, :, iat)
 
@@ -1255,8 +1277,8 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
       dadL_local(:, :, iat) = +dtmp * dcndL(:, :, iat) + dadL_local(:, :, iat)
 
       ! Capacitance derivative
-      dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
-         & * qvec(iat)
+      dtmp = (self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
+         & + sqrt2pi / radi) * qvec(iat)
       dadr_local(:, iat, iat) = +dtmp * dcdr(:, iat, iat) + dadr_local(:, iat, iat)
       dadL_local(:, :, iat) = +dtmp * dcdL(:, :, iat) + dadL_local(:, :, iat)
 
@@ -1842,18 +1864,22 @@ subroutine add_model_gradient_0d(self, mol, cache, pvec, alpha, beta, gradient, 
    real(wp) :: pq_i, pq_j, pq_ij, wdiag_i, wdiag_j, dG(3), dS(3, 3), norm_cn
    real(wp), allocatable :: gradient_local(:, :), sigma_local(:, :)
    real(wp), allocatable :: dEdcn_local(:), dEdqloc_local(:)
-   real(wp), allocatable :: width(:), dwidth(:), hardness(:), cpvec(:)
+   real(wp), allocatable :: width(:), dwidth(:), hardness(:), dhardness(:), cpvec(:)
    real(wp), allocatable :: dEdcn(:), dEdqloc(:)
 
-   ! Charge widths, their CN derivatives and the hardness of every atom
-   allocate(width(mol%nat), dwidth(mol%nat), hardness(mol%nat))
+   ! Charge widths, their CN derivatives, the hardness of every atom and its
+   ! local charge derivative
+   allocate(width(mol%nat), dwidth(mol%nat), hardness(mol%nat), dhardness(mol%nat))
    do iat = 1, mol%nat
       izp = mol%id(iat)
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      width(iat) = self%rad(izp) * (1.0_wp - self%kcnrad * cache%cn(iat) * norm_cn)
-      dwidth(iat) = -self%rad(izp) * self%kcnrad * norm_cn
-      hardness(iat) = self%eta(izp) + self%kqeta(izp) * cache%qloc(iat) &
+      norm_cn = 1.0_wp / self%avg_cn(izp)
+      width(iat) = self%rad(izp) * exp(-self%kcnrad(izp) * cache%cn(iat) * norm_cn)
+      dwidth(iat) = -self%kcnrad(izp) * norm_cn * width(iat)
+      hardness(iat) = self%eta(izp) &
+         & + self%kqeta_pre * tanh(self%kqeta(izp) * cache%qloc(iat)) &
          & + sqrt2pi / width(iat)
+      dhardness(iat) = self%kqeta_pre * self%kqeta(izp) &
+         & / cosh(self%kqeta(izp) * cache%qloc(iat))**2
    end do
 
    ! The electronegativity vector is C x, its CN and local charge derivatives
@@ -1864,7 +1890,7 @@ subroutine add_model_gradient_0d(self, mol, cache, pvec, alpha, beta, gradient, 
 
    !$omp parallel default(none) &
    !$omp shared(self, mol, cache, pvec, cpvec, width, dwidth, &
-   !$omp& hardness, alpha, beta, gradient, sigma, dEdcn, dEdqloc) &
+   !$omp& hardness, dhardness, alpha, beta, gradient, sigma, dEdcn, dEdqloc) &
    !$omp private(iat, jat, izp, jzp, vec, r1, r2, inv_r, gam, gam2, gam3, gexp, gerf, &
    !$omp& dtmp, wcoul, pq_i, pq_j, pq_ij, wdiag_i, wdiag_j, dG, dS) &
    !$omp private(gradient_local, sigma_local, dEdcn_local, dEdqloc_local)
@@ -1926,7 +1952,7 @@ subroutine add_model_gradient_0d(self, mol, cache, pvec, alpha, beta, gradient, 
 
       ! 4. Diagonal of the capacitance matrix
       dEdqloc_local(iat) = dEdqloc_local(iat) &
-         & + self%kqeta(izp) * pq_i * cache%cmat(iat, iat) * alpha &
+         & + dhardness(iat) * pq_i * cache%cmat(iat, iat) * alpha &
          & + cpvec(iat) * self%kqchi(izp) * beta
       dEdcn_local(iat) = dEdcn_local(iat) &
          & - sqrt2pi * dwidth(iat) / width(iat)**2 * pq_i * cache%cmat(iat, iat) &
@@ -1985,18 +2011,22 @@ subroutine add_model_gradient_3d(self, mol, cache, pvec, alpha, beta, gradient, 
    real(wp) :: pq_i, pq_j, pq_ij, wdiag_i, wdiag_j, dG(3), dS(3, 3), norm_cn
    real(wp), allocatable :: gradient_local(:, :), sigma_local(:, :)
    real(wp), allocatable :: dEdcn_local(:), dEdqloc_local(:)
-   real(wp), allocatable :: width(:), dwidth(:), hardness(:), cpvec(:)
+   real(wp), allocatable :: width(:), dwidth(:), hardness(:), dhardness(:), cpvec(:)
    real(wp), allocatable :: dEdcn(:), dEdqloc(:)
 
-   ! Charge widths, their CN derivatives and the hardness of every atom
-   allocate(width(mol%nat), dwidth(mol%nat), hardness(mol%nat))
+   ! Charge widths, their CN derivatives, the hardness of every atom and its
+   ! local charge derivative
+   allocate(width(mol%nat), dwidth(mol%nat), hardness(mol%nat), dhardness(mol%nat))
    do iat = 1, mol%nat
       izp = mol%id(iat)
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      width(iat) = self%rad(izp) * (1.0_wp - self%kcnrad * cache%cn(iat) * norm_cn)
-      dwidth(iat) = -self%rad(izp) * self%kcnrad * norm_cn
-      hardness(iat) = self%eta(izp) + self%kqeta(izp) * cache%qloc(iat) &
+      norm_cn = 1.0_wp / self%avg_cn(izp)
+      width(iat) = self%rad(izp) * exp(-self%kcnrad(izp) * cache%cn(iat) * norm_cn)
+      dwidth(iat) = -self%kcnrad(izp) * norm_cn * width(iat)
+      hardness(iat) = self%eta(izp) &
+         & + self%kqeta_pre * tanh(self%kqeta(izp) * cache%qloc(iat)) &
          & + sqrt2pi / width(iat)
+      dhardness(iat) = self%kqeta_pre * self%kqeta(izp) &
+         & / cosh(self%kqeta(izp) * cache%qloc(iat))**2
    end do
 
    ! The electronegativity vector is C x, its CN and local charge derivatives
@@ -2007,7 +2037,7 @@ subroutine add_model_gradient_3d(self, mol, cache, pvec, alpha, beta, gradient, 
 
    !$omp parallel default(none) &
    !$omp shared(self, mol, cache, pvec, cpvec, width, dwidth, &
-   !$omp& hardness, alpha, beta, gradient, sigma, dEdcn, dEdqloc) &
+   !$omp& hardness, dhardness, alpha, beta, gradient, sigma, dEdcn, dEdqloc) &
    !$omp private(iat, jat, izp, jzp, vec, gam, gam3, dgam, capi, capj, rvdw, &
    !$omp& ctmp, dtmp, wcoul, pq_i, pq_j, pq_ij, wdiag_i, wdiag_j, dG, dS) &
    !$omp private(gradient_local, sigma_local, dEdcn_local, dEdqloc_local)
@@ -2088,7 +2118,7 @@ subroutine add_model_gradient_3d(self, mol, cache, pvec, alpha, beta, gradient, 
       ! 5. Diagonal of the capacitance matrix, without the self-image capacitance
       call get_cpair_dir(self%kbc, zero, cache%dtrans, rvdw, capi, capi, ctmp)
       dEdqloc_local(iat) = dEdqloc_local(iat) &
-         & + self%kqeta(izp) * pq_i * cache%cmat(iat, iat) * alpha &
+         & + dhardness(iat) * pq_i * cache%cmat(iat, iat) * alpha &
          & + (cpvec(iat) - ctmp * pvec(iat)) * self%kqchi(izp) * beta
       dEdcn_local(iat) = dEdcn_local(iat) &
          & - sqrt2pi * dwidth(iat) / width(iat)**2 * pq_i * cache%cmat(iat, iat) &

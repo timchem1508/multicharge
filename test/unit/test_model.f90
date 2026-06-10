@@ -82,6 +82,7 @@ subroutine collect_model(testsuite)
       & new_unittest("eeqbc-dbdr-mb05", test_eeqbc_dbdr_mb05), &
       & new_unittest("eeqbc-charges-mb01", test_eeqbc_q_mb01), &
       & new_unittest("eeqbc-charges-mb02", test_eeqbc_q_mb02), &
+      & new_unittest("eeqbc-charges-gxtb-mb03", test_eeqbc_q_gxtb_mb03), &
       & new_unittest("eeqbc-charges-actinides", test_eeqbc_q_actinides), &
       & new_unittest("eeqbc-energy-mb03", test_eeqbc_e_mb03), &
       & new_unittest("eeqbc-energy-mb04", test_eeqbc_e_mb04), &
@@ -1553,12 +1554,12 @@ subroutine test_eeqbc_q_mb01(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
    real(wp), parameter :: ref(16) = [&
-      & 4.75783090912440E-1_wp, -4.26540500638442E-2_wp, -3.77871226005535E-1_wp, &
-      &-9.67376090029522E-2_wp, -1.73364116997142E-1_wp, 1.08660101025683E-1_wp, &
-      &-1.13628448410420E-1_wp, -3.17939699645693E-1_wp, -2.45655524697400E-1_wp, &
-      & 1.76106572419156E-1_wp, 1.14510850652006E-1_wp, -1.22241025474265E-1_wp, &
-      &-1.44595425453640E-2_wp, 2.57782082780412E-1_wp, -1.11777579535162E-1_wp, &
-      & 4.83486124588080E-1_wp]
+      &  6.01041583365490E-1_wp, -7.57202582592143E-3_wp, -7.17952969056691E-1_wp, &
+      & -3.46459367825153E-2_wp, -4.67604677941373E-1_wp,  2.12322270726248E-1_wp, &
+      & -4.10098415429741E-2_wp, -7.47520884100198E-1_wp, -5.07650967255429E-1_wp, &
+      &  2.93207743868025E-1_wp,  2.18597150594557E-1_wp, -3.60169222413510E-1_wp, &
+      & -1.92487092305621E-2_wp,  8.55384452553004E-1_wp, -4.39075580356368E-1_wp, &
+      &  1.16189761339822E+0_wp]
 
    real(wp), allocatable :: qvec(:)
 
@@ -1604,12 +1605,12 @@ subroutine test_eeqbc_q_mb02(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
    real(wp), parameter :: ref(16) = [&
-      &-7.89571755894845E-2_wp, -1.84724587297173E-1_wp, -1.63060175795952E-2_wp, &
-      &-2.36115890461711E-1_wp, 5.05729582512203E-1_wp, 1.37556939519704E-1_wp, &
-      &-2.29048340967271E-2_wp, -4.31722346626804E-2_wp, 2.26466952977883E-1_wp, &
-      & 1.25047857913714E-1_wp, 6.72899182661252E-3_wp, 3.08986208662492E-1_wp, &
-      &-3.34344661086462E-1_wp, -3.16758668376149E-2_wp, -5.24170403450005E-2_wp, &
-      &-3.09898225456160E-1_wp]
+      & -2.14458033756715E-2_wp, -4.18031819205447E-1_wp, -1.98102578683893E-3_wp, &
+      & -6.76638066327142E-1_wp,  8.97477539941223E-1_wp,  2.55927571031789E-1_wp, &
+      &  2.47080396282182E-3_wp, -5.97001155625302E-3_wp,  2.87863433049505E-1_wp, &
+      &  2.54133838014654E-1_wp,  8.73094747565496E-3_wp,  5.64207140176912E-1_wp, &
+      & -6.22997643003189E-1_wp,  1.70190328498397E-2_wp, -1.19076615249599E-2_wp, &
+      & -5.28858275722897E-1_wp]
 
    call get_structure(mol, "MB16-43", "02")
    call new_eeqbc2025_model(mol, model, error)
@@ -1617,6 +1618,34 @@ subroutine test_eeqbc_q_mb02(error)
    call gen_test(error, mol, model, qref=ref)
 
 end subroutine test_eeqbc_q_mb02
+
+subroutine test_eeqbc_q_gxtb_mb03(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   real(wp), parameter :: ref(16) = [&
+      & -1.16953082074622E-1_wp, -6.68872930125756E-1_wp,  2.04418882348080E-2_wp, &
+      &  3.71645733473615E-1_wp,  7.22513054591685E-1_wp,  3.17390426021992E-1_wp, &
+      & -2.92649901476471E-1_wp,  2.66587431908954E-2_wp,  2.52637710189117E-2_wp, &
+      &  4.94217894486533E-2_wp, -4.93755135088651E-1_wp, -3.01554397768461E-1_wp, &
+      & -4.36329640198681E-1_wp,  2.06541209189912E-1_wp,  5.53306675348431E-1_wp, &
+      &  1.69317962137373E-2_wp]
+
+   ! Modified element specific CN-scaling of the radii used in g-xTB
+   real(wp), parameter :: kcnrad(9) = [&
+      & 0.85000000000000_wp, 0.75000000000000_wp, 0.90000000000000_wp, &
+      & 0.75000000000000_wp, 0.55000000000000_wp, 0.60000000000000_wp, &
+      & 0.75000000000000_wp, 0.75000000000000_wp, 0.75000000000000_wp]
+
+   call get_structure(mol, "MB16-43", "03")
+   call new_eeqbc2025_model(mol, model, error, kcnrad)
+   if (allocated(error)) return
+   call gen_test(error, mol, model, qref=ref)
+
+end subroutine test_eeqbc_q_gxtb_mb03
 
 subroutine test_eeqbc_q_actinides(error)
 
@@ -1626,12 +1655,12 @@ subroutine test_eeqbc_q_actinides(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
    real(wp), parameter :: ref(17) = [&
-      & 9.27195802124755E-2_wp, -2.78358027117801E-1_wp, 1.71815557281178E-1_wp, &
-      & 7.85579953672371E-2_wp, -1.08186262417305E-2_wp, -4.81860290986309E-2_wp, &
-      & 1.57794666483371E-1_wp, -1.61830258916072E-1_wp, -2.76569765724910E-1_wp, &
-      & 2.99654899926371E-1_wp, -5.24433579322476E-1_wp, -1.99523360511699E-1_wp, &
-      &-3.42285450387671E-2_wp, -3.15076271542101E-2_wp, 1.49700940990172E-1_wp, &
-      & 1.45447393911445E-1_wp, 4.69764784954047E-1_wp]
+      &  7.18546151141508E-2_wp, -2.64547309957379E-1_wp,  1.88167103611354E-1_wp, &
+      &  2.96505547675391E-2_wp,  2.03083151244256E-1_wp, -1.95879770512419E-2_wp, &
+      &  3.78771896751263E-3_wp, -1.53534786031095E-1_wp, -1.25732490748489E-1_wp, &
+      &  1.10157948160029E-1_wp, -1.38160478791072E-1_wp, -1.26251167013458E-1_wp, &
+      & -2.20293348725406E-1_wp,  2.56955227261913E-1_wp, -2.78722660040636E-2_wp, &
+      &  1.52631368882451E-1_wp,  5.96921363129982E-2_wp]
 
    ! Molecular structure data
    mol%nat = 17
@@ -1675,12 +1704,12 @@ subroutine test_eeqbc_e_mb03(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
    real(wp), parameter :: ref(16) = [&
-      &-6.96992195046228E-2_wp, -1.62155815983893E+0_wp, -1.38060751929644E-3_wp, &
-      &-9.06342279911342E-1_wp, -1.83281566961757E+0_wp, -1.20333262207652E-1_wp, &
-      &-6.51187555181622E-1_wp, -3.27410111288548E-3_wp, -8.00565881078213E-3_wp, &
-      &-2.60385867643294E-2_wp, -9.33285940415006E-1_wp, -1.48859947660327E-1_wp, &
-      &-7.19456827995756E-1_wp, -9.58311834831915E-2_wp, -1.54672086637309E+0_wp, &
-      &-1.03483694342593E-5_wp]
+      &-6.94833074950150E-02_wp,-2.11560433481015E+00_wp,-9.11190388151725E-03_wp, &
+      &-7.17425124269749E-01_wp,-2.99421510641167E+00_wp,-3.21246539524502E-01_wp, &
+      &-5.33570939067067E-01_wp,-1.13032476090854E-02_wp,-1.11820670900830E-02_wp, &
+      &-2.20204861005569E-02_wp,-1.48426586681762E+00_wp,-3.49998723715796E-01_wp, &
+      &-9.28412495014996E-01_wp,-1.65612186195047E-01_wp,-1.38119730221886E+00_wp, &
+      &-7.73991519160659E-03_wp]
 
    call get_structure(mol, "MB16-43", "03")
    call new_eeqbc2025_model(mol, model, error)
@@ -1697,12 +1726,12 @@ subroutine test_eeqbc_e_mb04(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
    real(wp), parameter :: ref(16) = [&
-      &-3.91054587109712E-2_wp, -8.21933095021462E-4_wp, -1.28550631772418E-2_wp, &
-      &-8.95571658260288E-2_wp, -4.94655224590082E-1_wp, -3.34598696522549E-2_wp, &
-      &-3.75768676247744E-2_wp, -1.36087478076862E-2_wp, -2.07985587717960E-3_wp, &
-      &-1.17711924662077E-2_wp, -2.68707428024071E-1_wp, -1.00650791933494E+0_wp, &
-      &-5.64487253409848E-2_wp, -4.89693252471477E-1_wp, -3.74734977139679E-2_wp, &
-      &-9.22642011641358E-3_wp]
+      &-4.05320850999679E-03_wp,-4.48233611867420E-02_wp, 5.88525934603023E-05_wp, &
+      &-6.69989014576211E-01_wp,-1.91820335215672E+00_wp,-3.04143136159557E-03_wp, &
+      &-2.56988819625704E-02_wp,-9.81891947184532E-03_wp,-2.30983117593436E-04_wp, &
+      &-6.88478344746279E-04_wp,-4.61576194159087E-01_wp,-1.58651107106134E+00_wp, &
+      &-1.22295298816420E-02_wp,-1.47356761161889E+00_wp,-2.28144228195668E-02_wp, &
+      &-3.54378568387375E-04_wp]
 
    call get_structure(mol, "MB16-43", "04")
    call new_eeqbc2025_model(mol, model, error)
