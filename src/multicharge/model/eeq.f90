@@ -85,13 +85,16 @@ module multicharge_model_eeq
    !> Regularization of the square root CN dependence of the electronegativity
    real(wp), parameter :: reg = 1.0e-14_wp
 
+   !> Default scaling factor for the external electric field
+   real(wp), parameter :: default_efield_scale = 1.0_wp
+
 
 contains
 
 
 !> Create a new electronegativity equilibration model
 subroutine new_eeq_model(self, mol, error, chi, rad, eta, kcnchi, &
-   & cutoff, cn_exp, rcov, cn_max)
+   & cutoff, cn_exp, rcov, cn_max, efield_scale)
 
    !> Electronegativity equilibration model
    type(eeq_model), intent(out) :: self
@@ -125,11 +128,19 @@ subroutine new_eeq_model(self, mol, error, chi, rad, eta, kcnchi, &
 
    !> Maximum CN cutoff for CN
    real(wp), intent(in), optional :: cn_max
+   !> Scaling factor for external electric field
+   real(wp), intent(in), optional :: efield_scale
 
    self%chi = chi
    self%rad = rad
    self%eta = eta
    self%kcnchi = kcnchi
+
+   if (present(efield_scale)) then
+      self%efield_scale = efield_scale
+   else
+      self%efield_scale = default_efield_scale
+   end if
 
    call new_ncoord(self%ncoord, mol, cn_count%erf, error, &
       & cutoff=cutoff, kcn=cn_exp, rcov=rcov, cut=cn_max)
@@ -204,7 +215,7 @@ end subroutine update
 
 
 !> Evaluate the right-hand side (electronegativity vector)
-subroutine get_xvec(self, mol, cache, xvec)
+subroutine get_xvec(self, mol, cache, xvec, efield)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -217,6 +228,9 @@ subroutine get_xvec(self, mol, cache, xvec)
 
    !> Electronegativity vector, total charge in the last entry
    real(wp), intent(out) :: xvec(:)
+
+   !> Optional external electric field
+   real(wp), intent(in), optional :: efield(:)
 
    integer :: iat, izp
    real(wp) :: tmp
@@ -232,6 +246,16 @@ subroutine get_xvec(self, mol, cache, xvec)
       xvec(iat) = -self%chi(izp) + tmp * ptr%cn(iat)
    end do
    xvec(mol%nat + 1) = mol%charge
+
+   ! Add external electric field to the RHS if present
+   if (present(efield)) then
+      !$omp parallel do default(none) schedule(runtime) &
+      !$omp shared(mol, self, xvec, efield) private(iat)
+      do iat = 1, mol%nat
+         xvec(iat) = xvec(iat) + self%efield_scale &
+            & * dot_product(mol%xyz(:, iat), efield)
+      end do
+   end if
 
 end subroutine get_xvec
 
