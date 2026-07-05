@@ -39,7 +39,8 @@ contains
 
 
 !> Classical electronegativity equilibration charges
-subroutine get_charges(mchrg_model, mol, error, qvec, dqdr, dqdL, cache, hessian)
+subroutine get_charges(mchrg_model, mol, error, qvec, dqdr, dqdL, cache, hessian, &
+   & efield)
 
    !> Multicharge model
    class(mchrg_model_type), intent(in) :: mchrg_model
@@ -64,6 +65,9 @@ subroutine get_charges(mchrg_model, mol, error, qvec, dqdr, dqdL, cache, hessian
 
    !> Keep the charge response in the cache for add_charge_hessian, default false
    logical, intent(in), optional :: hessian
+
+   !> Optional external electric field
+   real(wp), intent(in), optional :: efield(:)
 
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: ptr
@@ -105,7 +109,8 @@ subroutine get_charges(mchrg_model, mol, error, qvec, dqdr, dqdL, cache, hessian
    call mchrg_model%update(mol, error, ptr, trans, qcp=qcp)
    if (allocated(error)) return
 
-   call mchrg_model%solve(mol, solver, ptr, error, qvec=qvec, unit=output_unit)
+   call mchrg_model%solve(mol, solver, ptr, error, qvec=qvec, unit=output_unit, &
+      & efield=efield)
    if (allocated(error)) return
 
    if (qcp) then
@@ -186,7 +191,7 @@ end subroutine add_charge_hessian
 
 
 !> Obtain charges from electronegativity equilibration model
-subroutine get_eeq_charges(mol, error, qvec, dqdr, dqdL)
+subroutine get_eeq_charges(mol, error, qvec, dqdr, dqdL, efield)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -202,19 +207,22 @@ subroutine get_eeq_charges(mol, error, qvec, dqdr, dqdL)
 
    !> Derivative of the partial charges w.r.t. strain deformations
    real(wp), intent(out), contiguous, optional :: dqdL(:, :, :)
+
+   !> Optional external electric field
+   real(wp), intent(in), optional :: efield(:)
 
    class(mchrg_model_type), allocatable :: eeq_model
 
    call new_eeq2019_model(mol, eeq_model, error)
    if (allocated(error)) return
 
-   call get_charges(eeq_model, mol, error, qvec, dqdr, dqdL)
+   call get_charges(eeq_model, mol, error, qvec, dqdr, dqdL, efield=efield)
 
 end subroutine get_eeq_charges
 
 
 !> Obtain charges from bond capacity electronegativity equilibration model
-subroutine get_eeqbc_charges(mol, error, qvec, dqdr, dqdL)
+subroutine get_eeqbc_charges(mol, error, qvec, dqdr, dqdL, efield)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -231,12 +239,15 @@ subroutine get_eeqbc_charges(mol, error, qvec, dqdr, dqdL)
    !> Derivative of the partial charges w.r.t. strain deformations
    real(wp), intent(out), contiguous, optional :: dqdL(:, :, :)
 
+   !> Optional external electric field
+   real(wp), intent(in), optional :: efield(:)
+
    class(mchrg_model_type), allocatable :: eeqbc_model
 
    call new_eeqbc2025_model(mol, eeqbc_model, error)
    if (allocated(error)) return
 
-   call get_charges(eeqbc_model, mol, error, qvec, dqdr, dqdL)
+   call get_charges(eeqbc_model, mol, error, qvec, dqdr, dqdL, efield=efield)
 
 end subroutine get_eeqbc_charges
 

@@ -83,6 +83,9 @@ module multicharge_model_cache
       !> Charge derivatives w.r.t positions retained for the charge Hessian
       real(wp), allocatable :: dqdr(:, :, :)
 
+      !> External electric field of the last solve
+      real(wp), allocatable :: efield(:)
+
    contains
 
       !> Deallocate all components of the cache
@@ -118,6 +121,7 @@ subroutine reset(cache)
    if (allocated(cache%dcdr)) deallocate(cache%dcdr)
    if (allocated(cache%dcdL)) deallocate(cache%dcdL)
    if (allocated(cache%dqdr)) deallocate(cache%dqdr)
+   if (allocated(cache%efield)) deallocate(cache%efield)
 
 end subroutine reset
 

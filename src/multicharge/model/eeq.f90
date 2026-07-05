@@ -83,13 +83,16 @@ module multicharge_model_eeq
    !> Regularization of the square root CN dependence of the electronegativity
    real(wp), parameter :: reg = 1.0e-14_wp
 
+   !> Default scaling factor for the external electric field
+   real(wp), parameter :: default_efield_scale = 1.0_wp
+
 
 contains
 
 
 !> Create a new electronegativity equilibration model
 subroutine new_eeq_model(self, mol, error, chi, rad, eta, kcnchi, &
-   & cutoff, cn_exp, rcov, cn_max)
+   & cutoff, cn_exp, rcov, cn_max, efield_scale)
 
    !> Electronegativity equilibration model
    type(eeq_model), intent(out) :: self
@@ -124,11 +127,20 @@ subroutine new_eeq_model(self, mol, error, chi, rad, eta, kcnchi, &
    !> Maximum CN cutoff for CN
    real(wp), intent(in), optional :: cn_max
 
+   !> Scaling factor for the external electric field
+   real(wp), intent(in), optional :: efield_scale
+
    self%label = label_eeq
    self%chi = chi
    self%rad = rad
    self%eta = eta
    self%kcnchi = kcnchi
+
+   if (present(efield_scale)) then
+      self%efield_scale = efield_scale
+   else
+      self%efield_scale = default_efield_scale
+   end if
 
    call new_ncoord(self%ncoord, mol, cn_count%erf, error, &
       & cutoff=cutoff, kcn=cn_exp, rcov=rcov, cut=cn_max)
@@ -223,6 +235,14 @@ subroutine get_xvec(self, mol, cache, xvec)
    end do
    xvec(mol%nat + 1) = mol%charge
 
+   ! Potential of the external electric field at the atomic positions
+   if (allocated(cache%efield)) then
+      do iat = 1, mol%nat
+         xvec(iat) = xvec(iat) &
+            & + self%efield_scale * dot_product(mol%xyz(:, iat), cache%efield)
+      end do
+   end if
+
 end subroutine get_xvec
 
 
@@ -259,6 +279,15 @@ subroutine get_xvec_derivs(self, mol, cache, dxdr, dxdL)
       dxdr(:, :, iat) = tmp * cache%dcndr(:, :, iat)
       dxdL(:, :, iat) = tmp * cache%dcndL(:, :, iat)
    end do
+
+   ! External electric field, the potential moves with the atom
+   if (allocated(cache%efield)) then
+      do iat = 1, mol%nat
+         dxdr(:, iat, iat) = dxdr(:, iat, iat) + self%efield_scale * cache%efield
+         dxdL(:, :, iat) = dxdL(:, :, iat) &
+            & + self%efield_scale * outerprod(cache%efield, mol%xyz(:, iat))
+      end do
+   end if
 
 end subroutine get_xvec_derivs
 
@@ -790,6 +819,15 @@ subroutine add_model_gradient_0d(self, mol, cache, pvec, alpha, beta, gradient, 
    call self%ncoord%add_coordination_number_derivs(mol, cache%cntrans, dEdcn, &
       & gradient, sigma)
 
+   ! External electric field, the potential moves with the atom
+   if (allocated(cache%efield)) then
+      do iat = 1, mol%nat
+         dG = beta * pvec(iat) * self%efield_scale * cache%efield
+         gradient(:, iat) = gradient(:, iat) + dG
+         sigma(:, :) = sigma + outerprod(dG, mol%xyz(:, iat))
+      end do
+   end if
+
 end subroutine add_model_gradient_0d
 
 
@@ -887,6 +925,15 @@ subroutine add_model_gradient_pbc(self, mol, cache, pvec, alpha, beta, gradient,
 
    call self%ncoord%add_coordination_number_derivs(mol, cache%cntrans, dEdcn, &
       & gradient, sigma)
+
+   ! External electric field, the potential moves with the atom
+   if (allocated(cache%efield)) then
+      do iat = 1, mol%nat
+         dg = beta * pvec(iat) * self%efield_scale * cache%efield
+         gradient(:, iat) = gradient(:, iat) + dg
+         sigma(:, :) = sigma + outerprod(dg, mol%xyz(:, iat))
+      end do
+   end if
 
 end subroutine add_model_gradient_pbc
 

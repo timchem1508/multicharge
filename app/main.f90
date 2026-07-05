@@ -44,9 +44,10 @@ program main
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
    real(wp), allocatable :: charge
    integer, allocatable :: verbosity
+   real(wp), allocatable :: efield(:)
 
    call get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
-      & json, solver_input, verbosity, error)
+      & efield, json, solver_input, verbosity, error)
    if (allocated(error)) then
       write(error_unit, "(a)") error%message
       error stop
@@ -133,7 +134,7 @@ program main
    end if
 
    call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, &
-      & verbosity=verbosity, unit=output_unit)
+      & verbosity=verbosity, unit=output_unit, efield=efield)
    if (allocated(error)) then
       write(error_unit, "(a)") error%message
       error stop
@@ -185,6 +186,7 @@ subroutine help(unit)
       "-m, -model, --model <model>", "Choose the charge model (eeq or eeqbc)", &
       "-i, -input, --input <format>", "Hint for the format of the input file", &
       "-c, -charge, --charge <value>", "Provide the molecular charge", &
+      "-e, -efield, --efield <x>,<y>,<z>", "Provide the external electric field", &
       "-solver, --solver <type>", &
       & "Provide the partial charge solver: 'cg' or 'direct' (default)", &
       "-it, -maxiter, --maxiter <int>", "Provide the maximal number of CG iterations", &
@@ -215,7 +217,7 @@ subroutine version(unit)
 end subroutine version
 
 subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
-   & json, solver_input, verbosity, error)
+   & efield, json, solver_input, verbosity, error)
 
    !> Input file name
    character(len=:), allocatable, intent(out) :: input
@@ -234,6 +236,9 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
 
    !> Charge
    real(wp), allocatable, intent(out) :: charge
+
+   !> External electric field
+   real(wp), allocatable, intent(out) :: efield(:)
 
    !> Provide JSON output
    logical, intent(out) :: json
@@ -318,6 +323,23 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
          read(arg, *, iostat=iostat) charge
          if (iostat /= 0) then
             call fatal_error(error, "Invalid charge value")
+            exit
+         end if
+      case("-e", "-efield", "--efield")
+         if (allocated(efield)) then
+            call fatal_error(error, "Cannot use multiple electric fields")
+            exit
+         end if
+         iarg = iarg + 1
+         call get_argument(iarg, arg)
+         if (.not. allocated(arg)) then
+            call fatal_error(error, "Missing argument for electric field")
+            exit
+         end if
+         allocate(efield(3))
+         read(arg, *, iostat=iostat) efield
+         if (iostat /= 0) then
+            call fatal_error(error, "Invalid electric field value")
             exit
          end if
       case("-g", "-eg", "-grad", "--grad", "-egrad", "--egrad")

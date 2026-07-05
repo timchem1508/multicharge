@@ -32,7 +32,7 @@ module multicharge_model_eeqbc
    use multicharge_lattice, only: get_cutoff_trans, get_pair_extent
    use multicharge_model_cache, only: mchrg_cache
    use multicharge_model_hessian, only: coulomb_kernel, add_pair_hessian, &
-      & add_diagonal_blocks, add_chain_hessian
+      & add_pair_block, add_diagonal_blocks, add_chain_hessian
    use multicharge_model_type, only: mchrg_model_type
    implicit none
    private
@@ -116,6 +116,9 @@ module multicharge_model_eeqbc
    !> Default exponent of error function in bond capacitance
    real(wp), parameter :: default_kbc = 0.65_wp
 
+   !> Default scaling factor for the external electric field
+   real(wp), parameter :: default_efield_scale = 10.0_wp
+
    !> Bond capacitance cutoff in units of kbc*(r - rvdw)/rvdw, 0.5*erfc(6) < 0.05*epsilon
    real(wp), parameter :: cap_cutoff = 6.0_wp
 
@@ -128,7 +131,8 @@ contains
 
 !> Create a new bond capacitor electronegativity equilibration model
 subroutine new_eeqbc_model(self, mol, error, chi, rad, eta, kcnchi, kqchi, kqeta, &
-   & kqeta_pre, kcnrad, cap, avg_cn, rvdw, kbc, cutoff, cn_exp, rcov, en, cn_max)
+   & kqeta_pre, kcnrad, cap, avg_cn, rvdw, kbc, cutoff, cn_exp, rcov, en, cn_max, &
+   & efield_scale)
 
    !> Bond capacitor electronegativity equilibration model
    type(eeqbc_model), intent(out) :: self
@@ -190,6 +194,9 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, eta, kcnchi, kqchi, kqeta
    !> Maximum CN cutoff for CN
    real(wp), intent(in), optional :: cn_max
 
+   !> Scaling factor for the external electric field
+   real(wp), intent(in), optional :: efield_scale
+
    self%label = label_eeqbc
    self%chi = chi
    self%rad = rad
@@ -207,6 +214,12 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, eta, kcnchi, kqchi, kqeta
       self%kbc = kbc
    else
       self%kbc = default_kbc
+   end if
+
+   if (present(efield_scale)) then
+      self%efield_scale = efield_scale
+   else
+      self%efield_scale = default_efield_scale
    end if
 
    ! Coordination number
@@ -345,6 +358,14 @@ subroutine get_xvec(self, mol, cache, xvec)
    end do
    !$omp end parallel do
 
+   ! Potential of the external electric field at the atomic positions
+   if (allocated(cache%efield)) then
+      do iat = 1, mol%nat
+         cache%xtmp(iat) = cache%xtmp(iat) &
+            & + self%efield_scale * dot_product(mol%xyz(:, iat), cache%efield)
+      end do
+   end if
+
    call gemv(cache%cmat, cache%xtmp, xvec(:mol%nat))
    xvec(mol%nat + 1) = mol%charge
 
@@ -409,6 +430,15 @@ subroutine get_xvec_derivs(self, mol, cache, dxdr, dxdL)
          & + self%kqchi(izp) * cache%dqlocdL(:, :, iat)
    end do
    !$omp end parallel do
+
+   ! External electric field, the potential moves with the atom
+   if (allocated(cache%efield)) then
+      do iat = 1, mol%nat
+         dtmpdr(:, iat, iat) = dtmpdr(:, iat, iat) + self%efield_scale * cache%efield
+         dtmpdL(:, :, iat) = dtmpdL(:, :, iat) &
+            & + self%efield_scale * outerprod(cache%efield, mol%xyz(:, iat))
+      end do
+   end if
 
    call gemm(dtmpdr, cache%cmat, dxdr(:, :, :mol%nat))
    call gemm(dtmpdL, cache%cmat, dxdL(:, :, :mol%nat))
@@ -540,8 +570,9 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    real(wp), intent(inout) :: hessian(:, :)
 
    integer :: nat, iat, jat, izp, jzp, itr
-   logical :: periodic
+   logical :: periodic, has_field
    real(wp) :: rij(3), vec(3), uvec(3), r, gam, gi, gj, gii, gjj, gij, wpair
+   real(wp) :: field(3)
    real(wp) :: val, dr, drr, dg, drg, dgg, cap, dcap, ddcap, k, t, kw, th
    real(wp) :: udiff, piq, pjq, cross, term, ti, tj, li, lj, ri, rj, cij
    real(wp), allocatable :: width(:), dw(:), ddw(:), v(:), hard(:), dh(:), ddh(:)
@@ -561,6 +592,11 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
       & source=0.0_wp)
    allocate(mixed(3, nat, nat), mixed_loc(3, nat, nat), source=0.0_wp)
 
+   ! Scaled external electric field, its potential enters the electronegativity
+   has_field = allocated(cache%efield)
+   field(:) = 0.0_wp
+   if (has_field) field(:) = self%efield_scale * cache%efield
+
    do iat = 1, nat
       izp = mol%id(iat)
       ! Charge width w = rad exp(-kcnrad cn / avg_cn) and its CN derivatives
@@ -569,7 +605,7 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
       dw(iat) = -kw * width(iat)
       ddw(iat) = kw * kw * width(iat)
       v(iat) = -self%chi(izp) + self%kcnchi(izp) * cache%cn(iat) &
-         & + self%kqchi(izp) * cache%qloc(iat)
+         & + self%kqchi(izp) * cache%qloc(iat) + dot_product(mol%xyz(:, iat), field)
       ! Hardness with tanh-clipped local charge dependence
       th = tanh(self%kqeta(izp) * cache%qloc(iat))
       hard(iat) = self%eta(izp) + self%kqeta_pre * th + sqrt2pi / width(iat)
@@ -583,7 +619,8 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    ! Pairs own their off-diagonal entries, the O(N) diagonals are summed per thread
    ! and only written in the critical region
    !$omp parallel default(none) &
-   !$omp shared(self, mol, cache, adj, hessian, periodic, width, dw, ddw, v, &
+   !$omp shared(self, mol, cache, adj, hessian, periodic, has_field, field, &
+   !$omp& width, dw, ddw, v, &
    !$omp& hard, dh, ddh, dhq, ddhq, second, second_loc, mixed, mixed_loc, nat, &
    !$omp& dEdcn, dEdqloc) &
    !$omp private(iat, jat, izp, jzp, itr, rij, vec, uvec, r, gam, &
@@ -670,6 +707,13 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
             mixed_loc(:, jat, iat) = mixed_loc(:, jat, iat) - uvec * dcap * li
             mixed_loc(:, iat, jat) = mixed_loc(:, iat, jat) + uvec * dcap * lj
             mixed_loc_diag_local(:, jat) = mixed_loc_diag_local(:, jat) - uvec * dcap * lj
+
+            ! The field potential moves with the atoms, coupling to the capacitance
+            if (has_field) then
+               call add_pair_block(iat, jat, dcap * udiff &
+                  & * (outerprod(uvec, field) + outerprod(field, uvec)), &
+                  & hessian, diagonal_local)
+            end if
          end do
       end do
    end do
@@ -1957,6 +2001,13 @@ subroutine add_model_gradient_0d(self, mol, cache, pvec, alpha, beta, gradient, 
       dEdcn_local(iat) = dEdcn_local(iat) &
          & - sqrt2pi * dwidth(iat) / width(iat)**2 * pq_i * cache%cmat(iat, iat) &
          & * alpha + cpvec(iat) * self%kcnchi(izp) * beta
+
+      ! 5. External electric field, the potential moves with the atom
+      if (allocated(cache%efield)) then
+         dG = cpvec(iat) * beta * self%efield_scale * cache%efield
+         gradient_local(:, iat) = gradient_local(:, iat) + dG
+         sigma_local(:, :) = sigma_local + outerprod(dG, mol%xyz(:, iat))
+      end if
    end do
    !$omp end do
    !$omp critical (eeqbc_add_model_gradient_0d_)
@@ -2123,6 +2174,14 @@ subroutine add_model_gradient_3d(self, mol, cache, pvec, alpha, beta, gradient, 
       dEdcn_local(iat) = dEdcn_local(iat) &
          & - sqrt2pi * dwidth(iat) / width(iat)**2 * pq_i * cache%cmat(iat, iat) &
          & * alpha + (cpvec(iat) - ctmp * pvec(iat)) * self%kcnchi(izp) * beta
+
+      ! 6. External electric field, the potential moves with the atom
+      if (allocated(cache%efield)) then
+         dG = (cpvec(iat) - ctmp * pvec(iat)) * beta * self%efield_scale &
+            & * cache%efield
+         gradient_local(:, iat) = gradient_local(:, iat) + dG
+         sigma_local(:, :) = sigma_local + outerprod(dG, mol%xyz(:, iat))
+      end if
    end do
    !$omp end do
    !$omp critical (eeqbc_add_model_gradient_3d_)

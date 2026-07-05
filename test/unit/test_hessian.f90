@@ -71,6 +71,9 @@ module test_hessian
       & 0.0_wp,  0.0_wp, 0.0_wp, &
       & 0.5_wp, -0.2_wp, 6.1_wp], [3, 3])
 
+   !> External electric field with components along every axis
+   real(wp), parameter :: efield(3) = [0.02_wp, -0.03_wp, 0.01_wp]
+
 
 contains
 
@@ -84,6 +87,8 @@ subroutine collect_hessian(testsuite)
    testsuite = [ &
       & new_unittest("eeq-molecule", test_eeq_molecule), &
       & new_unittest("eeqbc-molecule", test_eeqbc_molecule), &
+      & new_unittest("eeq-efield", test_eeq_efield), &
+      & new_unittest("eeqbc-efield", test_eeqbc_efield), &
       & new_unittest("eeq-cn-cap", test_eeq_cn_cap), &
       & new_unittest("eeqbc-cn-cap", test_eeqbc_cn_cap), &
       & new_unittest("eeq-charged", test_eeq_charged), &
@@ -98,6 +103,8 @@ subroutine collect_hessian(testsuite)
       & new_unittest("eeqbc-2d", test_eeqbc_2d), &
       & new_unittest("eeq-3d", test_eeq_3d), &
       & new_unittest("eeqbc-3d", test_eeqbc_3d), &
+      & new_unittest("eeq-3d-efield", test_eeq_3d_efield), &
+      & new_unittest("eeqbc-3d-efield", test_eeqbc_3d_efield), &
       & new_unittest("eeq-3d-cn-cap", test_eeq_3d_cn_cap), &
       & new_unittest("eeqbc-3d-cn-cap", test_eeqbc_3d_cn_cap), &
       & new_unittest("eeq-3d-urea", test_eeq_3d_urea), &
@@ -141,6 +148,34 @@ subroutine test_eeqbc_molecule(error)
    call check_hessian(error, mol, mchrg_model%eeqbc2025)
 
 end subroutine test_eeqbc_molecule
+
+
+!> EEQ charge Hessian of a molecule in an external electric field
+subroutine test_eeq_efield(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "01")
+   call check_hessian(error, mol, mchrg_model%eeq2019, efield=efield)
+
+end subroutine test_eeq_efield
+
+
+!> EEQBC charge Hessian of a molecule in an external electric field
+subroutine test_eeqbc_efield(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "01")
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, efield=efield)
+
+end subroutine test_eeqbc_efield
 
 
 !> EEQ charge Hessian with a reduced coordination-number cap
@@ -347,6 +382,36 @@ subroutine test_eeqbc_3d(error)
 end subroutine test_eeqbc_3d
 
 
+!> EEQ charge Hessian of a charged 3D cell in an external electric field
+subroutine test_eeq_3d_efield(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
+      & periodic=[.true., .true., .true.])
+   call check_hessian(error, mol, mchrg_model%eeq2019, efield=efield)
+
+end subroutine test_eeq_3d_efield
+
+
+!> EEQBC charge Hessian of a charged 3D cell in an external electric field
+subroutine test_eeqbc_3d_efield(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
+      & periodic=[.true., .true., .true.])
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, efield=efield)
+
+end subroutine test_eeqbc_3d_efield
+
+
 !> EEQ charge Hessian in 3D with a reduced coordination-number cap
 subroutine test_eeq_3d_cn_cap(error)
 
@@ -466,7 +531,7 @@ end subroutine test_eeqbc_3d_halfcell
 
 
 !> Instantiate the requested charge model and verify its second response.
-subroutine check_hessian(error, mol, model_id, cn_cut)
+subroutine check_hessian(error, mol, model_id, cn_cut, efield)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -479,6 +544,9 @@ subroutine check_hessian(error, mol, model_id, cn_cut)
 
    !> Optional coordination-number cutoff override to probe smooth-cap curvature
    real(wp), intent(in), optional :: cn_cut
+
+   !> Optional external electric field
+   real(wp), intent(in), optional :: efield(:)
 
    class(mchrg_model_type), allocatable :: model
 
@@ -494,13 +562,13 @@ subroutine check_hessian(error, mol, model_id, cn_cut)
    if (allocated(error)) return
 
    if (present(cn_cut)) model%ncoord%cut = cn_cut
-   call check_response(error, mol, model)
+   call check_response(error, mol, model, efield)
 
 end subroutine check_hessian
 
 
 !> Independent reference: central differences of the weighted first response.
-subroutine check_response(error, mol, model)
+subroutine check_response(error, mol, model, efield)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -510,6 +578,9 @@ subroutine check_response(error, mol, model)
 
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: model
+
+   !> Optional external electric field
+   real(wp), intent(in), optional :: efield(:)
 
    type(mchrg_cache) :: cache
    real(wp), parameter :: step = 1.0e-4_wp
@@ -524,7 +595,8 @@ subroutine check_response(error, mol, model)
       & again(3 * n, 3 * n), dqdr(3, n, n), dqdL(3, 3, n), plus(3 * n))
    weights = [(sin(real(2 * i, wp)), i = 1, n)]
 
-   call get_charges(model, mol, error, q, cache=cache, hessian=.true.)
+   call get_charges(model, mol, error, q, cache=cache, hessian=.true., &
+      & efield=efield)
    if (allocated(error)) return
 
    hess = 0.0_wp
@@ -536,12 +608,12 @@ subroutine check_response(error, mol, model)
          col = 3 * (j - 1) + a
          xyz = mol%xyz(a, j)
          mol%xyz(a, j) = xyz + step
-         call get_charges(model, mol, error, q, dqdr, dqdL)
+         call get_charges(model, mol, error, q, dqdr, dqdL, efield=efield)
          if (allocated(error)) return
 
          plus = matmul(reshape(dqdr, [3 * n, n]), weights)
          mol%xyz(a, j) = xyz - step
-         call get_charges(model, mol, error, q, dqdr, dqdL)
+         call get_charges(model, mol, error, q, dqdr, dqdL, efield=efield)
          if (allocated(error)) return
 
          numeric(:, col) = (plus - matmul(reshape(dqdr, [3 * n, n]), weights)) &

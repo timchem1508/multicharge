@@ -48,6 +48,8 @@ module multicharge_model_type
       real(wp), allocatable :: eta(:)
       !> CN scaling factor for electronegativity
       real(wp), allocatable :: kcnchi(:)
+      !> Scaling factor for the external electric field
+      real(wp) :: efield_scale = 1.0_wp
       !> Coordination number
       class(ncoord_type), allocatable :: ncoord
       !> Electronegativity weighted CN for local charge
@@ -216,7 +218,8 @@ module multicharge_model_type
 contains
 
 !> Solve the charge model equations for the system prepared in the cache
-subroutine solve(self, mol, solver, cache, error, energy, qvec, verbosity, unit)
+subroutine solve(self, mol, solver, cache, error, energy, qvec, verbosity, unit, &
+   & efield)
 
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: self
@@ -245,6 +248,9 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, verbosity, unit)
    !> Optional output unit
    integer, intent(in), optional :: unit
 
+   !> Optional external electric field, kept in the cache for the derivatives
+   real(wp), intent(in), optional :: efield(:)
+
    integer :: print_level, print_unit
    real(wp) :: lambda
    real(wp), allocatable :: xvec(:), ones(:), qchi(:)
@@ -257,6 +263,13 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, verbosity, unit)
 
    ! New matrices and charges invalidate their inverse
    if (allocated(cache%ainv)) deallocate(cache%ainv)
+
+   ! The external field enters the electronegativities and all their derivatives
+   if (present(efield)) then
+      cache%efield = efield
+   else
+      if (allocated(cache%efield)) deallocate(cache%efield)
+   end if
 
    call tmr%push("total")
 
