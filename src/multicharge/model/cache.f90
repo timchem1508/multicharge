@@ -20,6 +20,7 @@
 module multicharge_model_cache
    use mctc_env, only : wp
    use mctc_wignerseitz, only : wignerseitz_cell
+   use multicharge_ewald, only : ewald_data
    implicit none
    private
 
@@ -32,17 +33,14 @@ module multicharge_model_cache
       !> Coordination number array
       real(wp), allocatable :: cn(:)
 
-      !> Ewald separation parameter
-      real(wp) :: alpha
-
       !> Wigner-Seitz cell
       type(wignerseitz_cell) :: wsc
 
-      !> Direct-space lattice translations (EEQ: Ewald sum, EEQ-BC: coordination number cutoff)
-      real(wp), allocatable :: dtrans(:, :)
+      !> Periodic Ewald geometry, splitting parameter and lattice translations (EEQ)
+      type(ewald_data) :: ewald
 
-      !> Half-space reciprocal lattice vectors of the Ewald sum
-      real(wp), allocatable :: rtrans(:, :)
+      !> Lattice translations within the coordination number cutoff (EEQ-BC)
+      real(wp), allocatable :: trans(:, :)
 
       !> Local charges
       real(wp), allocatable :: qloc(:)

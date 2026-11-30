@@ -22,7 +22,6 @@
 !> *J. Chem. Phys.*, **2025**, 162, 214109.
 !> DOI: [10.1063/5.0268978](https://dx.doi.org/10.1063/5.0268978)
 module multicharge_model_eeqbc
-   use mctc_cutoff, only: get_lattice_points
    use mctc_env, only: error_type, fatal_error, wp
    use mctc_io, only: structure_type
    use mctc_io_constants, only: pi
@@ -207,9 +206,7 @@ subroutine update(self, mol, error, cache, trans, grad)
       call self%local_charge(mol, trans, cache%qloc)
    end if
 
-   call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, &
-      & cache%dtrans, error)
-   if (allocated(error)) return
+   cache%trans = trans
 
    if (any(mol%periodic)) then
       ! Set up the Wigner-Seitz cell
@@ -244,9 +241,9 @@ subroutine get_capacitance_matrix(self, mol, ndim, cache)
 
    if (any(mol%periodic)) then
       ! Sum over all Wigner-Seitz images
-      call get_cmat_3d(self, mol, cache%wsc, cache%dtrans, cache%cmat)
+      call get_cmat_3d(self, mol, cache%wsc, cache%trans, cache%cmat)
       if (cache%grad) then
-         call get_dcmat_3d(self, mol, cache%wsc, cache%dtrans, cache%dcdr, cache%dcdL)
+         call get_dcmat_3d(self, mol, cache%wsc, cache%trans, cache%dcdr, cache%dcdL)
       end if
    else
       call get_cmat_0d(self, mol, cache%cmat)
@@ -297,7 +294,7 @@ subroutine get_xvec(self, mol, ndim, cache, xvec)
          do img = 1, cache%wsc%nimg(iat, iat)
             vec = cache%wsc%trans(:, cache%wsc%tridx(img, iat, iat))
 
-            call get_cpair_dir(self%kbc, vec, cache%dtrans, rvdw, capi, capi, ctmp)
+            call get_cpair_dir(self%kbc, vec, cache%trans, rvdw, capi, capi, ctmp)
             csum = csum + ctmp
          end do
          xvec(iat) = xvec(iat) - wsw * csum * cache%xtmp(iat)
@@ -368,7 +365,7 @@ subroutine get_xvec_derivs(self, mol, ndim, cache, dxdr, dxdL)
          csum = 0.0_wp
          do img = 1, cache%wsc%nimg(iat, iat)
             vec = cache%wsc%trans(:, cache%wsc%tridx(img, iat, iat))
-            call get_cpair_dir(self%kbc, vec, cache%dtrans, rvdw, capi, capi, ctmp)
+            call get_cpair_dir(self%kbc, vec, cache%trans, rvdw, capi, capi, ctmp)
             csum = csum + ctmp
          end do
          csum = csum * wsw
@@ -406,7 +403,7 @@ subroutine get_xvec_derivs(self, mol, ndim, cache, dxdr, dxdL)
             dS_sum(:, :) = 0.0_wp
             do img = 1, cache%wsc%nimg(jat, iat)
                vec = rij + cache%wsc%trans(:, cache%wsc%tridx(img, jat, iat))
-               call get_dcpair_dir(self%kbc, vec, cache%dtrans, rvdw, capi, capj, &
+               call get_dcpair_dir(self%kbc, vec, cache%trans, rvdw, capi, capj, &
                   & dG, dS)
                dS_sum = dS_sum + dS
             end do
@@ -530,8 +527,8 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
          do img = 1, nimg
             rij = mol%xyz(:, iat)-mol%xyz(:, jat)
             if (periodic) rij = rij-cache%wsc%trans(:, cache%wsc%tridx(img, jat, iat))
-            do itr = 1, size(cache%dtrans, 2)
-               vec = rij+cache%dtrans(:, itr)
+            do itr = 1, size(cache%trans, 2)
+               vec = rij+cache%trans(:, itr)
                r = norm2(vec)
                if (r < eps) cycle
                call coulomb_kernel(r, gam, val, dr, drr, dg, drg, dgg)
@@ -574,8 +571,8 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
       end do
    end do
 
-   call self%ncoord%add_coordination_number_hessian(mol, cache%dtrans, dEdcn, hessian)
-   call self%ncoord_en%add_coordination_number_hessian(mol, cache%dtrans, dEdqloc, hessian)
+   call self%ncoord%add_coordination_number_hessian(mol, cache%trans, dEdcn, hessian)
+   call self%ncoord_en%add_coordination_number_hessian(mol, cache%trans, dEdqloc, hessian)
    call add_chain_hessian(cache%dcndr, mixed, hessian, second)
    call add_chain_hessian(cache%dqlocdr, mixed_loc, hessian)
 end subroutine add_model_hessian
@@ -589,7 +586,7 @@ subroutine get_coulomb_matrix(self, mol, ndim, cache)
    call ensure_shape(cache%amat, ndim, ndim)
 
    if (any(mol%periodic)) then
-      call get_amat_3d(self, mol, cache%wsc, cache%dtrans, cache%cn, cache%qloc, cache%cmat, cache%amat)
+      call get_amat_3d(self, mol, cache%wsc, cache%trans, cache%cn, cache%qloc, cache%cmat, cache%amat)
    else
       call get_amat_0d(self, mol, cache%cn, cache%qloc, cache%cmat, cache%amat)
    end if
@@ -753,7 +750,7 @@ subroutine get_coulomb_derivs(self, mol, ndim, cache, qvec, dadr, dadL)
    allocate(atrace(3, mol%nat))
 
    if (any(mol%periodic)) then
-      call get_damat_3d(self, mol, cache%wsc, cache%dtrans, cache%cn, &
+      call get_damat_3d(self, mol, cache%wsc, cache%trans, cache%cn, &
          & cache%qloc, qvec, cache%dcndr, cache%dcndL, cache%dqlocdr, &
          & cache%dqlocdL, cache%cmat, cache%dcdr, cache%dcdL, dadr, dadL, atrace)
 
