@@ -45,3 +45,19 @@ option(
   yield: true,
   description: 'enable ILP64 LAPACK/BLAS',
 )
+
+option(
+  'cuda',
+  type: 'boolean',
+  value: false,
+  yield: true,
+  description: 'enable CUDA Fortran / OpenACC GPU acceleration (requires nvfortran)',
+)
+
+option(
+  'gpu_arch',
+  type: 'string',
+  value: '',
+  yield: true,
+  description: 'optional NVIDIA GPU architecture target(s), e.g. cc80 or cc80,cc89',
+)

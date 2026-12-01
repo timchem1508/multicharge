@@ -24,6 +24,7 @@ program main
    & new_eeqbc2025_model, get_multicharge_version, &
    & write_ascii_model, write_ascii_properties, write_ascii_results
    use multicharge_model_type, only: hess_index, mchrg_hessian
+   use multicharge_gpu_state, only: set_gpu_enabled
    use multicharge_output, only: json_results
    use multicharge_solver, only: new_mchrg_solver, mchrg_solver_type, direct_solver, &
    & cg_solver, mchrg_solver_input, cg_input, direct_input
@@ -342,6 +343,8 @@ subroutine help(unit)
       "-cut, -cutoff, --cutoff <real>", &
       & "Cutoff for neighborlist generation in Bohrs (default: 29.0 Bohr,", &
       "", "33.0 Bohr with charge gradient or Hessian)", &
+      "-gpu, --gpu / -no-gpu, --no-gpu", &
+      & "Enable or disable CUDA GPU acceleration (default: on if built with CUDA)", &
       "-v, -verbose, --verbose", "Show more", &
       "-s, -silent, --silent", "Show less", &
       "-j, -json, --json", &
@@ -449,7 +452,7 @@ subroutine get_arguments(input, model_id, use_nlist, cutoff,  &
          verbosity = verbosity - 1
          case default
          if (.not. allocated(input)) then
-            call move_alloc(arg, input)
+            input = arg
             cycle
          end if
          call fatal_error(error, "Too many positional arguments present")
@@ -555,6 +558,10 @@ subroutine get_arguments(input, model_id, use_nlist, cutoff,  &
          end if
          case("-nlist", "-list", "--nlist")
          use_nlist = .true.
+         case("-gpu", "--gpu")
+         call set_gpu_enabled(.true.)
+         case("-no-gpu", "--no-gpu")
+         call set_gpu_enabled(.false.)
          case("-cut", "-cutoff", "--cutoff")
          iarg = iarg + 1
          call get_argument(iarg, arg)

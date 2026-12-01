@@ -22,6 +22,9 @@ module multicharge_solver_cg
    use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr, spmm_csr
    use mctc_io_structure_atomsort, only : get_spatial_order
    use multicharge_blas, only : axpy, dot, gemm, scal, symv
+   use multicharge_gpu_state, only : gpu_offload_csr
+   use multicharge_gpu_solver, only : gpu_cg_solve_csr, gpu_cg_solve_block_csr
+   use multicharge_gpu_invert, only : gpu_invert_list_csr
    use multicharge_lapack, only : potrf, potrs, syevd
    use multicharge_solver_type, only : mchrg_solver_input, mchrg_solver_type
    implicit none
@@ -46,6 +49,12 @@ module multicharge_solver_cg
       !> Whether to use a neighborlist representation
       logical, allocatable :: use_nlist
    end type cg_input
+
+   !> Portable constructor for cg_input (avoids compiler bugs with omitted
+   !> allocatable scalar components in structure constructors)
+   interface cg_input
+      module procedure :: new_cg_input
+   end interface cg_input
 
    !> Conjugate-gradient solver with a Jacobi preconditioner
    type, extends(mchrg_solver_type) :: cg_solver
@@ -103,6 +112,36 @@ module multicharge_solver_cg
 
 
 contains
+
+
+!> Construct a cg_input value with optional parameters
+pure function new_cg_input(cgmiter, cgtol, invtol, verbosity, use_nlist) &
+   & result(input)
+   !> Maximum number of iterations
+   integer, intent(in), optional :: cgmiter
+
+   !> Convergence tolerance
+   real(wp), intent(in), optional :: cgtol
+
+   !> Convergence tolerance of the block CG for the inverse on a neighborlist
+   real(wp), intent(in), optional :: invtol
+
+   !> Output verbosity
+   integer, intent(in), optional :: verbosity
+
+   !> Whether to use a neighborlist representation
+   logical, intent(in), optional :: use_nlist
+
+   !> Constructed solver input
+   type(cg_input) :: input
+
+   if (present(cgmiter)) input%cgmiter = cgmiter
+   if (present(cgtol)) input%cgtol = cgtol
+   if (present(invtol)) input%invtol = invtol
+   if (present(verbosity)) input%verbosity = verbosity
+   if (present(use_nlist)) input%use_nlist = use_nlist
+
+end function new_cg_input
 
 
 !> Construct a conjugate-gradient solver from its input configuration
@@ -249,6 +288,17 @@ subroutine solve(self, amat, alist, xvec, vrhs, ainv, cpq, list, new_unit, error
    tol = self%cgtol
    tol_square = tol**2
    maxit = self%cgmiter
+
+   if (nlist) then
+      if (gpu_offload_csr(ndim, size(list%nlat, kind=i8))) then
+         if (self%verbosity > 1) call timer%push("total")
+         call gpu_cg_solve_csr(ndim, alist, list, xvec, vrhs, maxit, tol, error)
+         if (allocated(error)) return
+         if (self%verbosity > 1) call timer%pop
+         call print_cg_final(unit, timer, self%verbosity)
+         return
+      end if
+   end if
 
    allocate(res(ndim), dir(ndim), precres(ndim), Adir(ndim), prec(ndim))
 
@@ -468,6 +518,18 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
    tol = self%cgtol
    tol_square = tol**2
    maxit = self%cgmiter
+
+   if (nlist) then
+      if (gpu_offload_csr(ndim, size(list%nlat, kind=i8))) then
+         if (self%verbosity > 1) call timer%push("total")
+         call gpu_cg_solve_block_csr(ndim, nrhs, alist, list, bmat, xmat, maxit, &
+            & tol, error, niter=niter)
+         if (allocated(error)) return
+         if (self%verbosity > 1) call timer%pop
+         call print_cg_final(unit, timer, self%verbosity)
+         return
+      end if
+   end if
 
    allocate(res(ndim, nrhs), dir(ndim, nrhs), precres(ndim, nrhs), &
       & adir(ndim, nrhs), prec(ndim), bnorm(nrhs), resnorm(nrhs), &
@@ -757,6 +819,7 @@ subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
    integer :: nsub, niter, maxsub, maxiter
    integer(i8) :: sumsub, sumiter
    real(wp) :: tblk(3), sumtime(3)
+   integer(i8) :: gpu_stats(5)
    ! Solver for the blocks without output
    type(cg_solver) :: blksolver
    integer :: unit
@@ -804,6 +867,28 @@ subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
       unit = new_unit
    else
       unit = output_unit
+   end if
+
+   if (gpu_offload_csr(ndim, size(list%nlat, kind=i8))) then
+      call gpu_invert_list_csr(alist, list, hlist, ainvlist, self%cgmiter, &
+         & self%invtol, xyz=xyz, error=error, stats_out=gpu_stats)
+      if (allocated(error)) return
+      if (self%verbosity > 0) then
+         nblk = int(gpu_stats(1))
+         write(unit, '(a, 1x, i0, a, i0, a)') &
+            & "Inverse on neighborlist blocks   :", nblk, " of ", &
+            & min(block_size_def, ndim), " columns (GPU)"
+         write(unit, '(a, 1x, f0.1, a, i0)') &
+            & "Subsystem atoms per block        :", &
+            & real(gpu_stats(2), wp) / max(1, nblk), ", max ", gpu_stats(3)
+         write(unit, '(a, 1x, f0.1, a, i0)') &
+            & "Block CG iterations per block    :", &
+            & real(gpu_stats(4), wp) / max(1, nblk), ", max ", gpu_stats(5)
+         write(unit, '(a, 1x, es9.2)') "Block CG tolerance               :", &
+            & self%invtol
+         write(unit, '(a)') ''
+      end if
+      return
    end if
 
    ! Blocks of spatially close atoms

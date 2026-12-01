@@ -40,6 +40,12 @@ module multicharge_model_eeqbc
    use multicharge_hessian, only : mchrg_hessian
    use multicharge_model_type, only : get_dir_trans, mchrg_model_type
    use multicharge_blas, only : gemm, gemv, symv
+   use multicharge_gpu_state, only : gpu_offload_csr
+   use multicharge_gpu_eeqbc, only : gpu_cmat_0d_list, gpu_amat_0d_list, &
+      & gpu_dcmat_0d_list, gpu_grad_0d_list, gpu_cmat_3d_list, &
+      & gpu_amat_3d_list, gpu_dcmat_3d_list, gpu_grad_3d_list
+   use multicharge_gpu_eeqbc_deriv, only : gpu_xvec_derivs_0d_list, &
+      & gpu_damat_0d_list, gpu_explicit_hessian_0d_list
    use multicharge_linal, only : add_chain_products, get_transposed_positions, &
       & add_strain_block, add_strain_virial
    use multicharge_ncoord, only : local_charge, update_ncoord_list, &
@@ -649,6 +655,15 @@ subroutine get_xvec_derivs_0d_list(self, mol, list, cache, beta)
    if (.not. allocated(cache%tpos)) call get_transposed_positions(list, cache%tpos)
    if (.not. allocated(cache%cninl)) call get_cn_entries_list(mol, list, cache, &
       & cache%tpos, cache%cninl, cache%cnpos)
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_xvec_derivs_0d_list(mol, list, beta, self%kbc, cache%tpos, &
+         & cache%hinl, cache%cninl, cache%cnpos, cache%cnmap, cache%clist, &
+         & cache%xtmp, cache%dcdrdiag, cache%dcdL, cache%dcndrlist, &
+         & cache%dqlocdrlist, cache%dcndL, cache%dqlocdL, self%kcnchi, &
+         & self%kqchi, self%cap, self%rvdw, cache%dabdrlist, cache%dabdL)
+      return
+   end if
    allocate(dtmpdL(3, 3, mol%nat))
    !$omp parallel do default(none) schedule(runtime) &
    !$omp shared(self, mol, cache, dtmpdL) private(iat, izp)
@@ -1227,6 +1242,16 @@ subroutine get_damat_0d_list(self, mol, list, cache, alpha, p, dlist, dadL)
    real(wp), allocatable :: rad(:), drad(:), drow(:, :)
    integer, allocatable :: pos(:)
 
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_damat_0d_list(mol, list, alpha, self%kbc, self%kqeta_pre, &
+         & cache%tpos, cache%hinl, cache%cninl, cache%cnpos, cache%cnmap, &
+         & cache%cn, cache%qloc, cache%clist, p, cache%dcdrdiag, cache%dcdL, &
+         & cache%dcndrlist, cache%dqlocdrlist, cache%dcndL, cache%dqlocdL, &
+         & self%rad, self%avg_cn, self%kcnrad, self%eta, self%kqeta, &
+         & self%cap, self%rvdw, dlist, dadL)
+      return
+   end if
+
    allocate(rad(mol%nat), drad(mol%nat))
    kmax = int(maxval(list%inl(2:mol%nat + 1) - list%inl(:mol%nat)))
 
@@ -1685,6 +1710,13 @@ subroutine get_amat_0d_list(self, mol, list, cache)
    real(wp) :: vec(3), r2, gam2, tmp, norm_cn, radi, radj
    real(wp), allocatable :: rad(:)
 
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_amat_0d_list(mol, list, cache%cn, cache%qloc, cache%clist, &
+         & self%rad, self%avg_cn, self%kcnrad, self%eta, self%kqeta, &
+         & self%kqeta_pre, cache%alist, cache%gpu)
+      return
+   end if
+
    ! Zero out global shared target arrays upfront
    cache%alist(:) = 0.0_wp
    allocate(rad(mol%nat))
@@ -1831,6 +1863,13 @@ subroutine get_amat_3d_list(self, mol, list, cache)
    real(wp), allocatable :: rad(:), dtrans(:, :)
 
    call get_dir_trans(mol, dtrans, cutoff)
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_amat_3d_list(mol, list, cache%wsc, dtrans, cache%cn, &
+         & cache%qloc, cache%clist, self%rad, self%avg_cn, self%kcnrad, &
+         & self%eta, self%kqeta, self%cap, self%rvdw, self%kbc, &
+         & self%kqeta_pre, cache%alist, cache%gpu)
+      return
+   end if
    allocate(rad(mol%nat))
 
    ! Zero out global shared target arrays upfront
@@ -2095,6 +2134,12 @@ subroutine get_cmat_0d_list(self, mol, list, cache)
    real(wp) :: vec(3), rvdw, tmp, capi, capj, r1
    real(wp), allocatable :: diag(:), diag_local(:)
 
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_cmat_0d_list(mol, list, self%cap, self%rvdw, self%kbc, &
+         & cache%clist, cache%gpu)
+      return
+   end if
+
    cache%clist(:) = 0.0_wp
    allocate(diag(mol%nat), source=0.0_wp)
 
@@ -2230,6 +2275,12 @@ subroutine get_cmat_3d_list(self, mol, list, cache)
    real(wp), allocatable :: diag(:), diag_local(:)
 
    call get_dir_trans(mol, dtrans, cutoff)
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_cmat_3d_list(mol, list, cache%wsc, dtrans, self%cap, &
+         & self%rvdw, self%kbc, cache%clist, cache%gpu)
+      return
+   end if
 
    cache%clist(:) = 0.0_wp
    allocate(diag(mol%nat), source=0.0_wp)
@@ -2466,6 +2517,12 @@ subroutine get_dcmat_0d_list(self, mol, list, cache)
 
    real(wp), allocatable :: dcdrdiag_local(:, :), dcdL_local(:, :, :)
 
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_dcmat_0d_list(mol, list, self%cap, self%rvdw, self%kbc, &
+         & cache%dcdrdiag, cache%dcdL, cache%gpu)
+      return
+   end if
+
    cache%dcdrdiag(:, :) = 0.0_wp
    cache%dcdL(:, :, :) = 0.0_wp
 
@@ -2602,6 +2659,12 @@ subroutine get_dcmat_3d_list(self, mol, list, cache)
    real(wp), allocatable :: dcdrdiag_local(:, :), dcdL_local(:, :, :)
 
    call get_dir_trans(mol, dtrans, cutoff)
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_dcmat_3d_list(mol, list, cache%wsc, dtrans, self%cap, &
+         & self%rvdw, self%kbc, cache%dcdrdiag, cache%dcdL, cache%gpu)
+      return
+   end if
 
    cache%dcdrdiag(:, :) = 0.0_wp
    cache%dcdL(:, :, :) = 0.0_wp
@@ -2779,6 +2842,20 @@ subroutine get_grad_0d_list(self, mol, list, cache, p, gradient, sigma, alphain,
    allocate(qlocacc(mol%nat), cnacc(mol%nat))
    qlocacc = 0.0_wp
    cnacc = 0.0_wp
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_grad_0d_list(mol, list, cache%cn, cache%qloc, cache%clist, &
+         & cache%vrhs, cache%xtmp, cache%dcdrdiag, cache%dcdL, p, self%rad, &
+         & self%avg_cn, self%kcnrad, self%eta, self%kqeta, self%kcnchi, &
+         & self%kqchi, self%cap, self%rvdw, self%kbc, self%kqeta_pre, alpha, &
+         & beta, gradient, sigma, cnacc, qlocacc, cache%gpu)
+      call self%ncoord%add_coordination_number_derivs_list(mol, dtrans, cnacc, &
+         & gradient, sigma, list)
+      call self%ncoord_en%add_coordination_number_derivs_list(mol, dtrans, &
+         & qlocacc, gradient, sigma, list)
+      deallocate(qlocacc, cnacc, dtrans)
+      return
+   end if
 
    allocate(v(mol%nat))
    call spsymv_csr(mol%nat, cache%clist, list%inl, list%nlat, p, v, uplo='U')
@@ -3107,6 +3184,21 @@ subroutine get_grad_3d_list(self, mol, list, cache, p, gradient, sigma, alphain,
    allocate(qlocacc(mol%nat), cnacc(mol%nat))
    qlocacc = 0.0_wp
    cnacc = 0.0_wp
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_grad_3d_list(mol, list, cache%wsc, dtrans, cache%cn, &
+         & cache%qloc, cache%clist, cache%vrhs, cache%xtmp, cache%dcdrdiag, &
+         & cache%dcdL, p, self%rad, self%avg_cn, self%kcnrad, self%eta, &
+         & self%kqeta, self%kcnchi, self%kqchi, self%cap, self%rvdw, self%kbc, &
+         & self%kqeta_pre, alpha, beta, gradient, sigma, cnacc, qlocacc, &
+         & cache%gpu)
+      call self%ncoord%add_coordination_number_derivs_list(mol, dtrans, cnacc, &
+         & gradient, sigma, list)
+      call self%ncoord_en%add_coordination_number_derivs_list(mol, dtrans, &
+         & qlocacc, gradient, sigma, list)
+      deallocate(qlocacc, cnacc, dtrans)
+      return
+   end if
 
    allocate(sigma_local(3, 3), source=0.0_wp)
 
@@ -4548,6 +4640,28 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, &
    if (present(alphain)) alpha = alphain
    beta = 1.0_wp
    if (present(betain)) beta = betain
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      allocate(cnacc(mol%nat), qlocacc(mol%nat), source=0.0_wp)
+      call gpu_explicit_hessian_0d_list(mol, list, hessian%list, alpha, beta, &
+         & self%kbc, self%kqeta_pre, cache%hinl, cache%cninl, cache%cnpos, &
+         & cache%cnmap, cache%cn, cache%qloc, cache%clist, cache%vrhs, &
+         & cache%xtmp, p, cache%dcndrlist, cache%dqlocdrlist, cache%dcndL, &
+         & cache%dqlocdL, self%rad, self%avg_cn, self%kcnrad, self%eta, &
+         & self%kqeta, self%kcnchi, self%kqchi, self%cap, self%rvdw, &
+         & hessian%hesslist, cnacc, qlocacc, el4, present(elst))
+      call self%ncoord%add_coordination_number_hessian_list(mol, dtrans, cnacc, &
+         & hessian%list, hessian%hesslist, el4)
+      call self%ncoord_en%add_coordination_number_hessian_list(mol, dtrans, &
+         & qlocacc, hessian%list, hessian%hesslist, el4)
+      if (present(elst)) then
+         call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, &
+            & cnacc, qlocacc, hessian%list)
+         elst(:, :, :, :) = elst + el4
+      end if
+      deallocate(cnacc, qlocacc)
+      return
+   end if
 
    allocate(v(mol%nat))
    call spsymv_csr(mol%nat, cache%clist, hessian%list%inl, hessian%list%nlat, p, v, &

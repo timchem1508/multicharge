@@ -87,6 +87,23 @@ if(WITH_OpenMP)
     "OpenMP::OpenMP_Fortran"
   )
 endif()
+if(WITH_CUDA)
+  if(NOT CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
+    message(FATAL_ERROR "WITH_CUDA requires the NVIDIA HPC Fortran compiler (nvfortran)")
+  endif()
+  target_compile_definitions(
+    "${PROJECT_NAME}-lib"
+    PUBLIC -DWITH_CUDA
+  )
+  target_compile_options(
+    "${PROJECT_NAME}-lib"
+    PRIVATE -acc=gpu -cuda -cudalib=cusparse,cublas
+  )
+  target_link_options(
+    "${PROJECT_NAME}-lib"
+    PUBLIC -acc=gpu -cuda -cudalib=cusparse,cublas
+  )
+endif()
 if(WITH_ILP64)
   target_compile_definitions(
     "${PROJECT_NAME}-lib"

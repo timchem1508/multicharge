@@ -19,6 +19,8 @@
 !> Analytical and semi-numerical nuclear Hessians of the charge models
 submodule (multicharge_model_type) multicharge_model_hessian
    use mctc_csrlist, only : new_csr_list, distance_screening, sort_neighborlist
+   use multicharge_gpu_hessian, only : gpu_add_implicit_blocks_list
+   use multicharge_solver_type, only : mchrg_solver_type
    implicit none
 
 
@@ -255,17 +257,36 @@ end subroutine check_hessian_setup
 !> Compute the implicit Hessian of the electrostatic energy
 module procedure get_implicit_hessian_dense
 
+   integer :: iat, jat, ic, jc
    real(wp) :: hess9(9, 9)
+   real(wp), allocatable :: bmat(:, :), qmat(:, :)
 
-   call gemm(reshape(cache%dabdr(:, :, :mol%nat), [3 * mol%nat, mol%nat]), &
-      & reshape(dqdr, [3 * mol%nat, mol%nat]), hessian, transb='t', &
-      & alpha=-1.0_wp, beta=1.0_wp)
+   allocate(bmat(3 * mol%nat, mol%nat), qmat(3 * mol%nat, mol%nat))
+   do jat = 1, mol%nat
+      do iat = 1, mol%nat
+         bmat(3 * iat - 2:3 * iat, jat) = cache%dabdr(:, iat, jat)
+         qmat(3 * iat - 2:3 * iat, jat) = dqdr(:, iat, jat)
+      end do
+   end do
+   call gemm(bmat, qmat, hessian, transb='t', alpha=-1.0_wp, beta=1.0_wp)
+   deallocate(bmat, qmat)
 
    ! Strain response of the charges, -dB/deps^T dq/deps
    if (present(elst) .and. present(dqdL)) then
-      call gemm(reshape(cache%dabdL(:, :, :mol%nat), [9, mol%nat]), &
-         & reshape(dqdL, [9, mol%nat]), hess9, transb='t')
-      elst(:, :, :, :) = elst - reshape(hess9, [3, 3, 3, 3])
+      allocate(bmat(9, mol%nat), qmat(9, mol%nat))
+      do iat = 1, mol%nat
+         do jc = 1, 3
+            bmat(3 * jc - 2:3 * jc, iat) = cache%dabdL(:, jc, iat)
+            qmat(3 * jc - 2:3 * jc, iat) = dqdL(:, jc, iat)
+         end do
+      end do
+      call gemm(bmat, qmat, hess9, transb='t')
+      do jc = 1, 3
+         do ic = 1, 3
+            elst(:, :, ic, jc) = elst(:, :, ic, jc) &
+               & - reshape(hess9(:, 3 * (jc - 1) + ic), [3, 3])
+         end do
+      end do
    end if
 
 end procedure get_implicit_hessian_dense
@@ -274,9 +295,10 @@ end procedure get_implicit_hessian_dense
 !> Compute the implicit Hessian of the electrostatic energy on a list
 module procedure get_implicit_hessian_list
 
+   integer :: iat, ic, jc
    real(wp) :: tgroup(2), hess9(9, 9)
    integer, allocatable :: order(:)
-   real(wp), allocatable :: dqdL(:, :, :)
+   real(wp), allocatable :: dqdL(:, :, :), bmat(:, :), qmat(:, :)
 
    call get_spatial_order(mol%xyz, order)
    call add_implicit_blocks_list(mol, cache, hessian, list, order, tgroup)
@@ -284,11 +306,21 @@ module procedure get_implicit_hessian_list
 
    ! Strain response of the charges with the inverse on the list of the blocks
    if (present(elst)) then
-      allocate(dqdL(3, 3, mol%nat))
+      allocate(dqdL(3, 3, mol%nat), bmat(9, mol%nat), qmat(9, mol%nat))
       call get_dqdL_list(mol, cache, hessian%list, dqdL)
-      call gemm(reshape(cache%dabdL(:, :, :mol%nat), [9, mol%nat]), &
-         & reshape(dqdL, [9, mol%nat]), hess9, transb='t')
-      elst(:, :, :, :) = elst - reshape(hess9, [3, 3, 3, 3])
+      do iat = 1, mol%nat
+         do jc = 1, 3
+            bmat(3 * jc - 2:3 * jc, iat) = cache%dabdL(:, jc, iat)
+            qmat(3 * jc - 2:3 * jc, iat) = dqdL(:, jc, iat)
+         end do
+      end do
+      call gemm(bmat, qmat, hess9, transb='t')
+      do jc = 1, 3
+         do ic = 1, 3
+            elst(:, :, ic, jc) = elst(:, :, ic, jc) &
+               & - reshape(hess9(:, 3 * (jc - 1) + ic), [3, 3])
+         end do
+      end do
    end if
 
    call get_constraint_factors(mol, cache, list, hessian%dlambda)
@@ -350,6 +382,26 @@ subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
    if (present(external)) ext = external
    scale = -1.0_wp
    if (ext) scale = 1.0_wp
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      if (ext) then
+         if (has_d2f) then
+            call gpu_add_implicit_blocks_list(mol%nat, list, hessian%list, &
+               & cache%ainvlist, cache%dabdrlist, hessian%hesslist, ext, &
+               & scale, times, dafdrlist=cache%dafdrlist, d2fdq2=d2fdq2, &
+               & d2fdq2_list=d2fdq2_list)
+         else
+            call gpu_add_implicit_blocks_list(mol%nat, list, hessian%list, &
+               & cache%ainvlist, cache%dabdrlist, hessian%hesslist, ext, &
+               & scale, times, dafdrlist=cache%dafdrlist)
+         end if
+      else
+         call gpu_add_implicit_blocks_list(mol%nat, list, hessian%list, &
+            & cache%ainvlist, cache%dabdrlist, hessian%hesslist, ext, &
+            & scale, times)
+      end if
+      return
+   end if
 
    ! Rows of the blocks and of the inverse
    allocate(hfin(mol%nat))
@@ -666,7 +718,7 @@ module procedure get_external_hessian_dense
 
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :), padj(:)
    real(wp), allocatable :: gmat(:, :), dqmat(:, :), work9(:, :), hess9(:, :)
-   integer :: ndim
+   integer :: ndim, iat, jat, jc
 
    ndim = 3 * mol%nat
    if (size(dfdq) /= mol%nat .or. any(shape(hessian) /= [ndim, ndim])) then
@@ -726,18 +778,34 @@ module procedure get_external_hessian_dense
       & p=padj(:mol%nat), dadr=cache%dafdr, dadL=cache%dafdL)
    if (present(dfdrdq)) cache%dafdr = cache%dafdr + dfdrdq
 
-   call gemm(reshape(cache%dafdr, [ndim, mol%nat]), &
-      & reshape(dqdr, [ndim, mol%nat]), hessian, transb='t')
-   if (present(d2fdq2)) call gemm(dqdr, d2fdq2, cache%dafdr, beta=1.0_wp)
-   call gemm(reshape(dqdr, [ndim, mol%nat]), &
-      & reshape(cache%dafdr, [ndim, mol%nat]), hessian, transb='t', &
-      & beta=1.0_wp)
-   deallocate(cache%dafdr)
+   allocate(gmat(ndim, mol%nat), dqmat(ndim, mol%nat))
+   do jat = 1, mol%nat
+      do iat = 1, mol%nat
+         gmat(3 * iat - 2:3 * iat, jat) = cache%dafdr(:, iat, jat)
+         dqmat(3 * iat - 2:3 * iat, jat) = dqdr(:, iat, jat)
+      end do
+   end do
+   call gemm(gmat, dqmat, hessian, transb='t')
+   if (present(d2fdq2)) then
+      call gemm(dqdr, d2fdq2, cache%dafdr, beta=1.0_wp)
+      do jat = 1, mol%nat
+         do iat = 1, mol%nat
+            gmat(3 * iat - 2:3 * iat, jat) = cache%dafdr(:, iat, jat)
+         end do
+      end do
+   end if
+   call gemm(dqmat, gmat, hessian, transb='t', beta=1.0_wp)
+   deallocate(cache%dafdr, gmat, dqmat)
 
    ! Strain Hessian from the same terms, G = -dA/deps*p, strain responses dq/deps
    if (present(elst)) then
-      gmat = reshape(cache%dafdL(:, :, :mol%nat), [9, mol%nat])
-      dqmat = reshape(dqdL, [9, mol%nat])
+      allocate(gmat(9, mol%nat), dqmat(9, mol%nat))
+      do iat = 1, mol%nat
+         do jc = 1, 3
+            gmat(3 * jc - 2:3 * jc, iat) = cache%dafdL(:, jc, iat)
+            dqmat(3 * jc - 2:3 * jc, iat) = dqdL(:, jc, iat)
+         end do
+      end do
       allocate(work9(9, mol%nat), hess9(9, 9))
       work9(:, :) = gmat
       if (present(d2fdq2)) call gemm(dqmat, d2fdq2, work9, beta=1.0_wp)
@@ -757,12 +825,12 @@ end procedure get_external_hessian_dense
 !> Compute the nuclear Hessian of an external function on a list
 module procedure get_external_hessian_list
 
-   integer :: print_unit, verbosity_hess, kat0, lat
+   integer :: print_unit, verbosity_hess, kat0, lat, iat, jc
    integer(i8) :: kat
    real(wp) :: tgroup(2), hess9(9, 9)
    integer, allocatable :: order(:)
    real(wp), allocatable :: padj(:), fuvec(:), tvec(:), dqdL(:, :, :), gmat(:, :)
-   real(wp), allocatable :: work9(:, :)
+   real(wp), allocatable :: work9(:, :), dqmat(:, :)
    type(timer_type) :: timer
    logical :: has_d2f, has_dfdr
 
@@ -836,24 +904,28 @@ module procedure get_external_hessian_list
 
    ! Strain Hessian of the response, G Q^T + Q (G + F Q^T)^T with G = dafdL
    if (present(elst)) then
-      allocate(dqdL(3, 3, mol%nat))
+      allocate(dqdL(3, 3, mol%nat), gmat(9, mol%nat), dqmat(9, mol%nat))
       call get_dqdL_list(mol, cache, hessian%list, dqdL)
-      gmat = reshape(cache%dafdL(:, :, :mol%nat), [9, mol%nat])
+      do iat = 1, mol%nat
+         do jc = 1, 3
+            gmat(3 * jc - 2:3 * jc, iat) = cache%dafdL(:, jc, iat)
+            dqmat(3 * jc - 2:3 * jc, iat) = dqdL(:, jc, iat)
+         end do
+      end do
       work9 = gmat
       if (has_d2f) then
          ! F is symmetric on the upper triangle of its list
          do kat0 = 1, mol%nat
             do kat = d2fdq2_list%inl(kat0), find_lower_start(d2fdq2_list, kat0) - 1
                lat = d2fdq2_list%nlat(kat)
-               work9(:, kat0) = work9(:, kat0) &
-                  & + d2fdq2(kat) * reshape(dqdL(:, :, lat), [9])
+               work9(:, kat0) = work9(:, kat0) + d2fdq2(kat) * dqmat(:, lat)
                if (lat /= kat0) work9(:, lat) = work9(:, lat) &
-                  & + d2fdq2(kat) * reshape(dqdL(:, :, kat0), [9])
+                  & + d2fdq2(kat) * dqmat(:, kat0)
             end do
          end do
       end if
-      call gemm(gmat, reshape(dqdL, [9, mol%nat]), hess9, transb='t')
-      call gemm(reshape(dqdL, [9, mol%nat]), work9, hess9, transb='t', beta=1.0_wp)
+      call gemm(gmat, dqmat, hess9, transb='t')
+      call gemm(dqmat, work9, hess9, transb='t', beta=1.0_wp)
       elst(:, :, :, :) = elst + reshape(hess9, [3, 3, 3, 3])
    end if
    deallocate(cache%dafdL)

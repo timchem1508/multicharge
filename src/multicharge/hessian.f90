@@ -22,6 +22,8 @@ module multicharge_hessian
    use mctc_io_constants, only : pi
    use mctc_io_math, only : outerprod
    use mctc_csrlist, only : csr_list, find_lower_start
+   use multicharge_gpu_state, only : gpu_offload_csr
+   use multicharge_gpu_hessian, only : gpu_hessian_matvec_xyz
    implicit none
    private
 
@@ -224,30 +226,34 @@ subroutine matvec_xyz(self, x, y, alpha, beta)
    nat = size(self%list%inl) - 1
 
    if (allocated(self%hesslist)) then
-      !$omp parallel default(none) &
-      !$omp shared(nat, self, x, alp, y) &
-      !$omp private(iat, jat, hat, nfin, hx, blk, y_local)
-      allocate(y_local(3, nat), source=0.0_wp)
-      !$omp do schedule(runtime)
-      do iat = 1, nat
-         nfin = find_lower_start(self%list, iat) - 1_i8
-         do hat = self%list%inl(iat), nfin
-            jat = self%list%nlat(hat)
-            blk(:, :) = self%hesslist(:, :, hat)
-            hx(:) = matmul(blk, x(:, iat))
-            y_local(:, jat) = y_local(:, jat) + alp * hx
-            if (jat /= iat) then
-               hx(:) = matmul(transpose(blk), x(:, jat))
-               y_local(:, iat) = y_local(:, iat) + alp * hx
-            end if
+      if (gpu_offload_csr(nat, size(self%list%nlat, kind=i8))) then
+         call gpu_hessian_matvec_xyz(nat, self%list, self%hesslist, alp, x, y)
+      else
+         !$omp parallel default(none) &
+         !$omp shared(nat, self, x, alp, y) &
+         !$omp private(iat, jat, hat, nfin, hx, blk, y_local)
+         allocate(y_local(3, nat), source=0.0_wp)
+         !$omp do schedule(runtime)
+         do iat = 1, nat
+            nfin = find_lower_start(self%list, iat) - 1_i8
+            do hat = self%list%inl(iat), nfin
+               jat = self%list%nlat(hat)
+               blk(:, :) = self%hesslist(:, :, hat)
+               hx(:) = matmul(blk, x(:, iat))
+               y_local(:, jat) = y_local(:, jat) + alp * hx
+               if (jat /= iat) then
+                  hx(:) = matmul(transpose(blk), x(:, jat))
+                  y_local(:, iat) = y_local(:, iat) + alp * hx
+               end if
+            end do
          end do
-      end do
-      !$omp end do
-      !$omp critical (matvec_xyz_)
-      y(:, :) = y + y_local
-      !$omp end critical (matvec_xyz_)
-      deallocate(y_local)
-      !$omp end parallel
+         !$omp end do
+         !$omp critical (matvec_xyz_)
+         y(:, :) = y + y_local
+         !$omp end critical (matvec_xyz_)
+         deallocate(y_local)
+         !$omp end parallel
+      end if
    end if
 
    if (allocated(self%dlambda)) then

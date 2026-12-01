@@ -51,6 +51,21 @@ if get_option('openmp')
   lib_deps += omp_dep
 endif
 
+use_cuda = get_option('cuda')
+if use_cuda
+  if fc_id != 'nvidia_hpc' and fc_id != 'pgi'
+    error('CUDA Fortran / OpenACC acceleration requires the NVIDIA HPC Fortran compiler (nvfortran)')
+  endif
+  cuda_flags = ['-acc=gpu', '-cuda', '-cudalib=cusparse,cublas']
+  gpu_arch = get_option('gpu_arch')
+  if gpu_arch != ''
+    cuda_flags += ['-gpu=' + gpu_arch]
+  endif
+  add_project_arguments(cuda_flags + ['-DWITH_CUDA'], language: 'fortran')
+  add_project_link_arguments(cuda_flags, language: 'fortran')
+  lib_deps += declare_dependency(link_args: cuda_flags)
+endif
+
 lapack_vendor = get_option('lapack')
 if lapack_vendor == 'auto'
   if fc_id == 'intel'

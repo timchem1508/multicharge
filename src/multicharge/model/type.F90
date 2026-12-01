@@ -34,7 +34,9 @@ module multicharge_model_type
    use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr, spmm_csr
    use mctc_wignerseitz, only : wignerseitz_cell
    use multicharge_blas, only : gemv, symv, gemm
-   use multicharge_hessian, only : mchrg_hessian, new_hessian_blocks, hess_index
+   use multicharge_gpu_state, only : gpu_offload_csr
+   use multicharge_gpu_solver, only : gpu_cg_solve_pair_csr, gpu_spsymv_csr
+   use multicharge_gpu_hessian, only : gpu_get_dqdr_list
    use multicharge_hessian, only : mchrg_hessian, new_hessian_blocks, hess_index
    use multicharge_linal, only : max_group, add_transposed_product, &
       & gather_group_list, multiply_group_list
@@ -932,17 +934,70 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, list, efield, &
          end do
       end if
 
-      ! Constrained response: A*uvec = 1
-      call print_constrained_system_message(print_unit, verbosity_solve, 'u')
-      call solver%solve(amat=cache%amat, alist=cache%alist, xvec=unitvec, &
-         & vrhs=cache%uvec, list=list, new_unit=print_unit, error=error)
-      if (allocated(error)) return
+      ! Constrained (A*uvec = 1) and unconstrained (A*vvec = -xvec) responses
+      if (present(list)) then
+         if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+            select type (solver)
+            class is (cg_solver)
+               if (solver%use_nlist) then
+                  call gpu_cg_solve_pair_csr(mol%nat, cache%alist, list, &
+                     & unitvec, cache%uvec, -cache%xvec, vvec, &
+                     & solver%cgmiter, solver%cgtol, error, cache%gpu)
+                  if (allocated(error)) return
+               else
+                  call print_constrained_system_message(print_unit, &
+                     & verbosity_solve, 'u')
+                  call solver%solve(amat=cache%amat, alist=cache%alist, &
+                     & xvec=unitvec, vrhs=cache%uvec, list=list, &
+                     & new_unit=print_unit, error=error)
+                  if (allocated(error)) return
 
-      ! Unconstrained response: A*vvec = -xvec
-      call print_constrained_system_message(print_unit, verbosity_solve, 'v')
-      call solver%solve(amat=cache%amat, alist=cache%alist, xvec=-cache%xvec, &
-         & vrhs=vvec, list=list, new_unit=print_unit, error=error)
-      if (allocated(error)) return
+                  call print_constrained_system_message(print_unit, &
+                     & verbosity_solve, 'v')
+                  call solver%solve(amat=cache%amat, alist=cache%alist, &
+                     & xvec=-cache%xvec, vrhs=vvec, list=list, &
+                     & new_unit=print_unit, error=error)
+                  if (allocated(error)) return
+               end if
+            class default
+               call print_constrained_system_message(print_unit, &
+                  & verbosity_solve, 'u')
+               call solver%solve(amat=cache%amat, alist=cache%alist, &
+                  & xvec=unitvec, vrhs=cache%uvec, list=list, &
+                  & new_unit=print_unit, error=error)
+               if (allocated(error)) return
+
+               call print_constrained_system_message(print_unit, &
+                  & verbosity_solve, 'v')
+               call solver%solve(amat=cache%amat, alist=cache%alist, &
+                  & xvec=-cache%xvec, vrhs=vvec, list=list, &
+                  & new_unit=print_unit, error=error)
+               if (allocated(error)) return
+            end select
+         else
+            call print_constrained_system_message(print_unit, verbosity_solve, 'u')
+            call solver%solve(amat=cache%amat, alist=cache%alist, xvec=unitvec, &
+               & vrhs=cache%uvec, list=list, new_unit=print_unit, error=error)
+            if (allocated(error)) return
+
+            call print_constrained_system_message(print_unit, verbosity_solve, 'v')
+            call solver%solve(amat=cache%amat, alist=cache%alist, &
+               & xvec=-cache%xvec, vrhs=vvec, list=list, new_unit=print_unit, &
+               & error=error)
+            if (allocated(error)) return
+         end if
+      else
+         call print_constrained_system_message(print_unit, verbosity_solve, 'u')
+         call solver%solve(amat=cache%amat, alist=cache%alist, xvec=unitvec, &
+            & vrhs=cache%uvec, list=list, new_unit=print_unit, error=error)
+         if (allocated(error)) return
+
+         call print_constrained_system_message(print_unit, verbosity_solve, 'v')
+         call solver%solve(amat=cache%amat, alist=cache%alist, &
+            & xvec=-cache%xvec, vrhs=vvec, list=list, new_unit=print_unit, &
+            & error=error)
+         if (allocated(error)) return
+      end if
 
       ! Lagrange multiplier and projection of uvec on vvec
       uvecsum = sum(cache%uvec)
@@ -1321,6 +1376,15 @@ subroutine get_dqdr_list(mol, cache, list)
    integer(i8), allocatable :: ufin(:), qpos(:, :)
    real(wp), allocatable :: pan(:, :), qcol(:, :)
 
+   if (allocated(cache%dqdrlist)) deallocate(cache%dqdrlist)
+   allocate(cache%dqdrlist(3, size(list%nlat, kind=i8)), source=0.0_wp)
+
+   if (gpu_offload_csr(mol%nat, size(list%nlat, kind=i8))) then
+      call gpu_get_dqdr_list(mol%nat, list, cache%ainvlist, cache%dabdrlist, &
+         & cache%dqdrlist)
+      return
+   end if
+
    call get_spatial_order(mol%xyz, order)
    ngrp = (mol%nat + max_group - 1) / max_group
    nbmax = min(mol%nat, max_group * get_max_neighbors(mol%nat, list))
@@ -1329,9 +1393,6 @@ subroutine get_dqdr_list(mol, cache, list)
    do i = 1, mol%nat
       ufin(i) = find_lower_start(list, i) - 1_i8
    end do
-
-   if (allocated(cache%dqdrlist)) deallocate(cache%dqdrlist)
-   allocate(cache%dqdrlist(3, size(list%nlat, kind=i8)), source=0.0_wp)
 
    ! Only the group of atom x writes the derivatives w.r.t. R_x in the row of x
    !$omp parallel default(none) &
@@ -1398,7 +1459,7 @@ subroutine get_dqdL_list(mol, cache, list, dqdL)
    !> Derivative of the atomic partial charges w.r.t. lattice vectors
    real(wp), intent(out) :: dqdL(:, :, :)
 
-   integer :: iat, jat
+   integer :: iat, jat, jc
    real(wp) :: uvecsum, scale
    real(wp) :: wlat(3, 3)
    real(wp), allocatable :: dabdL(:, :), sdabdL(:, :)
@@ -1410,13 +1471,19 @@ subroutine get_dqdL_list(mol, cache, list, dqdL)
    end do
 
    ! The nine strain components of the atoms are the columns of the product
-   dabdL = transpose(reshape(cache%dabdL(:, :, :mol%nat), [9, mol%nat]))
-   allocate(sdabdL(mol%nat, 9))
+   allocate(dabdL(mol%nat, 9), sdabdL(mol%nat, 9))
+   do iat = 1, mol%nat
+      do jc = 1, 3
+         dabdL(iat, 3 * jc - 2:3 * jc) = cache%dabdL(:, jc, iat)
+      end do
+   end do
    call spmm_csr('N', mol%nat, 9, mol%nat, 1.0_wp, 'SU', cache%ainvlist, list%nlat, &
       & list%inl(:mol%nat), list%inl(2:), dabdL, mol%nat, 0.0_wp, sdabdL, mol%nat)
    do jat = 1, mol%nat
       scale = cache%uvec(jat) / (uvecsum + eps)
-      dqdL(:, :, jat) = reshape(sdabdL(jat, :), [3, 3]) - scale * wlat
+      do jc = 1, 3
+         dqdL(:, jc, jat) = sdabdL(jat, 3 * jc - 2:3 * jc) - scale * wlat(:, jc)
+      end do
    end do
 
 end subroutine get_dqdL_list

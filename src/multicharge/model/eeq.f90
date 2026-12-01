@@ -808,9 +808,9 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
 
    real(wp), parameter :: reg = 1.0e-14_wp
 
-   integer :: iat, izp, ii, nat
+   integer :: iat, jat, izp, ii, nat
    real(wp) :: alp, bet, sqcn, sigma(3, 3), el4(3, 3, 3, 3), dl9(9)
-   real(wp), allocatable :: dEdcn(:), d2Edcn2(:), work(:, :), diagonal(:, :, :)
+   real(wp), allocatable :: dEdcn(:), d2Edcn2(:), work(:, :), dcnmat(:, :), diagonal(:, :, :)
    real(wp), allocatable :: gtmp(:, :)
 
    alp = 1.0_wp
@@ -840,9 +840,14 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
    el4(:, :, :, :) = 0.0_wp
    call self%ncoord%add_coordination_number_hessian(mol, cache%trans, dEdcn, &
       & hessian, el4)
-   call gemm(work, reshape(cache%dcndr, [3 * nat, nat]), hessian, transb='t', &
-      & beta=1.0_wp)
-   deallocate(work)
+   allocate(dcnmat(3 * nat, nat))
+   do iat = 1, nat
+      do jat = 1, nat
+         dcnmat(3 * jat - 2:3 * jat, iat) = cache%dcndr(:, jat, iat)
+      end do
+   end do
+   call gemm(work, dcnmat, hessian, transb='t', beta=1.0_wp)
+   deallocate(work, dcnmat)
 
    ! CN-CN strain term
    if (present(elst)) then

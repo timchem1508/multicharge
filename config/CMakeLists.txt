@@ -16,6 +16,7 @@
 option(BUILD_SHARED_LIBS "Whether the libraries built should be shared" FALSE)
 option(WITH_OpenMP "Enable support for shared memory parallelisation with OpenMP" TRUE)
 option(WITH_ILP64 "Enable support for ILP64 BLAS/LAPACK calls" FALSE)
+option(WITH_CUDA "Enable CUDA Fortran / OpenACC GPU acceleration (requires nvfortran)" FALSE)
 option(WITH_TESTS "Enable compilation of unit tests" TRUE)
 
 

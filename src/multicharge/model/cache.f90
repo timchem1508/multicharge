@@ -22,6 +22,8 @@ module multicharge_model_cache
    use mctc_env, only : wp, i8
    use mctc_io, only : structure_type
    use mctc_wignerseitz, only : wignerseitz_cell
+   use multicharge_gpu_state, only : mchrg_gpu_cache, clear_gpu_cache, &
+      & clear_gpu_solve
    implicit none
    private
 
@@ -151,6 +153,9 @@ module multicharge_model_cache
 
       !> External electric field of the last solve
       real(wp), allocatable :: efield(:)
+
+      !> Persistent GPU device cache for CSR arrays
+      type(mchrg_gpu_cache) :: gpu
    end type mchrg_cache
 
 
@@ -179,6 +184,7 @@ subroutine clear_cache_derivs(cache)
    if (allocated(cache%dcdrdiag)) deallocate(cache%dcdrdiag)
    if (allocated(cache%dcdL)) deallocate(cache%dcdL)
    if (allocated(cache%d2cdr2diag)) deallocate(cache%d2cdr2diag)
+   call clear_gpu_cache(cache%gpu)
 
 end subroutine clear_cache_derivs
 
@@ -199,6 +205,7 @@ subroutine clear_solve_derivs(cache)
    if (allocated(cache%dafdrlist)) deallocate(cache%dafdrlist)
    if (allocated(cache%dqdrlist)) deallocate(cache%dqdrlist)
    if (allocated(cache%dlambdadr)) deallocate(cache%dlambdadr)
+   call clear_gpu_solve(cache%gpu)
 
 end subroutine clear_solve_derivs
 
