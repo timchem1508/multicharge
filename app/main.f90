@@ -217,14 +217,13 @@ program main
       call model%update(mol, cache, trans, list, qcp=.true.)
       if (allocated(full)) then
          ! The blocks are formed on the half list of the update
-         call move_alloc(list, hesslist%list)
          call model%get_electrostatic_hessian(mol, solver, cache, error, hesslist, &
-         & press, full, gradient=gradient, sigma=sigma, unit=output_unit, &
-         & verbosity=verbosity)
+         & full, elst=press, half=list, gradient=gradient, sigma=sigma, &
+         & unit=output_unit, verbosity=verbosity)
          deallocate(full)
       else
          call model%get_electrostatic_hessian(mol, solver, cache, error, hesslist, &
-         & press, list, gradient=gradient, sigma=sigma, unit=output_unit, &
+         & list, elst=press, gradient=gradient, sigma=sigma, unit=output_unit, &
          & verbosity=verbosity)
       end if
       call timer%pop

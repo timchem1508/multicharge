@@ -1181,7 +1181,7 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
 
    hessian(:, :) = 0.0_wp
    elst(:, :, :, :) = 0.0_wp
-   call model%get_explicit_hessian(mol, cache, pvec, hessian, elst, error, &
+   call model%get_explicit_hessian(mol, cache, pvec, hessian, error, elst=elst, &
       & alpha=alpha, beta=beta)
    if (allocated(error)) return
 

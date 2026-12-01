@@ -37,7 +37,8 @@ module multicharge_model_eeqbc
    use mctc_csrlist, only : csr_list, spsymv_csr, find_lower_start
    use mctc_wignerseitz, only : wignerseitz_cell
    use multicharge_wignerseitz, only : new_wignerseitz_cell
-   use multicharge_model_type, only : get_dir_trans, mchrg_model_type, mchrg_hessian
+   use multicharge_hessian, only : mchrg_hessian
+   use multicharge_model_type, only : get_dir_trans, mchrg_model_type
    use multicharge_blas, only : gemm, gemv, symv
    use multicharge_linal, only : add_chain_products, get_transposed_positions, &
       & add_strain_block, add_strain_virial
@@ -3582,8 +3583,8 @@ subroutine get_d2cmat_0d_list(self, mol, list, cache)
 end subroutine get_d2cmat_0d_list
 
 !> Explicit part of the molecular nuclear Hessian
-subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, elst, error, &
-   & alpha, beta)
+subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
+   & elst, alpha, beta)
    !> EEQBC model type
    class(eeqbc_model), intent(in) :: self
    !> Molecular structure data
@@ -3594,35 +3595,35 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, elst, error,
    real(wp), intent(in) :: p(:)
    !> Molecular nuclear Hessian
    real(wp), intent(inout) :: hessian(:, :)
-   !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-   real(wp), intent(inout) :: elst(:, :, :, :)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
+   !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
    !> Optional Coulomb matrix prefactor
    real(wp), intent(in), optional :: alpha
    !> Optional electronegativity prefactor
    real(wp), intent(in), optional :: beta
 
    ! The virial term of the strain Hessian needs the capacitance derivatives
-   call self%get_capacitance_derivs(mol, cache)
+   if (present(elst)) call self%get_capacitance_derivs(mol, cache)
    if (any(mol%periodic)) then
       if (.not. allocated(cache%wsc%nimg)) then
          call fatal_error(error, "The Wigner-Seitz cell is not in the cache, "// &
             & "update the cache without neighborlist first")
          return
       end if
-      call get_explicit_hessian_3d(self, mol, cache, p, hessian, elst, &
+      call get_explicit_hessian_3d(self, mol, cache, p, hessian, elst=elst, &
          & alphain=alpha, betain=beta)
    else
-      call get_explicit_hessian_0d(self, mol, cache, p, hessian, elst, &
+      call get_explicit_hessian_0d(self, mol, cache, p, hessian, elst=elst, &
          & alphain=alpha, betain=beta)
    end if
 
 end subroutine get_explicit_hessian_dense
 
 !> Explicit part of the molecular nuclear Hessian on a neighborlist
-subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, elst, error, &
-   & list, alpha, beta)
+subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, &
+   & list, elst, alpha, beta)
    !> EEQBC model type
    class(eeqbc_model), intent(in) :: self
    !> Molecular structure data
@@ -3633,12 +3634,12 @@ subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, elst, error, 
    real(wp), intent(in) :: p(:)
    !> Molecular nuclear Hessian in compressed storage with allocated blocks
    type(mchrg_hessian), intent(inout) :: hessian
-   !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-   real(wp), intent(inout) :: elst(:, :, :, :)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
    !> Multicharge neighborlist type (sorted complete)
    type(csr_list), intent(in) :: list
+   !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
    !> Optional Coulomb matrix prefactor
    real(wp), intent(in), optional :: alpha
    !> Optional electronegativity prefactor
@@ -3692,9 +3693,9 @@ subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, elst, error, 
    end if
 
    ! The virial term of the strain Hessian needs the capacitance derivatives
-   call self%get_capacitance_derivs(mol, cache, hessian%list)
-   call get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, elst, &
-      & alphain=alpha, betain=beta)
+   if (present(elst)) call self%get_capacitance_derivs(mol, cache, hessian%list)
+   call get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, &
+      & elst=elst, alphain=alpha, betain=beta)
 
 end subroutine get_explicit_hessian_list
 
@@ -3717,7 +3718,7 @@ subroutine get_explicit_hessian_0d(self, mol, cache, p, hessian, elst, alphain, 
    real(wp), intent(inout) :: hessian(:,:)
 
    !> Strain Hessian
-   real(wp), intent(inout) :: elst(:, :, :, :)
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Alpha parameter
    real(wp), intent(in), optional :: alphain
@@ -3932,8 +3933,10 @@ subroutine get_explicit_hessian_0d(self, mol, cache, p, hessian, elst, alphain, 
    call self%ncoord%add_coordination_number_hessian(mol, dtrans, cnacc, hessian, el4)
    call self%ncoord_en%add_coordination_number_hessian(mol, dtrans, qlocacc, &
       & hessian, el4)
-   call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, cnacc, qlocacc)
-   elst(:, :, :, :) = elst + el4
+   if (present(elst)) then
+      call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, cnacc, qlocacc)
+      elst(:, :, :, :) = elst + el4
+   end if
 
    deallocate(qlocacc, cnacc, dcnacc, dqlocacc, d2cnacc, d2cndiag, d2qlocacc, &
       & diagonal, dcndiag, dqlocdiag, dtrans, v, ptmp)
@@ -3959,7 +3962,7 @@ subroutine get_explicit_hessian_3d(self, mol, cache, p, hessian, elst, alphain, 
    real(wp), intent(inout) :: hessian(:,:)
 
    !> Strain Hessian
-   real(wp), intent(inout) :: elst(:, :, :, :)
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Alpha parameter
    real(wp), intent(in), optional :: alphain
@@ -4238,8 +4241,10 @@ subroutine get_explicit_hessian_3d(self, mol, cache, p, hessian, elst, alphain, 
       & hessian, el4)
    call self%ncoord_en%add_coordination_number_hessian(mol, cache%trans, qlocacc, &
       & hessian, el4)
-   call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, cnacc, qlocacc)
-   elst(:, :, :, :) = elst + el4
+   if (present(elst)) then
+      call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, cnacc, qlocacc)
+      elst(:, :, :, :) = elst + el4
+   end if
 
    deallocate(qlocacc, cnacc, dcnacc, dqlocacc, d2cnacc, d2cndiag, d2qlocacc, &
       & diagonal, dcndiag, dqlocdiag, dtrans, v, ptmp)
@@ -4507,7 +4512,7 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, &
    type(mchrg_hessian), intent(inout) :: hessian
 
    !> Strain Hessian
-   real(wp), intent(inout) :: elst(:, :, :, :)
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Alpha parameter
    real(wp), intent(in), optional :: alphain
@@ -4852,9 +4857,11 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, &
       & hessian%list, hessian%hesslist, el4)
    call self%ncoord_en%add_coordination_number_hessian_list(mol, dtrans, &
       & qlocacc, hessian%list, hessian%hesslist, el4)
-   call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, cnacc, qlocacc, &
-      & hessian%list)
-   elst(:, :, :, :) = elst + el4
+   if (present(elst)) then
+      call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, cnacc, qlocacc, &
+         & hessian%list)
+      elst(:, :, :, :) = elst + el4
+   end if
 
    deallocate(cnacc, qlocacc)
 

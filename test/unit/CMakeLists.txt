@@ -21,6 +21,7 @@ set(
   "wignerseitz"
   "csrlist"
   "solver"
+  "api"
 )
 set(
   test-srcs

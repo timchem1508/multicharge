@@ -24,6 +24,7 @@ program tester
    use test_wignerseitz, only : collect_wignerseitz
    use test_solver, only: collect_solver
    use test_csrlist, only: collect_csrlist
+   use test_api, only: collect_api
    implicit none
    integer :: stat, is
    character(len=:), allocatable :: suite_name, test_name
@@ -37,7 +38,8 @@ program tester
    & new_testsuite("model", collect_model), &
    & new_testsuite("pbc", collect_pbc), &
    & new_testsuite("csrlist", collect_csrlist), &
-   & new_testsuite("wignerseitz", collect_wignerseitz) &
+   & new_testsuite("wignerseitz", collect_wignerseitz), &
+   & new_testsuite("api", collect_api) &
    & ]
 
    call get_argument(1, suite_name)

@@ -34,6 +34,7 @@ tests = [
   'wignerseitz',
   'solver',
   'csrlist',
+  'api',
 ]
 
 test_srcs = files(

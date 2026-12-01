@@ -20,9 +20,10 @@ module multicharge_output
    use mctc_csrlist, only : csr_list, find_lower_start
    use mctc_io_convert, only : autoaa
    use mctc_io_constants, only : pi
+   use multicharge_hessian, only : mchrg_hessian, hess_index
    use multicharge_model, only : mchrg_model_type
    use multicharge_model_cache, only : mchrg_cache
-   use multicharge_model_type, only : mchrg_hessian, hess_index, get_dqdr_row
+   use multicharge_model_type, only : get_dqdr_row
    use multicharge_version, only : get_multicharge_version
    implicit none
    private
@@ -331,43 +332,29 @@ subroutine write_ascii_hessian_list(unit, mol, hessian, list)
 
    integer :: iat, jat, isp, jsp, ic, pos
    integer(i8) :: hat, nfin, nblk
-   real(wp) :: hblk(3, 3), dnorm2, hnorm, usum
+   real(wp) :: hnorm
    real(wp) :: hrow(3)
+   logical :: has_lam, has_w
    character(len=:), allocatable :: buffer
    character(len=1), parameter :: comp(3) = ["x", "y", "z"]
    ! Length of a line of the block table
    integer, parameter :: hlen = 81
 
-   usum = hessian%weight
-   dnorm2 = sum(hessian%dlambda**2)
-   hnorm = usum**2 * dnorm2**2
+   has_lam = allocated(hessian%dlambda)
+   has_w = has_lam .and. allocated(hessian%wvec)
+
    nblk = 0
-   !$omp parallel do default(none) schedule(runtime) reduction(+:hnorm, nblk) &
-   !$omp shared(mol, hessian, list, usum) &
-   !$omp private(iat, jat, ic, hat, nfin, hblk)
+   !$omp parallel do default(none) schedule(runtime) reduction(+:nblk) &
+   !$omp shared(mol, list) private(iat, nfin)
    do iat = 1, mol%nat
       nfin = find_lower_start(list, iat) - 1
       nblk = nblk + (nfin - list%inl(iat) + 1)
-      do hat = list%inl(iat), nfin
-         jat = list%nlat(hat)
-         do ic = 1, 3
-            hblk(:, ic) = hessian%hesslist(:, ic, hat) &
-               & + usum * hessian%dlambda(ic, iat) * hessian%dlambda(:, jat)
-         end do
-         hnorm = hnorm + sum(hblk**2) - usum**2 &
-            & * sum(hessian%dlambda(:, iat)**2) * sum(hessian%dlambda(:, jat)**2)
-         if (jat == iat) cycle
-         do ic = 1, 3
-            hblk(:, ic) = hessian%hesslist(ic, :, hat) &
-               & + usum * hessian%dlambda(ic, jat) * hessian%dlambda(:, iat)
-         end do
-         hnorm = hnorm + sum(hblk**2) - usum**2 &
-            & * sum(hessian%dlambda(:, jat)**2) * sum(hessian%dlambda(:, iat)**2)
-      end do
    end do
+   !$omp end parallel do
 
+   hnorm = hessian%norm()
    write(unit, '(a,":", t25, es20.13, 1x, a)') &
-   & "Hessian matrix norm", sqrt(max(hnorm, 0.0_wp)), "Eh/a0^2"
+   & "Hessian matrix norm", hnorm, "Eh/a0^2"
    ! Each pair of the list is held once in the upper triangles
    write(unit, '(a, 1x, i0, a, f0.1, a)') "Hessian blocks on the pattern:", &
    & nblk, " (", real(nblk, wp) / mol%nat, " per atom)"
@@ -378,7 +365,7 @@ subroutine write_ascii_hessian_list(unit, mol, hessian, list)
    & "#", "Z", "#", "A", "component", "d2E/dxdR", "d2E/dydR", "d2E/dzdR"
    write(unit, '(78("-"))')
    !$omp parallel do default(none) ordered schedule(dynamic) &
-   !$omp shared(unit, mol, hessian, list) &
+   !$omp shared(unit, mol, hessian, list, has_lam, has_w) &
    !$omp private(iat, jat, isp, jsp, ic, hat, nfin, pos, hrow, buffer)
    do iat = 1, mol%nat
       isp = mol%id(iat)
@@ -389,8 +376,15 @@ subroutine write_ascii_hessian_list(unit, mol, hessian, list)
          jat = list%nlat(hat)
          jsp = mol%id(jat)
          do ic = 1, 3
-            hrow(:) = hessian%hesslist(:, ic, hat) + hessian%weight &
-               & * hessian%dlambda(ic, iat) * hessian%dlambda(:, jat)
+            hrow(:) = hessian%hesslist(:, ic, hat)
+            if (has_lam) then
+               hrow(:) = hrow + hessian%weight * hessian%dlambda(ic, iat) &
+                  & * hessian%dlambda(:, jat)
+               if (has_w) then
+                  hrow(:) = hrow - hessian%wvec(ic, iat) * hessian%dlambda(:, jat) &
+                     & - hessian%dlambda(ic, iat) * hessian%wvec(:, jat)
+               end if
+            end if
             ! (i10,1x,i3,1x,a2,1x,i6,1x,i3,1x,a2,2x,a4,5x,3(2x,es11.3))
             buffer(pos+1:pos+hlen+1) = format_int(iat, 10) // " " &
                & // format_int(mol%num(isp), 3) // " " // mol%sym(isp)(1:2) // " " &
@@ -410,22 +404,42 @@ subroutine write_ascii_hessian_list(unit, mol, hessian, list)
    write(unit, '(78("-"))')
    write(unit, '(a)')
 
-   write(unit, '(a,":")') &
-   & "Charge constraint term, outside of the pattern d2E/dR(#)dR(A) = w(#) dlambda(A)^T"
-   write(unit, '(62("-"))')
-   write(unit, '(a10,1x,a4,3x,a9,1x,*(1x,a12))') "#", "Z", "component", "w", &
-   & "dlambda"
-   write(unit, '(62("-"))')
-   do iat = 1, mol%nat
-      isp = mol%id(iat)
-      do ic = 1, 3
-         write(unit, '(i10,1x,i3,1x,a2,2x,a4,5x,*(2x,es11.3))') &
-         & iat, mol%num(isp), mol%sym(isp), comp(ic), &
-         & hessian%weight * hessian%dlambda(ic, iat), hessian%dlambda(ic, iat)
+   if (has_w) then
+      write(unit, '(a,":")') &
+      & "Charge constraint term, outside of the pattern d2f/dR(#)dR(A) = "// &
+      & "weight*dlambda(#)*dlambda(A)^T - wvec(#)*dlambda(A)^T - dlambda(#)*wvec(A)^T"
+      write(unit, '(62("-"))')
+      write(unit, '(a10,1x,a4,3x,a9,1x,*(1x,a12))') "#", "Z", "component", "wvec", &
+      & "dlambda"
+      write(unit, '(62("-"))')
+      do iat = 1, mol%nat
+         isp = mol%id(iat)
+         do ic = 1, 3
+            write(unit, '(i10,1x,i3,1x,a2,2x,a4,5x,*(2x,es11.3))') &
+            & iat, mol%num(isp), mol%sym(isp), comp(ic), &
+            & hessian%wvec(ic, iat), hessian%dlambda(ic, iat)
+         end do
       end do
-   end do
-   write(unit, '(62("-"))')
-   write(unit, '(a)')
+      write(unit, '(62("-"))')
+      write(unit, '(a)')
+   else if (has_lam) then
+      write(unit, '(a,":")') &
+      & "Charge constraint term, outside of the pattern d2E/dR(#)dR(A) = w(#) dlambda(A)^T"
+      write(unit, '(62("-"))')
+      write(unit, '(a10,1x,a4,3x,a9,1x,*(1x,a12))') "#", "Z", "component", "w", &
+      & "dlambda"
+      write(unit, '(62("-"))')
+      do iat = 1, mol%nat
+         isp = mol%id(iat)
+         do ic = 1, 3
+            write(unit, '(i10,1x,i3,1x,a2,2x,a4,5x,*(2x,es11.3))') &
+            & iat, mol%num(isp), mol%sym(isp), comp(ic), &
+            & hessian%weight * hessian%dlambda(ic, iat), hessian%dlambda(ic, iat)
+         end do
+      end do
+      write(unit, '(62("-"))')
+      write(unit, '(a)')
+   end if
 
 end subroutine write_ascii_hessian_list
 

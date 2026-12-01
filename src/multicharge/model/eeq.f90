@@ -32,9 +32,11 @@ module multicharge_model_eeq
    use multicharge_wignerseitz, only : new_wignerseitz_cell
    use mctc_csrlist, only : csr_list
    use multicharge_blas, only : gemm
+   use multicharge_hessian, only : mchrg_hessian, coulomb_kernel, &
+      & radial_hessian, add_pair_block
    use multicharge_linal, only : add_strain_block, add_strain_virial
    use multicharge_ewald, only : get_alpha
-   use multicharge_model_type, only : mchrg_model_type, mchrg_hessian, get_dir_trans, &
+   use multicharge_model_type, only : mchrg_model_type, get_dir_trans, &
       & get_rec_trans
    use multicharge_model_cache, only : mchrg_cache, clear_cache_derivs
    implicit none
@@ -783,8 +785,8 @@ end subroutine get_grad
 
 
 !> Explicit part of the nuclear Hessian at fixed p and charges q
-subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, elst, error, &
-   & alpha, beta)
+subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
+   & elst, alpha, beta)
    !> EEQ model type
    class(eeq_model), intent(in) :: self
    !> Structure type
@@ -795,10 +797,10 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, elst, error,
    real(wp), intent(in) :: p(:)
    !> Nuclear Hessian
    real(wp), intent(inout) :: hessian(:, :)
-   !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-   real(wp), intent(inout) :: elst(:, :, :, :)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
+   !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
    !> Optional Coulomb matrix prefactor
    real(wp), intent(in), optional :: alpha
    !> Optional electronegativity prefactor
@@ -843,11 +845,13 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, elst, error,
    deallocate(work)
 
    ! CN-CN strain term
-   do iat = 1, nat
-      dl9 = reshape(cache%dcndL(:, :, iat), [9])
-      el4(:, :, :, :) = el4 + d2Edcn2(iat) * reshape(spread(dl9, 2, 9) &
-         & * spread(dl9, 1, 9), [3, 3, 3, 3])
-   end do
+   if (present(elst)) then
+      do iat = 1, nat
+         dl9 = reshape(cache%dcndL(:, :, iat), [9])
+         el4(:, :, :, :) = el4 + d2Edcn2(iat) * reshape(spread(dl9, 2, 9) &
+            & * spread(dl9, 1, 9), [3, 3, 3, 3])
+      end do
+   end if
 
    allocate(diagonal(3, 3, nat), source=0.0_wp)
    if (any(mol%periodic)) then
@@ -866,14 +870,16 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, elst, error,
    !$omp end parallel do
 
    ! Virial term of the strain Hessian, the CN part is set by the CN Hessian
-   allocate(gtmp(3, nat), source=0.0_wp)
-   sigma(:, :) = 0.0_wp
-   call self%get_grad(mol, cache, p, gtmp, sigma, alpha=alp, beta=bet)
-   do iat = 1, nat
-      sigma(:, :) = sigma - dEdcn(iat) * cache%dcndL(:, :, iat)
-   end do
-   call add_strain_virial(sigma, el4)
-   elst(:, :, :, :) = elst + el4
+   if (present(elst)) then
+      allocate(gtmp(3, nat), source=0.0_wp)
+      sigma(:, :) = 0.0_wp
+      call self%get_grad(mol, cache, p, gtmp, sigma, alpha=alp, beta=bet)
+      do iat = 1, nat
+         sigma(:, :) = sigma - dEdcn(iat) * cache%dcndL(:, :, iat)
+      end do
+      call add_strain_virial(sigma, el4)
+      elst(:, :, :, :) = elst + el4
+   end if
 
 end subroutine get_explicit_hessian_dense
 
@@ -917,7 +923,7 @@ subroutine get_d2amat_0d(self, mol, cache, alpha, p, hessian, diagonal, elst)
          vec = mol%xyz(:, iat) - mol%xyz(:, jat)
          r1 = norm2(vec)
          gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
-         call get_coulomb_kernel(r1, gam, dr, drr)
+         call coulomb_kernel(r1, gam, dr, drr)
          weight = alpha * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
          box = weight * radial_hessian(vec, dr, drr)
          call add_pair_block(iat, jat, box, hessian, diagonal_local)
@@ -999,8 +1005,8 @@ subroutine get_d2amat_3d(self, mol, cache, alpha, p, hessian, diagonal, elst)
                vec = rij + dtrans(:, itr)
                r1 = norm2(vec)
                if (r1 < eps) cycle
-               call get_coulomb_kernel(r1, gam, dr, drr)
-               call get_coulomb_kernel(r1, cache%alpha, ar, arr)
+               call coulomb_kernel(r1, gam, dr, drr)
+               call coulomb_kernel(r1, cache%alpha, ar, arr)
                rbox = wsw * radial_hessian(vec, dr - ar, drr - arr)
                box = box + rbox
                call add_strain_block(weight * rbox, vec, elst_local)
@@ -1026,8 +1032,8 @@ subroutine get_d2amat_3d(self, mol, cache, alpha, p, hessian, diagonal, elst)
             vec = rij + dtrans(:, itr)
             r1 = norm2(vec)
             if (r1 < eps) cycle
-            call get_coulomb_kernel(r1, gam, dr, drr)
-            call get_coulomb_kernel(r1, cache%alpha, ar, arr)
+            call coulomb_kernel(r1, gam, dr, drr)
+            call coulomb_kernel(r1, cache%alpha, ar, arr)
             call add_strain_block(weight * wsw * radial_hessian(vec, dr - ar, &
                & drr - arr), vec, elst_local)
          end do
@@ -1097,79 +1103,9 @@ pure subroutine add_rec_strain(gvec, alp, weight, elst)
 end subroutine add_rec_strain
 
 
-!> First and second derivative of the Gaussian Coulomb kernel
-pure subroutine get_coulomb_kernel(r1, gam, dr, drr)
-   !> Distance
-   real(wp), intent(in) :: r1
-   !> Gaussian width parameter
-   real(wp), intent(in) :: gam
-   !> First derivative w.r.t. the distance
-   real(wp), intent(out) :: dr
-   !> Second derivative w.r.t. the distance
-   real(wp), intent(out) :: drr
-
-   real(wp) :: erfval, ex
-
-   erfval = erf(gam * r1)
-   ex = 2.0_wp / sqrtpi * exp(-(gam * r1)**2)
-   dr = gam * ex / r1 - erfval / r1**2
-   drr = -2.0_wp * gam**3 * ex - 2.0_wp * gam * ex / r1**2 + 2.0_wp * erfval / r1**3
-
-end subroutine get_coulomb_kernel
-
-
-!> Cartesian Hessian of a radial function
-pure function radial_hessian(vec, dr, drr) result(box)
-   !> Distance vector
-   real(wp), intent(in) :: vec(3)
-   !> First derivative w.r.t. the distance
-   real(wp), intent(in) :: dr
-   !> Second derivative w.r.t. the distance
-   real(wp), intent(in) :: drr
-   !> Cartesian Hessian
-   real(wp) :: box(3, 3)
-
-   integer :: ic
-   real(wp) :: r1, evec(3)
-
-   r1 = norm2(vec)
-   evec = vec / r1
-   box = (drr - dr / r1) * outerprod(evec, evec)
-   do ic = 1, 3
-      box(ic, ic) = box(ic, ic) + dr / r1
-   end do
-
-end function radial_hessian
-
-
-!> Add the Hessian blocks of a pair term
-pure subroutine add_pair_block(iat, jat, box, hessian, diagonal)
-   !> First atom of the pair
-   integer, intent(in) :: iat
-   !> Second atom of the pair
-   integer, intent(in) :: jat
-   !> Cartesian Hessian of the pair term w.r.t. the distance vector
-   real(wp), intent(in) :: box(3, 3)
-   !> Nuclear Hessian, receives the off-diagonal blocks
-   real(wp), intent(inout) :: hessian(:, :)
-   !> Diagonal blocks of the Hessian
-   real(wp), intent(inout) :: diagonal(:, :, :)
-
-   integer :: ii, jj
-
-   ii = 3 * (iat - 1)
-   jj = 3 * (jat - 1)
-   hessian(ii + 1:ii + 3, jj + 1:jj + 3) = hessian(ii + 1:ii + 3, jj + 1:jj + 3) - box
-   hessian(jj + 1:jj + 3, ii + 1:ii + 3) = hessian(jj + 1:jj + 3, ii + 1:ii + 3) - box
-   diagonal(:, :, iat) = diagonal(:, :, iat) + box
-   diagonal(:, :, jat) = diagonal(:, :, jat) + box
-
-end subroutine add_pair_block
-
-
 !> The explicit part of the Hessian is not implemented for the EEQ model
-subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, elst, error, list, &
-   & alpha, beta)
+subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, list, &
+   & elst, alpha, beta)
    !> EEQ model type
    class(eeq_model), intent(in) :: self
    !> Structure type
@@ -1180,12 +1116,12 @@ subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, elst, error, 
    real(wp), intent(in) :: p(:)
    !> Molecular nuclear Hessian in compressed storage
    type(mchrg_hessian), intent(inout) :: hessian
-   !> Strain Hessian
-   real(wp), intent(inout) :: elst(:, :, :, :)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
    !> Multicharge neighborlist type (sorted complete)
    type(csr_list), intent(in) :: list
+   !> Optional strain Hessian
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
    !> Optional Coulomb matrix prefactor
    real(wp), intent(in), optional :: alpha
    !> Optional electronegativity prefactor

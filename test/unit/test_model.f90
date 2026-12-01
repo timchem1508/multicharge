@@ -1455,7 +1455,7 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
 
    hessian(:, :) = 0.0_wp
    elst(:, :, :, :) = 0.0_wp
-   call model%get_explicit_hessian(mol, cache, p, hessian, elst, error, &
+   call model%get_explicit_hessian(mol, cache, p, hessian, error, elst=elst, &
       & alpha=alpha, beta=beta)
    if (allocated(error)) return
 
@@ -1649,7 +1649,7 @@ subroutine test_implicit_hessian(error, mol, model)
    select type (model)
     type is (eeqbc_model)
       elst(:, :, :, :) = 0.0_wp
-      call model%get_implicit_hessian(mol, cache, hessian, elst, dqdr=dqdr, &
+      call model%get_implicit_hessian(mol, cache, hessian, dqdr, elst=elst, &
          & dqdL=dqdL)
     class default
       call test_failed(error, "Implicit Hessian requires the EEQBC model")
@@ -2053,8 +2053,8 @@ subroutine test_external_hessian(error, mol, model, cg)
    allocate(gext(3, mol%nat), gref(3, mol%nat), source=0.0_wp)
    sext(:, :) = 0.0_wp
    sref(:, :) = 0.0_wp
-   call model%get_external_hessian(mol, solver, cache, error, dfdq, d2fdq2, &
-      & dfdrdq, hessian, elst, gradient=gext, sigma=sext)
+   call model%get_external_hessian(mol, solver, cache, error, dfdq, hessian, &
+      & d2fdq2=d2fdq2, dfdrdq=dfdrdq, elst=elst, gradient=gext, sigma=sext)
    if (allocated(error)) return
 
    ! Gradient returned with the Hessian
@@ -2145,8 +2145,7 @@ subroutine test_charge_hessian(error, mol, model)
    call get_charges(model, mol, error, qvec, cache=cache)
    if (allocated(error)) return
    ! f = weights^T q without second and mixed derivatives
-   call add_charge_hessian(model, mol, error, weights, d2fdq2, dfdrdq, hessian, &
-      & elst, cache)
+   call add_charge_hessian(model, mol, error, weights, hessian, cache, elst=elst)
    if (allocated(error)) return
    hessian(:, :) = hessian - 1.0_wp
 

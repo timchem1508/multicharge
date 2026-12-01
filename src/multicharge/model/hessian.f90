@@ -30,6 +30,13 @@ module procedure get_electrostatic_hessian_dense
 
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
 
+   if (present(elst)) then
+      if (any(shape(elst) /= [3, 3, 3, 3])) then
+         call fatal_error(error, "Strain Hessian has wrong shape")
+         return
+      end if
+   end if
+
    if (.not. allocated(cache%vrhs) .or. .not. allocated(cache%dcndr)) then
       call fatal_error(error, "Charges and CN derivatives are not in the cache, "// &
          & "solve and update the cache with qcp first")
@@ -42,18 +49,27 @@ module procedure get_electrostatic_hessian_dense
       if (allocated(error)) return
    end if
 
-   allocate(dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat))
-   call self%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, dqdL=dqdL, &
-      & unit=unit, verbosity=verbosity)
+   allocate(dqdr(3, mol%nat, mol%nat))
+   if (present(elst)) then
+      allocate(dqdL(3, 3, mol%nat))
+      call self%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, &
+         & dqdL=dqdL, unit=unit, verbosity=verbosity)
+   else
+      call self%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, &
+         & unit=unit, verbosity=verbosity)
+   end if
    if (allocated(error)) return
 
    ! Second derivatives of 0.5 * q^T A q - q^T X at fixed charges
    hessian(:, :) = 0.0_wp
    call self%get_explicit_hessian(mol, cache, cache%vrhs(:mol%nat), hessian, &
-      & elst, error, alpha=0.5_wp, beta=-1.0_wp)
+      & error, elst=elst, alpha=0.5_wp, beta=-1.0_wp)
    if (allocated(error)) return
-   call self%get_implicit_hessian(mol, cache, hessian, elst, dqdr=dqdr, dqdL=dqdL)
-   deallocate(dqdr, dqdL, cache%dabdr, cache%dabdL, cache%ainv)
+
+   call self%get_implicit_hessian(mol, cache, hessian, dqdr, elst=elst, &
+      & dqdL=dqdL)
+   deallocate(dqdr, cache%dabdr, cache%dabdL, cache%ainv)
+   if (allocated(dqdL)) deallocate(dqdL)
 
 end procedure get_electrostatic_hessian_dense
 
@@ -65,8 +81,19 @@ module procedure get_electrostatic_hessian_list
    type(timer_type) :: timer
    integer :: print_unit, verbosity_hess
 
-   ! Without a list of its own the blocks stay on the complete list
-   if (.not. allocated(hessian%list)) hessian%list = list
+   if (present(elst)) then
+      if (any(shape(elst) /= [3, 3, 3, 3])) then
+         call fatal_error(error, "Strain Hessian has wrong shape")
+         return
+      end if
+   end if
+
+   ! Select the block list: explicit half list, pre-assigned list, or complete list
+   if (present(half)) then
+      hessian%list = half
+   else if (.not. allocated(hessian%list)) then
+      hessian%list = list
+   end if
    call check_hessian_setup(self, mol, solver, cache, hessian, list, error)
    if (allocated(error)) return
 
@@ -99,18 +126,19 @@ module procedure get_electrostatic_hessian_list
    if (allocated(error)) return
    deallocate(cache%alist)
 
-   call new_hessian_blocks(hessian)
+   call hessian%init()
 
    ! Response of the charges, -(dX/dR - dA/dR*q)^T dq/dR
    call timer%push("implicit")
-   call self%get_implicit_hessian(mol, cache, hessian, elst, list, times=tgroup)
+   call self%get_implicit_hessian(mol, cache, hessian, list, elst=elst, &
+      & times=tgroup)
    call timer%pop
    deallocate(cache%ainvlist, cache%dabdrlist, cache%dabdL)
 
    ! Second derivatives of 0.5 * q^T A q - q^T X at fixed charges
    call timer%push("explicit")
    call self%get_explicit_hessian(mol, cache, cache%vrhs(:mol%nat), hessian, &
-      & elst, error, list, alpha=0.5_wp, beta=-1.0_wp)
+      & error, list, elst=elst, alpha=0.5_wp, beta=-1.0_wp)
    call timer%pop
    call timer%pop
    if (allocated(error)) return
@@ -118,16 +146,6 @@ module procedure get_electrostatic_hessian_list
    if (verbosity_hess > 0) call print_hessian_stages(print_unit, timer, tgroup)
 
 end procedure get_electrostatic_hessian_list
-
-
-!> Allocate the zero blocks of a compressed Hessian on the upper triangle of its list
-module procedure new_hessian_blocks
-
-   if (present(list)) hessian%list = list
-   if (allocated(hessian%hesslist)) deallocate(hessian%hesslist)
-   allocate(hessian%hesslist(3, 3, size(hessian%list%nlat, kind=i8)), source=0.0_wp)
-
-end procedure new_hessian_blocks
 
 
 !> Check the setup of the Hessian on a neighborlist
@@ -244,9 +262,11 @@ module procedure get_implicit_hessian_dense
       & alpha=-1.0_wp, beta=1.0_wp)
 
    ! Strain response of the charges, -dB/deps^T dq/deps
-   call gemm(reshape(cache%dabdL(:, :, :mol%nat), [9, mol%nat]), &
-      & reshape(dqdL, [9, mol%nat]), hess9, transb='t')
-   elst(:, :, :, :) = elst - reshape(hess9, [3, 3, 3, 3])
+   if (present(elst) .and. present(dqdL)) then
+      call gemm(reshape(cache%dabdL(:, :, :mol%nat), [9, mol%nat]), &
+         & reshape(dqdL, [9, mol%nat]), hess9, transb='t')
+      elst(:, :, :, :) = elst - reshape(hess9, [3, 3, 3, 3])
+   end if
 
 end procedure get_implicit_hessian_dense
 
@@ -263,11 +283,13 @@ module procedure get_implicit_hessian_list
    if (present(times)) times(:) = tgroup
 
    ! Strain response of the charges with the inverse on the list of the blocks
-   allocate(dqdL(3, 3, mol%nat))
-   call get_dqdL_list(mol, cache, hessian%list, dqdL)
-   call gemm(reshape(cache%dabdL(:, :, :mol%nat), [9, mol%nat]), &
-      & reshape(dqdL, [9, mol%nat]), hess9, transb='t')
-   elst(:, :, :, :) = elst - reshape(hess9, [3, 3, 3, 3])
+   if (present(elst)) then
+      allocate(dqdL(3, 3, mol%nat))
+      call get_dqdL_list(mol, cache, hessian%list, dqdL)
+      call gemm(reshape(cache%dabdL(:, :, :mol%nat), [9, mol%nat]), &
+         & reshape(dqdL, [9, mol%nat]), hess9, transb='t')
+      elst(:, :, :, :) = elst - reshape(hess9, [3, 3, 3, 3])
+   end if
 
    call get_constraint_factors(mol, cache, list, hessian%dlambda)
    hessian%weight = sum(cache%uvec)
@@ -278,7 +300,7 @@ end procedure get_implicit_hessian_list
 
 !> Add the implicit blocks for groups of atoms on a sorted complete list
 subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
-   & d2fdq2, d2fdq2_list)
+   & external, d2fdq2, d2fdq2_list)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -299,10 +321,13 @@ subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
    !> Times of the group derivatives and their contraction
    real(wp), intent(out) :: times(2)
 
-   !> Second derivatives of an external function w.r.t. the charges
+   !> Whether to assemble the implicit blocks for an external function of the charges
+   logical, intent(in), optional :: external
+
+   !> Optional second derivatives of an external function w.r.t. the charges
    real(wp), intent(in), contiguous, optional :: d2fdq2(:)
 
-   !> Sorted complete list of the second derivatives w.r.t. the charges
+   !> Optional sorted complete list of the second derivatives w.r.t. the charges
    type(csr_list), intent(in), optional :: d2fdq2_list
 
    integer :: igrp, ngrp, nbmax, numax, x0, ng, i, a, na, xat, yat, nb, nu, n, u
@@ -310,7 +335,7 @@ subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
    integer(i8) :: hat, tick(3), rate
    real(wp) :: scale, tpan, tcon
    real(wp) :: blk(3, 3, max_group)
-   logical :: ext
+   logical :: ext, has_d2f
    integer, allocatable :: bloc(:), hloc(:), blist(:), ulist(:)
    integer(i8), allocatable :: hfin(:), ufin_d2f(:), qpos(:, :), jmap(:, :)
    real(wp), allocatable :: pan(:, :), qcol(:, :), pcol(:, :)
@@ -320,7 +345,9 @@ subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
    if (ngrp < 1) return
    nbmax = min(mol%nat, max_group * get_max_neighbors(mol%nat, list))
    numax = nbmax
-   ext = present(d2fdq2) .and. present(d2fdq2_list)
+   has_d2f = present(d2fdq2) .and. present(d2fdq2_list)
+   ext = has_d2f
+   if (present(external)) ext = external
    scale = -1.0_wp
    if (ext) scale = 1.0_wp
 
@@ -329,7 +356,7 @@ subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
    do i = 1, mol%nat
       hfin(i) = find_lower_start(hessian%list, i) - 1_i8
    end do
-   if (ext) then
+   if (has_d2f) then
       allocate(ufin_d2f(mol%nat))
       do i = 1, mol%nat
          ufin_d2f(i) = find_lower_start(d2fdq2_list, i) - 1_i8
@@ -341,7 +368,7 @@ subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
    tcon = 0.0_wp
    !$omp parallel default(none) &
    !$omp shared(mol, cache, hessian, list, hfin, ufin_d2f, order, ngrp, nbmax) &
-   !$omp shared(numax, ext, scale, d2fdq2, d2fdq2_list) &
+   !$omp shared(numax, ext, has_d2f, scale, d2fdq2, d2fdq2_list) &
    !$omp private(igrp, x0, ng, i, a, na, act, xat, yat, nb, nu, n, u, hat, tick, rate) &
    !$omp private(bloc, hloc, blist, ulist, qpos, jmap, pan, qcol, pcol, blk) &
    !$omp reduction(+:tpan, tcon)
@@ -358,8 +385,15 @@ subroutine add_implicit_blocks_list(mol, cache, hessian, list, order, times, &
 
       call get_group_dqdr(cache, list, hessian%list, hfin, order(x0 + 1:x0 + ng), &
          & nb, bloc, blist, qpos, pan, qcol)
-      if (ext) call get_group_dpdr(cache, hessian%list, hfin, d2fdq2, d2fdq2_list, &
-         & ufin_d2f, ng, nb, bloc, blist, qpos, qcol, pan, pcol)
+      if (ext) then
+         if (has_d2f) then
+            call get_group_dpdr(cache, hessian%list, hfin, ng, nb, bloc, blist, &
+               & qpos, qcol, pan, pcol, d2fdq2, d2fdq2_list, ufin_d2f)
+         else
+            call get_group_dpdr(cache, hessian%list, hfin, ng, nb, bloc, blist, &
+               & qpos, qcol, pan, pcol)
+         end if
+      end if
       call system_clock(tick(2))
 
       nu = 0
@@ -423,8 +457,8 @@ end subroutine add_implicit_blocks_list
 
 
 !> Derivatives of the adjoint vector for a group of atoms
-subroutine get_group_dpdr(cache, half, hfin, d2fdq2, d2fdq2_list, ufin_d2f, &
-   & ng, nb, bloc, blist, qpos, qcol, pan, pcol)
+subroutine get_group_dpdr(cache, half, hfin, ng, nb, bloc, blist, qpos, qcol, &
+   & pan, pcol, d2fdq2, d2fdq2_list, ufin_d2f)
 
    !> Cache with the inverse and the mixed derivatives on the list
    type(mchrg_cache), intent(in) :: cache
@@ -434,15 +468,6 @@ subroutine get_group_dpdr(cache, half, hfin, d2fdq2, d2fdq2_list, ufin_d2f, &
 
    !> End of the upper triangle in each row of the list of the inverse
    integer(i8), intent(in), contiguous :: hfin(:)
-
-   !> Second derivatives w.r.t. the charges on the upper triangle of their list
-   real(wp), intent(in), contiguous :: d2fdq2(:)
-
-   !> Sorted complete list of the second derivatives w.r.t. the charges
-   type(csr_list), intent(in) :: d2fdq2_list
-
-   !> End of the upper triangle in each row of d2fdq2_list
-   integer(i8), intent(in), contiguous :: ufin_d2f(:)
 
    !> Number of atoms in the group
    integer, intent(in) :: ng
@@ -468,23 +493,46 @@ subroutine get_group_dpdr(cache, half, hfin, d2fdq2, d2fdq2_list, ufin_d2f, &
    !> Derivatives dp_b/dR_x of the adjoint vector of the union
    real(wp), intent(inout), contiguous :: pcol(:, :)
 
+   !> Optional second derivatives w.r.t. the charges on the upper triangle of their list
+   real(wp), intent(in), contiguous, optional :: d2fdq2(:)
+
+   !> Optional sorted complete list of the second derivatives w.r.t. the charges
+   type(csr_list), intent(in), optional :: d2fdq2_list
+
+   !> Optional end of the upper triangle in each row of d2fdq2_list
+   integer(i8), intent(in), contiguous, optional :: ufin_d2f(:)
+
    integer :: n, i
    integer(i8) :: kat
 
    ! G + d2f/dq2 dq/dR on the neighbors of x
-   call multiply_group_list(d2fdq2_list, ufin_d2f, d2fdq2, nb, bloc, blist, &
-      & qcol, pan)
-   do n = 1, nb
-      do i = 1, ng
-         kat = qpos(i, n)
-         if (kat > 0) then
-            pan(3 * i - 2:3 * i, n) = pan(3 * i - 2:3 * i, n) &
-               & + cache%dafdrlist(:, kat)
-         else
-            pan(3 * i - 2:3 * i, n) = 0.0_wp
-         end if
+   if (present(d2fdq2) .and. present(d2fdq2_list) .and. present(ufin_d2f)) then
+      call multiply_group_list(d2fdq2_list, ufin_d2f, d2fdq2, nb, bloc, blist, &
+         & qcol, pan)
+      do n = 1, nb
+         do i = 1, ng
+            kat = qpos(i, n)
+            if (kat > 0) then
+               pan(3 * i - 2:3 * i, n) = pan(3 * i - 2:3 * i, n) &
+                  & + cache%dafdrlist(:, kat)
+            else
+               pan(3 * i - 2:3 * i, n) = 0.0_wp
+            end if
+         end do
       end do
-   end do
+   else
+      do n = 1, nb
+         do i = 1, ng
+            kat = qpos(i, n)
+            if (kat > 0) then
+               pan(3 * i - 2:3 * i, n) = cache%dafdrlist(:, kat)
+            else
+               pan(3 * i - 2:3 * i, n) = 0.0_wp
+            end if
+         end do
+      end do
+   end if
+
    ! Product with the inverse on the neighbors of x
    call multiply_group_list(half, hfin, cache%ainvlist, nb, bloc, blist, pan, &
       & pcol)
@@ -621,12 +669,27 @@ module procedure get_external_hessian_dense
    integer :: ndim
 
    ndim = 3 * mol%nat
-   if (size(dfdq) /= mol%nat .or. any(shape(d2fdq2) /= [mol%nat, mol%nat]) &
-      & .or. any(shape(dfdrdq) /= [3, mol%nat, mol%nat]) &
-      & .or. any(shape(hessian) /= [ndim, ndim]) &
-      & .or. any(shape(elst) /= [3, 3, 3, 3])) then
+   if (size(dfdq) /= mol%nat .or. any(shape(hessian) /= [ndim, ndim])) then
       call fatal_error(error, "External partial derivatives are wrong size")
       return
+   end if
+   if (present(d2fdq2)) then
+      if (any(shape(d2fdq2) /= [mol%nat, mol%nat])) then
+         call fatal_error(error, "External partial derivatives are wrong size")
+         return
+      end if
+   end if
+   if (present(dfdrdq)) then
+      if (any(shape(dfdrdq) /= [3, mol%nat, mol%nat])) then
+         call fatal_error(error, "External partial derivatives are wrong size")
+         return
+      end if
+   end if
+   if (present(elst)) then
+      if (any(shape(elst) /= [3, 3, 3, 3])) then
+         call fatal_error(error, "External partial derivatives are wrong size")
+         return
+      end if
    end if
 
    if (.not. allocated(cache%vrhs) .or. .not. allocated(cache%dcndr)) then
@@ -646,42 +709,49 @@ module procedure get_external_hessian_dense
          & alpha=-1.0_wp, beta=1.0_wp)
    end if
 
-   allocate(dqdL(3, 3, mol%nat), dqdr(3, mol%nat, mol%nat))
-   call self%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, dqdL=dqdL, &
-      & unit=unit, verbosity=verbosity)
+   allocate(dqdr(3, mol%nat, mol%nat))
+   if (present(elst)) then
+      allocate(dqdL(3, 3, mol%nat))
+      call self%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, &
+         & dqdL=dqdL, unit=unit, verbosity=verbosity)
+   else
+      call self%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, &
+         & unit=unit, verbosity=verbosity)
+   end if
    if (allocated(error)) return
 
    ! Mixed derivatives of the Lagrangian, G^T = d2f/dRdq - dA/dR*p
    call new_partial_derivs(mol, size(padj), cache, dafdr=.true.)
    call self%get_coulomb_derivs(mol, size(padj), cache, alpha=-1.0_wp, &
       & p=padj(:mol%nat), dadr=cache%dafdr, dadL=cache%dafdL)
-   cache%dafdr = cache%dafdr + dfdrdq
+   if (present(dfdrdq)) cache%dafdr = cache%dafdr + dfdrdq
 
    call gemm(reshape(cache%dafdr, [ndim, mol%nat]), &
       & reshape(dqdr, [ndim, mol%nat]), hessian, transb='t')
-   call gemm(dqdr, d2fdq2, cache%dafdr, beta=1.0_wp)
+   if (present(d2fdq2)) call gemm(dqdr, d2fdq2, cache%dafdr, beta=1.0_wp)
    call gemm(reshape(dqdr, [ndim, mol%nat]), &
       & reshape(cache%dafdr, [ndim, mol%nat]), hessian, transb='t', &
       & beta=1.0_wp)
    deallocate(cache%dafdr)
 
    ! Strain Hessian from the same terms, G = -dA/deps*p, strain responses dq/deps
-   gmat = reshape(cache%dafdL(:, :, :mol%nat), [9, mol%nat])
-   dqmat = reshape(dqdL, [9, mol%nat])
-   allocate(work9(9, mol%nat), hess9(9, 9))
-   work9(:, :) = gmat
-   call gemm(dqmat, d2fdq2, work9, beta=1.0_wp)
-   call gemm(gmat, dqmat, hess9, transb='t')
-   call gemm(dqmat, work9, hess9, transb='t', beta=1.0_wp)
-   elst(:, :, :, :) = elst + reshape(hess9, [3, 3, 3, 3])
+   if (present(elst)) then
+      gmat = reshape(cache%dafdL(:, :, :mol%nat), [9, mol%nat])
+      dqmat = reshape(dqdL, [9, mol%nat])
+      allocate(work9(9, mol%nat), hess9(9, 9))
+      work9(:, :) = gmat
+      if (present(d2fdq2)) call gemm(dqmat, d2fdq2, work9, beta=1.0_wp)
+      call gemm(gmat, dqmat, hess9, transb='t')
+      call gemm(dqmat, work9, hess9, transb='t', beta=1.0_wp)
+      elst(:, :, :, :) = elst + reshape(hess9, [3, 3, 3, 3])
+   end if
    deallocate(cache%dafdL)
 
    ! Second derivatives of p^T (X - A*q) at fixed charges and adjoint vector
-   call self%get_explicit_hessian(mol, cache, padj(:mol%nat), hessian, elst, &
-      & error, alpha=-1.0_wp, beta=1.0_wp)
+   call self%get_explicit_hessian(mol, cache, padj(:mol%nat), hessian, error, &
+      & elst=elst, alpha=-1.0_wp, beta=1.0_wp)
 
 end procedure get_external_hessian_dense
-
 
 
 !> Compute the nuclear Hessian of an external function on a list
@@ -694,14 +764,30 @@ module procedure get_external_hessian_list
    real(wp), allocatable :: padj(:), fuvec(:), tvec(:), dqdL(:, :, :), gmat(:, :)
    real(wp), allocatable :: work9(:, :)
    type(timer_type) :: timer
+   logical :: has_d2f, has_dfdr
 
-   ! Without a list of its own the blocks stay on the complete list
-   if (.not. allocated(hessian%list)) hessian%list = list
+   if (present(elst)) then
+      if (any(shape(elst) /= [3, 3, 3, 3])) then
+         call fatal_error(error, "Strain Hessian has wrong shape")
+         return
+      end if
+   end if
+
+   ! Select the block list: explicit half list, pre-assigned list, or complete list
+   if (present(half)) then
+      hessian%list = half
+   else if (.not. allocated(hessian%list)) then
+      hessian%list = list
+   end if
    call check_hessian_setup(self, mol, solver, cache, hessian, list, error)
    if (allocated(error)) return
-   call check_external_derivs(mol, dfdq, d2fdq2, d2fdq2_list, dfdrdq, &
-      & dfdrdq_list, error)
+
+   call check_external_derivs(mol, dfdq, error, d2fdq2, d2fdq2_list, dfdrdq, &
+      & dfdrdq_list)
    if (allocated(error)) return
+
+   has_d2f = present(d2fdq2)
+   has_dfdr = present(dfdrdq)
 
    print_unit = output_unit
    if (present(unit)) print_unit = unit
@@ -710,13 +796,15 @@ module procedure get_external_hessian_list
 
    call timer%push("total")
 
-   ! Adjoint vector p = S df/dq and the response of the charge constraint
+   ! Adjoint vector p = S df/dq and optional response of the charge constraint
    call timer%push("adjoint")
    ! The solves with J only read its upper triangle on the list of the update
    call get_adjoint_vector(mol, solver, cache, error, dfdq, padj, hessian%list, &
       & unit, verbosity)
-   if (.not. allocated(error)) call get_constraint_response(mol, solver, cache, &
-      & hessian%list, d2fdq2, d2fdq2_list, fuvec, tvec, print_unit, error)
+   if (.not. allocated(error) .and. has_d2f) then
+      call get_constraint_response(mol, solver, cache, hessian%list, d2fdq2, &
+         & d2fdq2_list, fuvec, tvec, print_unit, error)
+   end if
    call timer%pop
    if (allocated(error)) return
 
@@ -733,7 +821,8 @@ module procedure get_external_hessian_list
    call new_partial_derivs(mol, mol%nat, cache, list, dafdr=.true.)
    call self%get_coulomb_derivs(mol, mol%nat, cache, alpha=-1.0_wp, p=padj, &
       & list=list, dadrlist=cache%dafdrlist, dadL=cache%dafdL)
-   call add_list_derivs(mol%nat, list, cache%dafdrlist, dfdrdq_list, dfdrdq)
+   if (has_dfdr) call add_list_derivs(mol%nat, list, cache%dafdrlist, &
+      & dfdrdq_list, dfdrdq)
    call timer%pop
    if (allocated(cache%tpos)) deallocate(cache%tpos)
    call timer%push("inverse")
@@ -746,38 +835,53 @@ module procedure get_external_hessian_list
    deallocate(cache%alist)
 
    ! Strain Hessian of the response, G Q^T + Q (G + F Q^T)^T with G = dafdL
-   allocate(dqdL(3, 3, mol%nat))
-   call get_dqdL_list(mol, cache, hessian%list, dqdL)
-   gmat = reshape(cache%dafdL(:, :, :mol%nat), [9, mol%nat])
-   work9 = gmat
-   ! F is symmetric on the upper triangle of its list
-   do kat0 = 1, mol%nat
-      do kat = d2fdq2_list%inl(kat0), find_lower_start(d2fdq2_list, kat0) - 1
-         lat = d2fdq2_list%nlat(kat)
-         work9(:, kat0) = work9(:, kat0) + d2fdq2(kat) * reshape(dqdL(:, :, lat), [9])
-         if (lat /= kat0) work9(:, lat) = work9(:, lat) &
-            & + d2fdq2(kat) * reshape(dqdL(:, :, kat0), [9])
-      end do
-   end do
-   call gemm(gmat, reshape(dqdL, [9, mol%nat]), hess9, transb='t')
-   call gemm(reshape(dqdL, [9, mol%nat]), work9, hess9, transb='t', beta=1.0_wp)
-   elst(:, :, :, :) = elst + reshape(hess9, [3, 3, 3, 3])
+   if (present(elst)) then
+      allocate(dqdL(3, 3, mol%nat))
+      call get_dqdL_list(mol, cache, hessian%list, dqdL)
+      gmat = reshape(cache%dafdL(:, :, :mol%nat), [9, mol%nat])
+      work9 = gmat
+      if (has_d2f) then
+         ! F is symmetric on the upper triangle of its list
+         do kat0 = 1, mol%nat
+            do kat = d2fdq2_list%inl(kat0), find_lower_start(d2fdq2_list, kat0) - 1
+               lat = d2fdq2_list%nlat(kat)
+               work9(:, kat0) = work9(:, kat0) &
+                  & + d2fdq2(kat) * reshape(dqdL(:, :, lat), [9])
+               if (lat /= kat0) work9(:, lat) = work9(:, lat) &
+                  & + d2fdq2(kat) * reshape(dqdL(:, :, kat0), [9])
+            end do
+         end do
+      end if
+      call gemm(gmat, reshape(dqdL, [9, mol%nat]), hess9, transb='t')
+      call gemm(reshape(dqdL, [9, mol%nat]), work9, hess9, transb='t', beta=1.0_wp)
+      elst(:, :, :, :) = elst + reshape(hess9, [3, 3, 3, 3])
+   end if
    deallocate(cache%dafdL)
 
-   call new_hessian_blocks(hessian)
-   call get_external_constraint_factors(mol, cache, list, fuvec, tvec, hessian)
+   call hessian%init()
+   if (has_d2f) then
+      call get_external_constraint_factors(mol, cache, list, hessian, &
+         & fuvec=fuvec, tvec=tvec)
+   else
+      call get_external_constraint_factors(mol, cache, list, hessian)
+   end if
 
    call timer%push("implicit")
    call get_spatial_order(mol%xyz, order)
-   call add_implicit_blocks_list(mol, cache, hessian, list, order, tgroup, &
-      & d2fdq2, d2fdq2_list)
+   if (has_d2f) then
+      call add_implicit_blocks_list(mol, cache, hessian, list, order, tgroup, &
+         & external=.true., d2fdq2=d2fdq2, d2fdq2_list=d2fdq2_list)
+   else
+      call add_implicit_blocks_list(mol, cache, hessian, list, order, tgroup, &
+         & external=.true.)
+   end if
    call timer%pop
    deallocate(cache%ainvlist, cache%dabdrlist, cache%dafdrlist)
 
    ! Second derivatives of p^T (X - A*q) at fixed charges and adjoint vector
    call timer%push("explicit")
-   call self%get_explicit_hessian(mol, cache, padj, hessian, elst, error, list, &
-      & alpha=-1.0_wp, beta=1.0_wp)
+   call self%get_explicit_hessian(mol, cache, padj, hessian, error, list, &
+      & elst=elst, alpha=-1.0_wp, beta=1.0_wp)
    call timer%pop
    call timer%pop
    if (allocated(error)) return
@@ -789,8 +893,8 @@ end procedure get_external_hessian_list
 
 
 !> Check the derivatives of an external function on their lists
-subroutine check_external_derivs(mol, dfdq, d2fdq2, d2fdq2_list, dfdrdq, &
-   & dfdrdq_list, error)
+subroutine check_external_derivs(mol, dfdq, error, d2fdq2, d2fdq2_list, &
+   & dfdrdq, dfdrdq_list)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -798,33 +902,58 @@ subroutine check_external_derivs(mol, dfdq, d2fdq2, d2fdq2_list, dfdrdq, &
    !> Derivative of the external function w.r.t. atomic charges
    real(wp), intent(in) :: dfdq(:)
 
-   !> Second derivative w.r.t. atomic charges on the upper triangle of its list
-   real(wp), intent(in) :: d2fdq2(:)
-
-   !> Sorted complete list of the second derivative w.r.t. atomic charges
-   type(csr_list), intent(in) :: d2fdq2_list
-
-   !> Mixed derivative w.r.t. positions and charges on its list
-   real(wp), intent(in) :: dfdrdq(:, :)
-
-   !> Sorted complete list of the mixed derivative w.r.t. positions and charges
-   type(csr_list), intent(in) :: dfdrdq_list
-
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   if (.not. (d2fdq2_list%complete .and. dfdrdq_list%complete)) then
-      call fatal_error(error, "The external Hessian on a neighborlist requires "// &
-         & "sorted complete lists")
+   !> Optional second derivative w.r.t. atomic charges on the upper triangle of its list
+   real(wp), intent(in), optional :: d2fdq2(:)
+
+   !> Optional sorted complete list of the second derivative w.r.t. atomic charges
+   type(csr_list), intent(in), optional :: d2fdq2_list
+
+   !> Optional mixed derivative w.r.t. positions and charges on its list
+   real(wp), intent(in), optional :: dfdrdq(:, :)
+
+   !> Optional sorted complete list of the mixed derivative w.r.t. positions and charges
+   type(csr_list), intent(in), optional :: dfdrdq_list
+
+   if (size(dfdq) /= mol%nat) then
+      call fatal_error(error, "External partial derivatives are wrong size")
       return
    end if
 
-   if (size(dfdq) /= mol%nat &
-      & .or. size(d2fdq2, kind=i8) /= size(d2fdq2_list%nlat, kind=i8) &
-      & .or. size(dfdrdq, 1) /= 3 &
-      & .or. size(dfdrdq, 2, kind=i8) /= size(dfdrdq_list%nlat, kind=i8)) then
-      call fatal_error(error, "External partial derivatives are wrong size")
+   if (present(d2fdq2) .neqv. present(d2fdq2_list)) then
+      call fatal_error(error, "d2fdq2 and d2fdq2_list must be passed together")
       return
+   end if
+   if (present(dfdrdq) .neqv. present(dfdrdq_list)) then
+      call fatal_error(error, "dfdrdq and dfdrdq_list must be passed together")
+      return
+   end if
+
+   if (present(d2fdq2)) then
+      if (.not. d2fdq2_list%complete) then
+         call fatal_error(error, "The external Hessian on a neighborlist requires "// &
+            & "sorted complete lists")
+         return
+      end if
+      if (size(d2fdq2, kind=i8) /= size(d2fdq2_list%nlat, kind=i8)) then
+         call fatal_error(error, "External partial derivatives are wrong size")
+         return
+      end if
+   end if
+
+   if (present(dfdrdq)) then
+      if (.not. dfdrdq_list%complete) then
+         call fatal_error(error, "The external Hessian on a neighborlist requires "// &
+            & "sorted complete lists")
+         return
+      end if
+      if (size(dfdrdq, 1) /= 3 &
+         & .or. size(dfdrdq, 2, kind=i8) /= size(dfdrdq_list%nlat, kind=i8)) then
+         call fatal_error(error, "External partial derivatives are wrong size")
+         return
+      end if
    end if
 
 end subroutine check_external_derivs
@@ -928,8 +1057,8 @@ end subroutine get_constraint_response
 
 
 !> Charge constraint factors of the Hessian of an external function
-subroutine get_external_constraint_factors(mol, cache, list, fuvec, tvec, &
-   & hessian)
+subroutine get_external_constraint_factors(mol, cache, list, hessian, fuvec, &
+   & tvec)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -940,21 +1069,27 @@ subroutine get_external_constraint_factors(mol, cache, list, fuvec, tvec, &
    !> Sorted complete neighborlist
    type(csr_list), intent(in) :: list
 
-   !> Product F u of the second derivatives w.r.t. the charges
-   real(wp), intent(in) :: fuvec(:)
-
-   !> Response t = A^-1 F u
-   real(wp), intent(in) :: tvec(:)
-
    !> Molecular nuclear Hessian, receives the factors
    type(mchrg_hessian), intent(inout) :: hessian
+
+   !> Optional product F u of the second derivatives w.r.t. the charges
+   real(wp), intent(in), optional :: fuvec(:)
+
+   !> Optional response t = A^-1 F u
+   real(wp), intent(in), optional :: tvec(:)
 
    call get_constraint_factors(mol, cache, list, hessian%dlambda)
    if (allocated(hessian%wvec)) deallocate(hessian%wvec)
    allocate(hessian%wvec(3, mol%nat), source=0.0_wp)
    call add_transposed_product(list, cache%dafdrlist, cache%uvec, hessian%wvec)
-   call add_transposed_product(list, cache%dabdrlist, tvec, hessian%wvec)
-   hessian%weight = dot_product(cache%uvec, fuvec)
+   if (present(tvec)) then
+      call add_transposed_product(list, cache%dabdrlist, tvec, hessian%wvec)
+   end if
+   if (present(fuvec)) then
+      hessian%weight = dot_product(cache%uvec, fuvec)
+   else
+      hessian%weight = 0.0_wp
+   end if
 
 end subroutine get_external_constraint_factors
 
@@ -1106,14 +1241,6 @@ subroutine add_hess_column(jdx, dgdr, hess)
    end do
 
 end subroutine add_hess_column
-
-
-!> Position of a symmetric-matrix element in packed lower-triangle storage
-module procedure hess_index
-
-   ij = max(idx, jdx) * (max(idx, jdx) - 1) / 2 + min(idx, jdx)
-
-end procedure hess_index
 
 
 !> Energy gradient and virial for a displaced structure

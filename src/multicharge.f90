@@ -14,11 +14,14 @@
 ! limitations under the License.
 
 module multicharge
-   use multicharge_charge, only : get_charges, get_eeq_charges, get_eeqbc_charges, &
-      & add_charge_hessian
+   use multicharge_charge, only : cache_container, get_charges, &
+      & get_charges_legacy, get_eeq_charges, get_eeqbc_charges, &
+      & get_electrostatic_gradient, get_charge_derivatives, &
+      & add_charge_gradient, add_charge_hessian, add_charge_hessian_legacy, &
+      & get_electrostatic_hessian
+   use multicharge_hessian, only : mchrg_hessian, hess_index, new_hessian_blocks
    use multicharge_model, only : mchrg_model_type
-   use multicharge_model_type, only : mchrg_hessian
-   use multicharge_model_cache, only: mchrg_cache
+   use multicharge_model_cache, only : mchrg_cache
    use multicharge_output, only : write_ascii_model, write_ascii_properties, &
       & write_ascii_results
    use multicharge_param, only : new_eeq2019_model, new_eeqbc2025_model, mchrg_model

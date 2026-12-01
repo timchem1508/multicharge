@@ -34,6 +34,8 @@ module multicharge_model_type
    use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr, spmm_csr
    use mctc_wignerseitz, only : wignerseitz_cell
    use multicharge_blas, only : gemv, symv, gemm
+   use multicharge_hessian, only : mchrg_hessian, new_hessian_blocks, hess_index
+   use multicharge_hessian, only : mchrg_hessian, new_hessian_blocks, hess_index
    use multicharge_linal, only : max_group, add_transposed_product, &
       & gather_group_list, multiply_group_list
    use multicharge_model_cache, only : mchrg_cache, clear_solve_derivs
@@ -50,28 +52,6 @@ module multicharge_model_type
    public :: get_inverse_list, get_constraint_factors, get_group_dqdr, &
       & get_max_neighbors, get_adjoint_vector, print_stage_time, &
       & ensure_partial_derivs, get_dqdL_list
-
-
-   !> Molecular nuclear Hessian in compressed storage on a sorted list
-   type :: mchrg_hessian
-
-      !> Sorted list of the blocks, the half list of the update or the complete list
-      type(csr_list), allocatable :: list
-
-      !> Hessian blocks on the upper triangle of the list, the entry of atom j >= i
-      !> in the row of atom i holds the block (j, i)
-      real(wp), allocatable :: hesslist(:, :, :)
-
-      !> Position derivatives of the Lagrange multiplier
-      real(wp), allocatable :: dlambda(:, :)
-
-      !> Second factor of the charge constraint term of an external function
-      real(wp), allocatable :: wvec(:, :)
-
-      !> Weight of the charge constraint term
-      real(wp) :: weight = 0.0_wp
-
-   end type mchrg_hessian
 
 
    !> Abstract multicharge model type
@@ -391,8 +371,8 @@ module multicharge_model_type
       end subroutine get_grad
 
       !> Explicit part of the molecular nuclear Hessian at fixed p and charges q
-      subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, elst, &
-         & error, alpha, beta)
+      subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
+         & elst, alpha, beta)
          import :: mchrg_model_type, structure_type, mchrg_cache, error_type, wp
 
          !> Multicharge model type
@@ -410,11 +390,11 @@ module multicharge_model_type
          !> Molecular nuclear Hessian
          real(wp), intent(inout) :: hessian(:, :)
 
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
-
          !> Error handling
          type(error_type), allocatable, intent(out) :: error
+
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional Coulomb matrix prefactor
          real(wp), intent(in), optional :: alpha
@@ -424,8 +404,8 @@ module multicharge_model_type
       end subroutine get_explicit_hessian_dense
 
       !> Explicit part of the molecular nuclear Hessian on a sorted complete list
-      subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, elst, &
-         & error, list, alpha, beta)
+      subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, &
+         & list, elst, alpha, beta)
          import :: mchrg_model_type, structure_type, mchrg_cache, csr_list, &
             & mchrg_hessian, error_type, wp
 
@@ -444,14 +424,14 @@ module multicharge_model_type
          !> Molecular nuclear Hessian in compressed storage
          type(mchrg_hessian), intent(inout) :: hessian
 
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
-
          !> Error handling
          type(error_type), allocatable, intent(out) :: error
 
          !> Multicharge neighborlist type (sorted complete)
          type(csr_list), intent(in) :: list
+
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional Coulomb matrix prefactor
          real(wp), intent(in), optional :: alpha
@@ -485,8 +465,8 @@ module multicharge_model_type
          !> Molecular nuclear Hessian
          real(wp), intent(out) :: hessian(:, :)
 
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional gradient of the energy, added to
          real(wp), intent(inout), optional, contiguous :: gradient(:, :)
@@ -503,7 +483,7 @@ module multicharge_model_type
 
       !> Compute the molecular nuclear Hessian of the electrostatic energy on a list
       module subroutine get_electrostatic_hessian_list(self, mol, solver, cache, &
-         & error, hessian, elst, list, gradient, sigma, unit, verbosity)
+         & error, hessian, list, elst, half, gradient, sigma, unit, verbosity)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -521,14 +501,17 @@ module multicharge_model_type
          type(error_type), allocatable, intent(out) :: error
 
          !> Molecular nuclear Hessian in compressed storage, its blocks are formed on
-         !> its list, the sorted half list of the update, or on the complete list
+         !> half (if given), on hessian%list (if already set), or on list
          type(mchrg_hessian), intent(inout) :: hessian
-
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
 
          !> Sorted complete neighborlist, walked along the complete rows
          type(csr_list), intent(in) :: list
+
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
+
+         !> Optional sorted half list of the update holding the pair arrays and blocks
+         type(csr_list), intent(in), optional :: half
 
          !> Optional gradient of the energy, added to
          real(wp), intent(inout), optional, contiguous :: gradient(:, :)
@@ -543,20 +526,9 @@ module multicharge_model_type
          integer, intent(in), optional :: verbosity
       end subroutine get_electrostatic_hessian_list
 
-      !> Allocate the zero blocks of a compressed Hessian on the upper triangle
-      !> of its list
-      module subroutine new_hessian_blocks(hessian, list)
-
-         !> Molecular nuclear Hessian in compressed storage
-         type(mchrg_hessian), intent(inout) :: hessian
-
-         !> Sorted list of the blocks, absent to keep the list of the Hessian
-         type(csr_list), intent(in), optional :: list
-      end subroutine new_hessian_blocks
-
       !> Compute the implicit Hessian of the electrostatic energy
       module subroutine get_implicit_hessian_dense(self, mol, cache, hessian, &
-         & elst, dqdr, dqdL)
+         & dqdr, elst, dqdL)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -570,19 +542,19 @@ module multicharge_model_type
          !> Molecular nuclear Hessian
          real(wp), intent(inout) :: hessian(:, :)
 
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
-
          !> Derivatives of the charges w.r.t. positions, dqdr(:, x, b) = dq_b/dR_x
          real(wp), intent(in) :: dqdr(:, :, :)
 
-         !> Derivatives of the charges w.r.t. strain
-         real(wp), intent(in) :: dqdL(:, :, :)
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
+
+         !> Optional derivatives of the charges w.r.t. strain (required when elst is given)
+         real(wp), intent(in), optional :: dqdL(:, :, :)
       end subroutine get_implicit_hessian_dense
 
       !> Compute the implicit Hessian of the electrostatic energy on a list
       module subroutine get_implicit_hessian_list(self, mol, cache, hessian, &
-         & elst, list, times)
+         & list, elst, times)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -596,11 +568,11 @@ module multicharge_model_type
          !> Molecular nuclear Hessian in compressed storage
          type(mchrg_hessian), intent(inout) :: hessian
 
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
-
          !> Multicharge neighborlist type (sorted complete)
          type(csr_list), intent(in) :: list
+
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Times of the group derivatives and their contraction
          real(wp), intent(out), optional :: times(2)
@@ -608,7 +580,7 @@ module multicharge_model_type
 
       !> Compute the nuclear Hessian of an external function of the charges
       module subroutine get_external_hessian_dense(self, mol, solver, cache, &
-         & error, dfdq, d2fdq2, dfdrdq, hessian, elst, gradient, sigma, unit, &
+         & error, dfdq, hessian, d2fdq2, dfdrdq, elst, gradient, sigma, unit, &
          & verbosity)
 
          !> Electronegativity-equilibration model
@@ -629,17 +601,17 @@ module multicharge_model_type
          !> Derivative of the external function w.r.t. atomic charges
          real(wp), intent(in) :: dfdq(:)
 
-         !> Second derivative of the external function w.r.t. atomic charges
-         real(wp), intent(in) :: d2fdq2(:, :)
-
-         !> Mixed derivative of the external function w.r.t. positions and charges
-         real(wp), intent(in) :: dfdrdq(:, :, :)
-
          !> Nuclear Hessian of the external function without d2f/dR2
          real(wp), intent(out) :: hessian(:, :)
 
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
+         !> Optional second derivative of the external function w.r.t. atomic charges
+         real(wp), intent(in), optional :: d2fdq2(:, :)
+
+         !> Optional mixed derivative of the external function w.r.t. positions and charges
+         real(wp), intent(in), optional :: dfdrdq(:, :, :)
+
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional gradient of the external function, added to
          real(wp), intent(inout), optional, contiguous :: gradient(:, :)
@@ -656,8 +628,8 @@ module multicharge_model_type
 
       !> Compute the nuclear Hessian of an external function on a list
       module subroutine get_external_hessian_list(self, mol, solver, cache, &
-         & error, dfdq, d2fdq2, d2fdq2_list, dfdrdq, dfdrdq_list, hessian, &
-         & elst, list, gradient, sigma, unit, verbosity)
+         & error, dfdq, hessian, list, d2fdq2, d2fdq2_list, dfdrdq, &
+         & dfdrdq_list, elst, half, gradient, sigma, unit, verbosity)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -677,26 +649,29 @@ module multicharge_model_type
          !> Derivative of the external function w.r.t. atomic charges
          real(wp), intent(in) :: dfdq(:)
 
-         !> Second derivative of the external function w.r.t. atomic charges
-         real(wp), intent(in), contiguous :: d2fdq2(:)
-
-         !> Sorted complete list of the second derivative w.r.t. atomic charges
-         type(csr_list), intent(in) :: d2fdq2_list
-
-         !> Mixed derivative of the external function w.r.t. positions and charges
-         real(wp), intent(in) :: dfdrdq(:, :)
-
-         !> Sorted complete list of the mixed derivative w.r.t. positions and charges
-         type(csr_list), intent(in) :: dfdrdq_list
-
          !> Molecular nuclear Hessian in compressed storage
          type(mchrg_hessian), intent(inout) :: hessian
 
-         !> Strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout) :: elst(:, :, :, :)
-
-         !> Neighborlist type
+         !> Neighborlist type (sorted complete)
          type(csr_list), intent(in) :: list
+
+         !> Optional second derivative of the external function w.r.t. atomic charges
+         real(wp), intent(in), contiguous, optional :: d2fdq2(:)
+
+         !> Sorted complete list of the second derivative w.r.t. atomic charges
+         type(csr_list), intent(in), optional :: d2fdq2_list
+
+         !> Optional mixed derivative of the external function w.r.t. positions and charges
+         real(wp), intent(in), optional :: dfdrdq(:, :)
+
+         !> Sorted complete list of the mixed derivative w.r.t. positions and charges
+         type(csr_list), intent(in), optional :: dfdrdq_list
+
+         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
+         real(wp), intent(inout), optional :: elst(:, :, :, :)
+
+         !> Optional sorted half list of the update holding the pair arrays and blocks
+         type(csr_list), intent(in), optional :: half
 
          !> Optional gradient of the external function, added to
          real(wp), intent(inout), optional, contiguous :: gradient(:, :)
@@ -804,19 +779,6 @@ module multicharge_model_type
          !> Verbosity level
          integer, intent(in), optional :: verbosity
       end subroutine get_numhess_dense
-
-      !> Position of a symmetric-matrix element in packed lower-triangle storage
-      elemental module function hess_index(idx, jdx) result(ij)
-
-         !> Row index
-         integer, intent(in) :: idx
-
-         !> Column index
-         integer, intent(in) :: jdx
-
-         !> Position in the packed lower triangle
-         integer :: ij
-      end function hess_index
    end interface
 
    !> Twice pi

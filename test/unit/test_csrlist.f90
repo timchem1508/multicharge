@@ -1692,16 +1692,16 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
    select type (model)
    type is (eeqbc_model)
       ! Dense evaluation from the cache of the charges
-      call model%get_explicit_hessian(mol, cache, p, refhess, refelst, error, &
-         & alpha=alpha, beta=beta)
+      call model%get_explicit_hessian(mol, cache, p, refhess, error, &
+         & elst=refelst, alpha=alpha, beta=beta)
       if (allocated(error)) return
 
       call fixed_charge_cache(mol, model, list, qvec, cache)
       call new_list_hessian(list, sphess)
-      call model%get_explicit_hessian(mol, cache, p, sphess, spelst, error, &
-         & alpha=alpha, beta=beta, list=list)
+      call model%get_explicit_hessian(mol, cache, p, sphess, error, list, &
+         & elst=spelst, alpha=alpha, beta=beta)
       if (allocated(error)) return
-      call expand_hessian(mol, list, sphess, hessian)
+      call sphess%expand(hessian)
    class default
       call test_failed(error, "Explicit Hessian requires the EEQBC model")
       return
@@ -1904,12 +1904,12 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
    select type (model)
    type is (eeqbc_model)
       spelst(:, :, :, :) = 0.0_wp
-      call model%get_implicit_hessian(mol, cache, sphess, spelst, list=list)
+      call model%get_implicit_hessian(mol, cache, sphess, list, elst=spelst)
    class default
       call test_failed(error, "Implicit Hessian requires the EEQBC model")
       return
    end select
-   call expand_hessian(mol, list, sphess, hessian)
+   call sphess%expand(hessian)
 
    call expand_partial_derivs(mol, list, cache%dabdrlist, dabdr)
    do jat = 1, mol%nat
@@ -1953,8 +1953,8 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
       select type (model)
       type is (eeqbc_model)
          refelst(:, :, :, :) = 0.0_wp
-         call model%get_implicit_hessian(mol, cache, refhess, refelst, dqdr=dqdr, &
-            & dqdL=dqdL)
+         call model%get_implicit_hessian(mol, cache, refhess, dqdr, &
+            & elst=refelst, dqdL=dqdL)
       end select
 
       if (any(abs(hessian - refhess) > thr2)) then
@@ -2057,16 +2057,15 @@ subroutine test_hessian(error, mol, model)
       call model%update(mol, hcache, trans, list=half, qcp=.true.)
       call model%solve(mol, solver, hcache, error, qvec=hqvec, list=half)
       if (allocated(error)) return
-      call move_alloc(half, hlhess%list)
       call model%get_electrostatic_hessian(mol, solver, hcache, error, hlhess, &
-         & list=list, elst=helst, gradient=hgrad, sigma=hsig)
+         & list, elst=helst, half=half, gradient=hgrad, sigma=hsig)
       if (allocated(error)) return
    class default
       call test_failed(error, "Analytical Hessian requires the EEQBC model")
       return
    end select
-   call expand_hessian(mol, list, sphess, hessian)
-   call expand_hessian(mol, hlhess%list, hlhess, hhessian)
+   call sphess%expand(hessian)
+   call hlhess%expand(hhessian)
 
    if (any(abs(hessian - refhess) > thr2)) then
       call test_failed(error, "Hessian does not match the dense one")
@@ -2206,8 +2205,9 @@ subroutine test_external_hessian(error, mol, model)
       elst(:, :, :, :) = 0.0_wp
       spelst(:, :, :, :) = 0.0_wp
       hlelst(:, :, :, :) = 0.0_wp
-      call model%get_external_hessian(mol, solver, cache, error, dfdq, d2fdq2, &
-         & dfdrdq, refhess, elst, gradient=refgrad, sigma=refsig)
+      call model%get_external_hessian(mol, solver, cache, error, dfdq, refhess, &
+         & d2fdq2=d2fdq2, dfdrdq=dfdrdq, elst=elst, gradient=refgrad, &
+         & sigma=refsig)
       if (allocated(error)) return
 
       ! Compressed Hessian on the neighbour list
@@ -2217,8 +2217,9 @@ subroutine test_external_hessian(error, mol, model)
       call model%update(mol, cache, trans, list=list, qcp=.true.)
       call model%solve(mol, solver, cache, error, list=list)
       if (allocated(error)) return
-      call model%get_external_hessian(mol, solver, cache, error, dfdq, qval, &
-         & qlist, rval, rlist, sphess, spelst, list, gradient=grad, sigma=sig)
+      call model%get_external_hessian(mol, solver, cache, error, dfdq, sphess, &
+         & list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
+         & dfdrdq_list=rlist, elst=spelst, gradient=grad, sigma=sig)
       if (allocated(error)) return
 
       ! Pair arrays and blocks on the sorted half list, complete rows from list
@@ -2229,16 +2230,16 @@ subroutine test_external_hessian(error, mol, model)
       call model%update(mol, hcache, trans, list=half, qcp=.true.)
       call model%solve(mol, solver, hcache, error, list=half)
       if (allocated(error)) return
-      call move_alloc(half, hlhess%list)
-      call model%get_external_hessian(mol, solver, hcache, error, dfdq, qval, &
-         & qlist, rval, rlist, hlhess, hlelst, list, gradient=hgrad, sigma=hsig)
+      call model%get_external_hessian(mol, solver, hcache, error, dfdq, hlhess, &
+         & list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
+         & dfdrdq_list=rlist, elst=hlelst, half=half, gradient=hgrad, sigma=hsig)
       if (allocated(error)) return
    class default
       call test_failed(error, "Analytical Hessian requires the EEQBC model")
       return
    end select
-   call expand_hessian(mol, list, sphess, hessian)
-   call expand_hessian(mol, hlhess%list, hlhess, hhessian)
+   call sphess%expand(hessian)
+   call hlhess%expand(hhessian)
 
    if (any(abs(grad - refgrad) > thr1) .or. any(abs(hgrad - refgrad) > thr1) &
       & .or. any(abs(sig - refsig) > thr1) .or. any(abs(hsig - refsig) > thr1)) then
@@ -2315,8 +2316,7 @@ subroutine test_charge_hessian(error, mol, model)
    allocate(cache)
    call get_charges(model, mol, error, qvec, cache=cache)
    if (allocated(error)) return
-   call add_charge_hessian(model, mol, error, weights, d2fdq2, dfdrdq, refhess, &
-      & elst, cache)
+   call add_charge_hessian(model, mol, error, weights, refhess, cache, elst=elst)
    if (allocated(error)) return
 
    ! Compressed Hessian on the neighbour list
@@ -2324,11 +2324,11 @@ subroutine test_charge_hessian(error, mol, model)
    allocate(cache, sphess)
    call get_charges(model, mol, error, qvec, list=list, cache=cache)
    if (allocated(error)) return
-   call add_charge_hessian(model, mol, error, weights, qval, list, rval, list, &
-      & sphess, spelst, cache, list)
+   call add_charge_hessian(model, mol, error, weights, sphess, list, &
+      & cache=cache, elst=spelst)
    if (allocated(error)) return
 
-   call expand_hessian(mol, list, sphess, hessian)
+   call sphess%expand(hessian)
    if (any(abs(spelst - elst) > thr2)) then
       call test_failed(error, "Charge strain Hessian does not match the dense one")
       print'(es21.12)', maxval(abs(spelst - elst))
@@ -2410,8 +2410,9 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
       call model%solve(mol, solver, cache, error, list=list)
       if (allocated(error)) return
       elst(:, :, :, :) = 0.0_wp
-      call model%get_external_hessian(mol, solver, cache, error, dfdq, qval, &
-         & qlist, rval, rlist, sphess, elst, list)
+      call model%get_external_hessian(mol, solver, cache, error, dfdq, sphess, &
+         & list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
+         & dfdrdq_list=rlist, elst=elst)
       if (allocated(error)) return
    class default
       call test_failed(error, "Analytical Hessian requires the EEQBC model")
@@ -2643,60 +2644,6 @@ subroutine mask_hessian(mol, list, dense)
    end do
 
 end subroutine mask_hessian
-
-
-!> Expand the compressed Hessian into dense storage
-subroutine expand_hessian(mol, list, hessian, dense)
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Sorted complete neighbour list of the Hessian
-   type(csr_list), intent(in) :: list
-
-   !> Compressed Hessian
-   type(mchrg_hessian), intent(in) :: hessian
-
-   !> Dense Hessian
-   real(wp), intent(out) :: dense(:, :)
-
-   integer :: xat, yat, ic, ii, jj, nlow
-   integer(i8) :: hat, nfin
-
-   dense(:, :) = 0.0_wp
-   if (allocated(hessian%dlambda)) then
-      do xat = 1, mol%nat
-         ii = 3 * (xat - 1)
-         do yat = 1, mol%nat
-            jj = 3 * (yat - 1)
-            do ic = 1, 3
-               dense(jj+1:jj+3, ii+ic) = hessian%weight * hessian%dlambda(ic, xat) &
-                  & * hessian%dlambda(:, yat)
-               if (allocated(hessian%wvec)) dense(jj+1:jj+3, ii+ic) = &
-                  & dense(jj+1:jj+3, ii+ic) &
-                  & - hessian%wvec(ic, xat) * hessian%dlambda(:, yat) &
-                  & - hessian%dlambda(ic, xat) * hessian%wvec(:, yat)
-            end do
-         end do
-      end do
-   end if
-   do xat = 1, mol%nat
-      ii = 3 * (xat - 1)
-      nfin = list%inl(xat + 1) - 1
-      nlow = findloc(list%nlat(list%inl(xat) + 1:nfin) < xat, .true., dim=1)
-      if (nlow > 0) nfin = list%inl(xat) + nlow - 1
-      do hat = list%inl(xat), nfin
-         jj = 3 * (list%nlat(hat) - 1)
-         dense(jj+1:jj+3, ii+1:ii+3) = dense(jj+1:jj+3, ii+1:ii+3) &
-            & + hessian%hesslist(:, :, hat)
-         ! The upper triangles keep one block of each pair
-         if (jj == ii) cycle
-         dense(ii+1:ii+3, jj+1:jj+3) = dense(ii+1:ii+3, jj+1:jj+3) &
-            & + transpose(hessian%hesslist(:, :, hat))
-      end do
-   end do
-
-end subroutine expand_hessian
 
 
 subroutine test_hexpl_coulomb_mb01(error)
