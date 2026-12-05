@@ -118,11 +118,11 @@ subroutine test_eeqbc_response_znoh(error)
       & periodic=[.true., .true., .true.])
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_dadr(error, mol, model, thr_in=3*thr2)
+   call test_dadr(error, mol, model, thr_in=thr1*1000)
    if (allocated(error)) return
-   call test_dadL(error, mol, model, thr_in=thr2)
+   call test_dadL(error, mol, model, thr_in=thr1*1000)
    if (allocated(error)) return
-   call test_numdqdr(error, mol, model, thr_in=thr2)
+   call test_numdqdr(error, mol, model, thr_in=thr1*100)
 end subroutine test_eeqbc_response_znoh
 
 subroutine gen_test(error, mol, model, qref, eref, thr_in)
@@ -1248,38 +1248,38 @@ subroutine check_all_derivs(error, mol, model)
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: model
 
-   real(wp) :: thr_dadr
+   real(wp) :: thr_
 
    ! Set tolerance higher if testing eeqbc model
    select type(model)
    type is(eeqbc_model)
-      thr_dadr = 3.0_wp * thr2
+      thr_ = thr1 * 1000
    class default
-      thr_dadr = thr2
+      thr_ = thr1 * 100
    end select
 
-   call test_dbdr(error, mol, model, thr_in=thr2)
+   call test_dbdr(error, mol, model, thr_in=thr_)
    if (allocated(error)) return
 
-   call test_dbdL(error, mol, model, thr_in=thr2)
+   call test_dbdL(error, mol, model, thr_in=thr_)
    if (allocated(error)) return
 
-   call test_dadr(error, mol, model, thr_in=thr_dadr)
+   call test_dadr(error, mol, model, thr_in=thr_)
    if (allocated(error)) return
 
-   call test_dadL(error, mol, model, thr_in=thr2)
+   call test_dadL(error, mol, model, thr_in=thr_)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model, thr_in=thr2)
+   call test_numgrad(error, mol, model, thr_in=thr_)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model, thr_in=thr2)
+   call test_numsigma(error, mol, model, thr_in=thr_)
    if (allocated(error)) return
 
-   call test_numdqdr(error, mol, model, thr_in=thr2)
+   call test_numdqdr(error, mol, model, thr_in=thr_)
    if (allocated(error)) return
 
-   call test_numdqdL(error, mol, model, thr_in=thr2)
+   call test_numdqdL(error, mol, model, thr_in=thr_)
 
 end subroutine check_all_derivs
 
@@ -1501,33 +1501,33 @@ subroutine test_anisotropic_skewed_pbc(error)
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model, thr_in=thr2)
+   call test_numgrad(error, mol, model, thr_in=thr1*10)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model, thr_in=thr2)
+   call test_numsigma(error, mol, model, thr_in=thr1*10)
    if (allocated(error)) return
 
    call new(mol, znoh_num, xyz_2d, lattice=lat_2d, periodic=[.true., .true., .false.])
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model, thr_in=thr2)
+   call test_numgrad(error, mol, model, thr_in=thr1*100)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model, thr_in=thr2)
+   call test_numsigma(error, mol, model, thr_in=thr1*100)
    if (allocated(error)) return
 
-   call test_numdqdL(error, mol, model, thr_in=thr2)
+   call test_numdqdL(error, mol, model, thr_in=thr1*100)
    if (allocated(error)) return
 
    call new(mol, znoh_num, znoh_xyz, lattice=lat_3d, periodic=[.true., .true., .true.])
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
 
-   call test_numgrad(error, mol, model, thr_in=thr2)
+   call test_numgrad(error, mol, model, thr_in=thr1*100)
    if (allocated(error)) return
 
-   call test_numsigma(error, mol, model, thr_in=thr2)
+   call test_numsigma(error, mol, model, thr_in=thr1*100)
 
 end subroutine test_anisotropic_skewed_pbc
 

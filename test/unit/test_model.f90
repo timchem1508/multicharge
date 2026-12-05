@@ -102,9 +102,9 @@ subroutine test_eeqbc_response_znoh(error)
       & 0.5_wp, 2.0_wp, 0.3_wp], [3, 3]), charge=1.0_wp)
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call test_dadr(error, mol, model, thr_in=3*thr2)
+   call test_dadr(error, mol, model, thr_in=thr1*100)
    if (allocated(error)) return
-   call test_numdqdr(error, mol, model, thr_in=thr2)
+   call test_numdqdr(error, mol, model, thr_in=thr1*10)
 end subroutine test_eeqbc_response_znoh
 
 subroutine test_dadr(error, mol, model, thr_in)
