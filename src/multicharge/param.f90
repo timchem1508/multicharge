@@ -84,7 +84,7 @@ subroutine new_eeqbc2025_model(mol, model, error)
    type(error_type), allocatable, intent(out) :: error
 
    real(wp), parameter :: kbc = 0.50_wp
-   real(wp), parameter :: cutoff = 25.0_wp
+   real(wp), parameter :: cutoff = 35.0_wp
    real(wp), parameter :: cn_exp = 1.80_wp
    real(wp), parameter :: kqeta_pre = 2.0_wp
    real(wp), parameter :: efield_scale = 5.0_wp
