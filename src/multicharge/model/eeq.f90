@@ -29,7 +29,7 @@ module multicharge_model_eeq
    use mctc_io_math, only: outerprod
    use mctc_ncoord, only: new_ncoord, cn_count
    use mctc_wignerseitz, only: wignerseitz_cell, new_wignerseitz_cell
-   use multicharge_blas, only: gemm
+   use multicharge_blas, only: gemv, gemm
    use multicharge_ewald, only: ewald_data, ewald_work, get_ewald_setup, &
       & prepare_amat_rec, prepare_damat_rec, prepare_hess_rec, &
       & get_amat_rec, get_damat_rec, get_hess_rec
@@ -61,6 +61,9 @@ module multicharge_model_eeq
 
       !> Calculate EN vector derivatives
       procedure :: get_xvec_derivs
+
+      !> Contract the explicit derivatives with a charge-like vector
+      procedure :: get_grad
 
       !> Cartesian second-response curvature at fixed lattice
       procedure :: add_model_hessian
@@ -157,6 +160,8 @@ subroutine update(self, mol, error, cache, trans, grad)
 
    if (.not. allocated(cache%cn)) allocate(cache%cn(mol%nat))
    if (.not. allocated(cache%vrhs)) allocate(cache%vrhs(mol%nat + 1))
+
+   cache%grad = grad
 
    ! Refer CN arrays in cache
    if (grad) then
@@ -700,6 +705,234 @@ pure subroutine get_damat_dir(rij, gam, alp, trans, dg, ds)
    end do
 
 end subroutine get_damat_dir
+
+
+!> Add alpha p^T (dA/dR q) + beta p^T dx/dR at the cached charges q
+subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta)
+
+   !> Electronegativity equilibration model
+   class(eeq_model), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Cache for the charge model
+   type(mchrg_cache), intent(in) :: cache
+
+   !> Charge-like contraction vector
+   real(wp), intent(in) :: pvec(:)
+
+   !> Cartesian gradient, the contraction is added to it
+   real(wp), intent(inout) :: gradient(:, :)
+
+   !> Strain derivative, the contraction is added to it
+   real(wp), intent(inout) :: sigma(:, :)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Scaling factor of the Coulomb matrix derivatives (default 1)
+   real(wp), intent(in), optional :: alpha
+
+   !> Scaling factor of the electronegativity derivatives (default 1)
+   real(wp), intent(in), optional :: beta
+
+   integer :: iat, izp
+   real(wp) :: afac, bfac
+   real(wp), allocatable :: cnacc(:)
+
+   if (.not. allocated(cache%dcndr) .or. .not. allocated(cache%dcndL)) then
+      call fatal_error(error, "EEQ gradient requires the coordination number "//&
+         & "derivatives in the cache (grad=.true.)")
+      return
+   end if
+
+   afac = 1.0_wp
+   if (present(alpha)) afac = alpha
+   bfac = 1.0_wp
+   if (present(beta)) bfac = beta
+
+   ! Coulomb matrix derivatives
+   if (any(mol%periodic)) then
+      call get_grad_pbc(self, mol, cache%wsc, cache%ewald, cache%vrhs, pvec, &
+         & afac, gradient, sigma)
+   else
+      call get_grad_0d(self, mol, cache%vrhs, pvec, afac, gradient, sigma)
+   end if
+
+   ! Electronegativity derivatives through the coordination number
+   allocate(cnacc(mol%nat))
+   do iat = 1, mol%nat
+      izp = mol%id(iat)
+      cnacc(iat) = pvec(iat) * self%kcnchi(izp) * (0.5_wp*cache%cn(iat) + reg) &
+         & / (cache%cn(iat) + reg)**1.5_wp
+   end do
+   call gemv(cache%dcndr, cnacc, gradient, alpha=bfac, beta=1.0_wp)
+   call gemv(cache%dcndL, cnacc, sigma, alpha=bfac, beta=1.0_wp)
+
+end subroutine get_grad
+
+
+!> Add alpha p^T (dA/dR q) for a molecular structure
+subroutine get_grad_0d(self, mol, qvec, pvec, alpha, gradient, sigma)
+
+   !> Electronegativity equilibration model
+   class(eeq_model), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Partial charge vector
+   real(wp), intent(in) :: qvec(:)
+
+   !> Charge-like contraction vector
+   real(wp), intent(in) :: pvec(:)
+
+   !> Scaling factor of the Coulomb matrix derivatives
+   real(wp), intent(in) :: alpha
+
+   !> Cartesian gradient, the contraction is added to it
+   real(wp), intent(inout) :: gradient(:, :)
+
+   !> Strain derivative, the contraction is added to it
+   real(wp), intent(inout) :: sigma(:, :)
+
+   integer :: iat, jat, izp, jzp
+   real(wp) :: vec(3), r2, gam, arg, dtmp, wij, dG(3)
+   real(wp), allocatable :: gradient_local(:, :), sigma_local(:, :)
+
+   !$omp parallel default(none) shared(mol, self, qvec, pvec, alpha, gradient, sigma) &
+   !$omp private(iat, jat, izp, jzp, vec, r2, gam, arg, dtmp, wij, dG) &
+   !$omp private(gradient_local, sigma_local)
+   allocate(gradient_local(3, mol%nat), source=0.0_wp)
+   allocate(sigma_local(3, 3), source=0.0_wp)
+   !$omp do schedule(runtime)
+   do iat = 1, mol%nat
+      izp = mol%id(iat)
+      do jat = 1, iat - 1
+         jzp = mol%id(jat)
+         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
+         r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
+         gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
+         arg = gam * gam * r2
+         dtmp = 2.0_wp * gam * exp(-arg) / (sqrtpi * r2) &
+            & - erf(sqrt(arg)) / (r2 * sqrt(r2))
+         wij = alpha * (pvec(iat) * qvec(jat) + pvec(jat) * qvec(iat))
+         dG = dtmp * wij * vec
+         gradient_local(:, iat) = gradient_local(:, iat) - dG
+         gradient_local(:, jat) = gradient_local(:, jat) + dG
+         sigma_local(:, :) = sigma_local + outerprod(dG, vec)
+      end do
+   end do
+   !$omp end do
+   !$omp critical (eeq_get_grad_0d_)
+   gradient(:, :) = gradient + gradient_local
+   sigma(:, :) = sigma + sigma_local
+   !$omp end critical (eeq_get_grad_0d_)
+   deallocate(gradient_local, sigma_local)
+   !$omp end parallel
+
+end subroutine get_grad_0d
+
+
+!> Add alpha p^T (dA/dR q) for a 1D, 2D, or 3D periodic structure (Ewald sum)
+subroutine get_grad_pbc(self, mol, wsc, ewald, qvec, pvec, alpha, gradient, sigma)
+
+   !> Electronegativity equilibration model
+   class(eeq_model), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Wigner-Seitz cell images
+   type(wignerseitz_cell), intent(in) :: wsc
+
+   !> Periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Partial charge vector
+   real(wp), intent(in) :: qvec(:)
+
+   !> Charge-like contraction vector
+   real(wp), intent(in) :: pvec(:)
+
+   !> Scaling factor of the Coulomb matrix derivatives
+   real(wp), intent(in) :: alpha
+
+   !> Cartesian gradient, the contraction is added to it
+   real(wp), intent(inout) :: gradient(:, :)
+
+   !> Strain derivative, the contraction is added to it
+   real(wp), intent(inout) :: sigma(:, :)
+
+   integer :: iat, jat, izp, jzp, img, ipair, npair
+   real(wp) :: gam, wsw, wij, rij(3), vec(3), ds_self(3, 3)
+   real(wp) :: dg(3), ds(3, 3), dgd(3), dsd(3, 3), dgr(3), dsr(3, 3)
+   real(wp), allocatable :: self_strain(:, :, :), gradient_local(:, :), sigma_local(:, :)
+   type(ewald_work) :: work
+
+   call prepare_damat_rec(ewald, work, ds_self)
+
+   ! Self-image strain depends only on species; precompute once per unique element
+   allocate(self_strain(3, 3, mol%nid))
+   do izp = 1, mol%nid
+      gam = 1.0_wp / (sqrt(2.0_wp) * self%rad(izp))
+      call get_damat_dir(zero, gam, ewald%alpha, ewald%dtrans, dgd, dsd)
+      self_strain(:, :, izp) = dsd + ds_self
+   end do
+
+   npair = mol%nat * (mol%nat + 1) / 2
+   !$omp parallel default(none) &
+   !$omp shared(mol, self, wsc, ewald, work, self_strain, qvec, pvec, alpha, npair) &
+   !$omp shared(gradient, sigma) &
+   !$omp private(iat, jat, izp, jzp, ipair, img, gam, wsw, wij, rij, vec, &
+   !$omp& dg, ds, dgd, dsd, dgr, dsr) &
+   !$omp private(gradient_local, sigma_local)
+   allocate(gradient_local(3, mol%nat), source=0.0_wp)
+   allocate(sigma_local(3, 3), source=0.0_wp)
+   !$omp do schedule(runtime)
+   do ipair = 1, npair
+      iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
+      if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
+      jat = ipair - iat * (iat - 1) / 2
+      izp = mol%id(iat)
+      jzp = mol%id(jat)
+
+      if (iat == jat) then
+         sigma_local(:, :) = sigma_local + self_strain(:, :, izp) &
+            & * alpha * pvec(iat) * qvec(iat)
+      else
+         gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
+         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
+         wsw = 1.0_wp / real(wsc%nimg(jat, iat), wp)
+         dg(:) = 0.0_wp
+         ds(:, :) = 0.0_wp
+         do img = 1, wsc%nimg(jat, iat)
+            vec = rij + wsc%trans(:, wsc%tridx(img, jat, iat))
+            call get_damat_dir(vec, gam, ewald%alpha, ewald%dtrans, dgd, dsd)
+            dg = dg + dgd
+            ds = ds + dsd
+         end do
+         ! Reciprocal derivatives are invariant under lattice shifts; evaluate once
+         call get_damat_rec(ewald, work, &
+            & rij + wsc%trans(:, wsc%tridx(1, jat, iat)), dgr, dsr)
+         wij = alpha * (pvec(iat) * qvec(jat) + pvec(jat) * qvec(iat))
+         dg = (dg * wsw + dgr) * wij
+         ds = (ds * wsw + dsr) * wij
+         gradient_local(:, iat) = gradient_local(:, iat) - dg
+         gradient_local(:, jat) = gradient_local(:, jat) + dg
+         sigma_local(:, :) = sigma_local + ds
+      end if
+   end do
+   !$omp end do
+   !$omp critical (eeq_get_grad_pbc_)
+   gradient(:, :) = gradient + gradient_local
+   sigma(:, :) = sigma + sigma_local
+   !$omp end critical (eeq_get_grad_pbc_)
+   deallocate(gradient_local, sigma_local)
+   !$omp end parallel
+
+end subroutine get_grad_pbc
 
 
 !> Add the explicit Hessian at fixed adjoint, charges and lattice

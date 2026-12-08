@@ -60,6 +60,9 @@ module multicharge_model_cache
       !> Solution of the ES equation
       real(wp), allocatable :: vrhs(:)
 
+      !> Response to a uniform unit potential of the unconstrained system, A*uvec = 1
+      real(wp), allocatable :: uvec(:)
+
       !> Coordination number gradient w.r.t the positions
       real(wp), allocatable :: dcndr(:, :, :)
 

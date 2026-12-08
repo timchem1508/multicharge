@@ -31,7 +31,8 @@ module multicharge_charge
    implicit none
    private
 
-   public :: get_charges, get_eeq_charges, get_eeqbc_charges, add_charge_hessian
+   public :: get_charges, get_eeq_charges, get_eeqbc_charges, &
+      & add_charge_gradient, add_charge_hessian
 
 
 contains
@@ -101,6 +102,41 @@ subroutine get_charges(mchrg_model, mol, error, qvec, dqdr, dqdL, cache)
    end if
 
 end subroutine get_charges
+
+
+!> Add sum_i weights(i) dq_i/dR and dq_i/dL using the response cache from get_charges
+subroutine add_charge_gradient(mchrg_model, mol, error, weights, gradient, &
+   & sigma, cache)
+
+   !> Multicharge model
+   class(mchrg_model_type), intent(in) :: mchrg_model
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Atomic weights contracted with the first charge response
+   real(wp), intent(in) :: weights(:)
+
+   !> Cartesian gradient, the weighted first response is added to it
+   real(wp), intent(inout) :: gradient(:, :)
+
+   !> Strain derivative, the weighted first response is added to it
+   real(wp), intent(inout) :: sigma(:, :)
+
+   !> Response cache retained by get_charges
+   type(mchrg_cache), intent(inout) :: cache
+
+   type(direct_solver) :: solver
+
+   call new_direct_solver(solver, direct_input())
+
+   call mchrg_model%get_external_gradient(mol, solver, cache, error, &
+      & weights, gradient, sigma)
+
+end subroutine add_charge_gradient
 
 
 !> Add sum_i weights(i) d2q_i/dR2 using the response cache from get_charges

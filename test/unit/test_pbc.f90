@@ -22,14 +22,16 @@ module test_pbc
    use mctc_io_convert, only: aatoau
    use mctc_io_structure, only: structure_type, new
    use mstore, only: get_structure
+   use multicharge_blas, only: gemv
    use multicharge, only: get_charges, add_charge_hessian
    use multicharge_model_cache, only : mchrg_cache
    use multicharge_model_eeqbc, only: eeqbc_model
    use multicharge_model_type, only : mchrg_model_type
    use multicharge_param, only: mchrg_model, new_eeq2019_model, new_eeqbc2025_model
    use multicharge_solver, only : new_mchrg_solver
-   use multicharge_solver_cg, only : cg_input
-   use multicharge_solver_direct, only : direct_input
+   use multicharge_solver_cg, only : cg_input, cg_solver, new_cg_solver
+   use multicharge_solver_direct, only : direct_input, direct_solver, &
+      & new_direct_solver
    use multicharge_solver_type, only : mchrg_solver_type, mchrg_solver_input
    implicit none
    private
@@ -97,6 +99,8 @@ subroutine collect_pbc(testsuite)
       & new_unittest("eeqbc-sigma-ice", test_eeqbc_s_ice), &
       & new_unittest("eeqbc-dqdr-urea", test_eeqbc_dqdr_urea), &
       & new_unittest("eeqbc-dqdL-oxacb", test_eeqbc_dqdL_oxacb), &
+      & new_unittest("eeq-dfdr-urea", test_eeq_dfdr_urea), &
+      & new_unittest("eeqbc-dfdr-urea", test_eeqbc_dfdr_urea), &
       & new_unittest("eeq-1d", test_eeq_1d), &
       & new_unittest("eeq-2d", test_eeq_2d), &
       & new_unittest("eeqbc-1d", test_eeqbc_1d), &
@@ -2058,6 +2062,128 @@ end subroutine new_test_model
 
 !> Create the CG solver for the finite-difference checks, or the direct solver
 !> where CG does not apply: the 1D and 2D periodic EEQ Coulomb matrix is only
+
+!> Compare the adjoint gradient of f(q) from a CG solve with the contraction
+!> of the charge derivatives from a direct solve
+subroutine test_dfdr(error, mol, dfdq, model)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Derivative of the external function w.r.t. the partial charges
+   real(wp), intent(in) :: dfdq(:)
+
+   !> Electronegativity equilibration model
+   class(mchrg_model_type), intent(in) :: model
+
+   type(mchrg_cache) :: cache
+   type(direct_solver) :: direct
+   type(cg_solver) :: cg
+   type(cg_input) :: input
+   real(wp), parameter :: tol = 1.0e-15_wp
+   integer, parameter :: maxiter = 1000
+   real(wp), allocatable :: trans(:, :)
+   real(wp) :: sigma(3, 3), sigma_ref(3, 3)
+   real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
+   real(wp), allocatable :: gradient(:, :), gradient_ref(:, :)
+
+   allocate(dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat), &
+      & gradient(3, mol%nat), gradient_ref(3, mol%nat))
+
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans)
+
+   ! Reference: contract the charge derivatives of the direct solver
+   call new_direct_solver(direct, direct_input())
+   call model%update(mol, error, cache, trans, .true.)
+   if (allocated(error)) return
+   call model%solve(mol, direct, cache, error, dqdr=dqdr, dqdL=dqdL)
+   if (allocated(error)) return
+   call gemv(dqdr, dfdq, gradient_ref)
+   call gemv(dqdL, dfdq, sigma_ref)
+
+   ! Adjoint gradient from the unconstrained CG systems
+   input%cgtol = tol
+   input%cgmiter = maxiter
+   call new_cg_solver(cg, input, error)
+   if (allocated(error)) return
+   call model%update(mol, error, cache, trans, .true.)
+   if (allocated(error)) return
+   call model%solve(mol, cg, cache, error)
+   if (allocated(error)) return
+   gradient(:, :) = 0.0_wp
+   sigma(:, :) = 0.0_wp
+   call model%get_external_gradient(mol, cg, cache, error, dfdq, &
+      & gradient, sigma)
+   if (allocated(error)) return
+
+   if (any(abs(gradient - gradient_ref) > thr2)) then
+      call test_failed(error, "Adjoint CG gradient does not match dq/dR")
+      print"(a)", "CG gradient:"
+      print"(3es21.14)", gradient
+      print"(a)", "dq/dR contraction:"
+      print"(3es21.14)", gradient_ref
+      print"(a)", "Difference:"
+      print"(3es21.14)", gradient - gradient_ref
+      return
+   end if
+   if (any(abs(sigma - sigma_ref) > thr2)) then
+      call test_failed(error, "Adjoint CG strain derivative does not match dq/dL")
+      print"(a)", "CG sigma:"
+      print"(3es21.14)", sigma
+      print"(a)", "dq/dL contraction:"
+      print"(3es21.14)", sigma_ref
+      print"(a)", "Difference:"
+      print"(3es21.14)", sigma - sigma_ref
+   end if
+
+end subroutine test_dfdr
+
+
+subroutine test_eeq_dfdr_urea(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   real(wp), allocatable :: dfdq(:)
+   integer :: iat
+
+   call get_structure(mol, "X23", "urea")
+   call new_eeq2019_model(mol, model, error)
+   if (allocated(error)) return
+   allocate(dfdq(mol%nat))
+   do iat = 1, mol%nat
+      dfdq(iat) = sum(mol%xyz(:, iat))
+   end do
+   call test_dfdr(error, mol, dfdq, model)
+
+end subroutine test_eeq_dfdr_urea
+
+subroutine test_eeqbc_dfdr_urea(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   real(wp), allocatable :: dfdq(:)
+   integer :: iat
+
+   call get_structure(mol, "X23", "urea")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+   allocate(dfdq(mol%nat))
+   do iat = 1, mol%nat
+      dfdq(iat) = sum(mol%xyz(:, iat))
+   end do
+   call test_dfdr(error, mol, dfdq, model)
+
+end subroutine test_eeqbc_dfdr_urea
+
 !> positive definite for charge-neutral vectors.
 subroutine new_cg_test_solver(mol, model, tol, maxiter, verbosity, solver, error)
 
