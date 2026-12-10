@@ -19,9 +19,9 @@ program main
    use mctc_env, only : error_type, fatal_error, get_argument, wp
    use mctc_io, only: structure_type, read_structure, filetype, get_filetype
    use multicharge, only : mchrg_model_type, mchrg_model, mchrg_cache, &
-      & new_eeq2019_model, new_eeqbc2025_model, get_multicharge_version, &
-      & write_ascii_model, write_ascii_properties, write_ascii_results
-   use multicharge_output, only: json_results
+      & new_eeq2019_model, new_eeqbc2025_model, get_multicharge_version
+   use multicharge_output, only: json_results, write_ascii_model, &
+      & write_ascii_properties, write_ascii_results
    use multicharge_solver, only : new_mchrg_solver, mchrg_solver_type, &
       & mchrg_solver_input, cg_input, direct_input
    implicit none
