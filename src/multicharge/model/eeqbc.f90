@@ -995,7 +995,7 @@ subroutine get_damat_0d(self, mol, cn, qloc, qvec, dcndr, dcndL, &
          dtmp = 2.0_wp * gam * exp(-arg) / (sqrtpi * r2) &
             & - erf(sqrt(arg)) / (r2 * sqrt(r2))
          dG(:) = dtmp * vec
-         dS(:, :) = spread(dG, 1, 3) * spread(vec, 2, 3)
+         dS(:, :) = outerprod(vec, dG)
          dadr_local(:, iat, iat) = -dG * qvec(jat) * cmat(jat, iat) &
             & + dadr_local(:, iat, iat)
          dadr_local(:, jat, jat) = +dG * qvec(iat) * cmat(iat, jat) &
@@ -1029,10 +1029,10 @@ subroutine get_damat_0d(self, mol, cn, qloc, qvec, dcndr, dcndL, &
             & + dadr_local(:, iat, jat)
          dadr_local(:, jat, iat) = +dtmp * qvec(jat) * dcdr(:, jat, iat) &
             & + dadr_local(:, jat, iat)
-         dadL_local(:, :, iat) = -dtmp * qvec(jat) * spread(dcdr(:, iat, jat), 2, 3) &
-            & * spread(vec, 1, 3) + dadL_local(:, :, iat)
-         dadL_local(:, :, jat) = -dtmp * qvec(iat) * spread(dcdr(:, iat, jat), 2, 3) &
-            & * spread(vec, 1, 3) + dadL_local(:, :, jat)
+         dadL_local(:, :, iat) = -dtmp * qvec(jat) * outerprod(dcdr(:, iat, jat), vec) &
+            & + dadL_local(:, :, iat)
+         dadL_local(:, :, jat) = -dtmp * qvec(iat) * outerprod(dcdr(:, iat, jat), vec) &
+            & + dadL_local(:, :, jat)
 
          ! Capacitance derivative diagonal
          dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
@@ -1324,7 +1324,7 @@ subroutine get_damat_dir(rij, trans, capi, capj, rvdw, kbc, gam, dG, dS, dgam)
       call get_cpair(kbc, cmat, r1, rvdw, capi, capj)
       gtmp = 2.0_wp * gam * exp(-r2 * gam2) / (sqrtpi * r2) - erf(r1 * gam) / (r2 * r1)
       dG(:) = dG - cmat * gtmp * vec
-      dS(:, :) = dS - cmat * gtmp * spread(vec, 1, 3) * spread(vec, 2, 3)
+      dS(:, :) = dS - cmat * gtmp * outerprod(vec, vec)
       dgam = dgam + cmat * 2.0_wp * exp(-gam2 * r2) / sqrtpi
    end do
 
@@ -1603,7 +1603,7 @@ pure subroutine get_dcpair(kbc, vec, rvdw, capi, capj, dgpair, dspair)
    arg = -(kbc * (r1 - rvdw) / rvdw)**2
    dtmp = -sqrt(capi * capj) * kbc * exp(arg) / (sqrtpi * rvdw)
    dgpair = dtmp * vec / r1
-   dspair = spread(dgpair, 1, 3) * spread(vec, 2, 3)
+   dspair = outerprod(vec, dgpair)
 
 end subroutine get_dcpair
 

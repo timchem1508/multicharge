@@ -531,7 +531,7 @@ subroutine get_damat_0d(self, mol, qvec, dadr, dadL)
       dtmp = 2.0_wp * gam * exp(-arg) / (sqrtpi * r2) &
          & - erf(sqrt(arg)) / (r2 * sqrt(r2))
       dG = dtmp * vec
-      dS = spread(dG, 1, 3) * spread(vec, 2, 3)
+      dS = outerprod(vec, dG)
       dadr(:, iat, jat) = -dG * qvec(iat)
       dadr(:, jat, iat) = +dG * qvec(jat)
       dadL_local(:, :, jat) = dadL_local(:, :, jat) + dS * qvec(iat)
