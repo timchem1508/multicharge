@@ -24,7 +24,7 @@ module multicharge_model_cache
    implicit none
    private
 
-   public :: mchrg_cache, clear_cache_derivs, clear_solve_derivs
+   public :: mchrg_cache
 
 
    !> Cache for the charge model
@@ -85,36 +85,5 @@ module multicharge_model_cache
       real(wp), allocatable :: dqdr(:, :, :)
 
    end type mchrg_cache
-
-contains
-
-
-!> Drop all derivatives of the previous structure
-subroutine clear_cache_derivs(cache)
-
-   !> Cache for the charge model
-   type(mchrg_cache), intent(inout) :: cache
-
-   call clear_solve_derivs(cache)
-
-   if (allocated(cache%dcndr)) deallocate(cache%dcndr)
-   if (allocated(cache%dcndL)) deallocate(cache%dcndL)
-   if (allocated(cache%dqlocdr)) deallocate(cache%dqlocdr)
-   if (allocated(cache%dqlocdL)) deallocate(cache%dqlocdL)
-   if (allocated(cache%dcdr)) deallocate(cache%dcdr)
-   if (allocated(cache%dcdL)) deallocate(cache%dcdL)
-
-end subroutine clear_cache_derivs
-
-
-!> Drop the inverse of the previous solve
-subroutine clear_solve_derivs(cache)
-
-   !> Cache for the charge model
-   type(mchrg_cache), intent(inout) :: cache
-
-   if (allocated(cache%ainv)) deallocate(cache%ainv)
-
-end subroutine clear_solve_derivs
 
 end module multicharge_model_cache

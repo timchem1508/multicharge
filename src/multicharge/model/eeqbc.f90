@@ -29,7 +29,7 @@ module multicharge_model_eeqbc
    use mctc_ncoord, only: new_ncoord, cn_count
    use mctc_wignerseitz, only: wignerseitz_cell, new_wignerseitz_cell
    use multicharge_blas, only: gemv, gemm, symv
-   use multicharge_model_cache, only: mchrg_cache, clear_cache_derivs
+   use multicharge_model_cache, only: mchrg_cache
    use multicharge_model_hessian, only: coulomb_kernel, add_pair_hessian, &
       & add_chain_hessian
    use multicharge_model_type, only: mchrg_model_type
@@ -243,16 +243,16 @@ subroutine update(self, mol, error, cache, trans, qcp)
    deriv = .false.
    if (present(qcp)) deriv = qcp
 
-   call clear_cache_derivs(cache)
-
    ! Allocate CN and local charge arrays in cache
    if (.not. allocated(cache%cn)) allocate(cache%cn(mol%nat))
    if (.not. allocated(cache%qloc)) allocate(cache%qloc(mol%nat))
    if (.not. allocated(cache%vrhs)) allocate(cache%vrhs(mol%nat + 1))
 
    if (deriv) then
-      allocate(cache%dcndr(3, mol%nat, mol%nat), cache%dcndL(3, 3, mol%nat))
-      allocate(cache%dqlocdr(3, mol%nat, mol%nat), cache%dqlocdL(3, 3, mol%nat))
+      if (.not. allocated(cache%dcndr)) allocate(cache%dcndr(3, mol%nat, mol%nat))
+      if (.not. allocated(cache%dcndL)) allocate(cache%dcndL(3, 3, mol%nat))
+      if (.not. allocated(cache%dqlocdr)) allocate(cache%dqlocdr(3, mol%nat, mol%nat))
+      if (.not. allocated(cache%dqlocdL)) allocate(cache%dqlocdL(3, 3, mol%nat))
       call self%ncoord%get_coordination_number(mol, trans, cache%cn, &
          & cache%dcndr, cache%dcndL)
       call self%local_charge(mol, trans, cache%qloc, cache%dqlocdr, cache%dqlocdL)
@@ -306,7 +306,8 @@ subroutine get_capacitance_derivs(self, mol, cache)
    real(wp), allocatable :: dcdiag(:, :)
 
    ! Leave dcdr uninitialized for first-touch locality
-   allocate(cache%dcdr(3, mol%nat, mol%nat), cache%dcdL(3, 3, mol%nat))
+   if (.not. allocated(cache%dcdr)) allocate(cache%dcdr(3, mol%nat, mol%nat))
+   if (.not. allocated(cache%dcdL)) allocate(cache%dcdL(3, 3, mol%nat))
    allocate(dcdiag(3, mol%nat))
    if (any(mol%periodic)) then
       call get_dcmat_3d(self, mol, cache%wsc, cache%dtrans, dcdiag, cache%dcdL, &

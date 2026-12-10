@@ -33,7 +33,7 @@ module multicharge_model_eeq
    use multicharge_ewald, only: ewald_data, ewald_work, get_ewald_setup, &
       & prepare_amat_rec, prepare_damat_rec, prepare_hess_rec, &
       & get_amat_rec, get_damat_rec, get_hess_rec
-   use multicharge_model_cache, only: mchrg_cache, clear_cache_derivs
+   use multicharge_model_cache, only: mchrg_cache
    use multicharge_model_hessian, only: coulomb_kernel, radial_hessian, &
       & add_pair_hessian, add_pair_block
    use multicharge_model_type, only: mchrg_model_type
@@ -164,13 +164,12 @@ subroutine update(self, mol, error, cache, trans, qcp)
    deriv = .false.
    if (present(qcp)) deriv = qcp
 
-   call clear_cache_derivs(cache)
-
    if (.not. allocated(cache%cn)) allocate(cache%cn(mol%nat))
    if (.not. allocated(cache%vrhs)) allocate(cache%vrhs(mol%nat + 1))
 
    if (deriv) then
-      allocate(cache%dcndr(3, mol%nat, mol%nat), cache%dcndL(3, 3, mol%nat))
+      if (.not. allocated(cache%dcndr)) allocate(cache%dcndr(3, mol%nat, mol%nat))
+      if (.not. allocated(cache%dcndL)) allocate(cache%dcndL(3, 3, mol%nat))
       call self%ncoord%get_coordination_number(mol, trans, cache%cn, &
          & cache%dcndr, cache%dcndL)
    else
