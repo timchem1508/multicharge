@@ -155,13 +155,13 @@ subroutine update(self, mol, error, cache, trans, grad)
    !> Lattice translations within the coordination number cutoff
    real(wp), intent(in) :: trans(:, :)
 
-   !> Flag to compute derivatives
+   !> Flag to compute derivatives, otherwise derivatives in the cache are dropped
    logical, intent(in) :: grad
 
    if (.not. allocated(cache%cn)) allocate(cache%cn(mol%nat))
    if (.not. allocated(cache%vrhs)) allocate(cache%vrhs(mol%nat + 1))
 
-   cache%grad = grad
+   if (.not. grad) call cache%clear_derivs()
 
    ! Refer CN arrays in cache
    if (grad) then

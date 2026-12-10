@@ -84,9 +84,29 @@ module multicharge_model_cache
       !> Charge derivatives w.r.t positions retained for the charge Hessian
       real(wp), allocatable :: dqdr(:, :, :)
 
-      !> Logical flag for gradient calculation
-      logical :: grad = .false.
+   contains
+
+      !> Drop the derivatives of a previous update with derivatives
+      procedure :: clear_derivs
 
    end type mchrg_cache
+
+contains
+
+
+!> Drop the derivatives of a previous update with derivatives
+subroutine clear_derivs(self)
+
+   !> Cache for the charge model
+   class(mchrg_cache), intent(inout) :: self
+
+   if (allocated(self%dcndr)) deallocate(self%dcndr)
+   if (allocated(self%dcndL)) deallocate(self%dcndL)
+   if (allocated(self%dqlocdr)) deallocate(self%dqlocdr)
+   if (allocated(self%dqlocdL)) deallocate(self%dqlocdL)
+   if (allocated(self%dcdr)) deallocate(self%dcdr)
+   if (allocated(self%dcdL)) deallocate(self%dcdL)
+
+end subroutine clear_derivs
 
 end module multicharge_model_cache

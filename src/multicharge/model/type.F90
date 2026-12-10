@@ -275,7 +275,7 @@ subroutine solve(self, mol, solver, cache, error, &
    cpq = present(dqdr) .and. present(dqdL)
 
    ! Derivatives need a cache updated with CN and local charge derivatives
-   if ((grad .or. cpq) .and. .not. cache%grad) then
+   if ((grad .or. cpq) .and. .not. allocated(cache%dcndr)) then
       call fatal_error(error, "Gradients and charge derivatives require "//&
          & "a cache updated with derivatives (grad=.true.)")
       return
@@ -467,7 +467,7 @@ subroutine get_adjoint(mol, solver, cache, error, dfdq, padj)
 
    real(wp), allocatable :: rhs(:), yvec(:)
 
-   if (.not. cache%grad .or. .not. allocated(cache%amat) &
+   if (.not. allocated(cache%dcndr) .or. .not. allocated(cache%amat) &
       & .or. .not. allocated(cache%vrhs)) then
       call fatal_error(error, "External gradient requires a cache from "//&
          & "a previous solve with derivatives (grad=.true.)")
