@@ -19,7 +19,6 @@ program tester
    use mctc_env, only : get_argument
    use mctc_env_testing, only : run_testsuite, new_testsuite, testsuite_type, &
       & select_suite, run_selected
-   use test_charge_gradient, only : collect_charge_gradient
    use test_ewald, only : collect_ewald
    use test_hessian, only : collect_hessian
    use test_model, only : collect_model
@@ -34,7 +33,6 @@ program tester
    stat = 0
 
    testsuites = [ &
-      & new_testsuite("charge-gradient", collect_charge_gradient), &
       & new_testsuite("ewald", collect_ewald), &
       & new_testsuite("hessian", collect_hessian), &
       & new_testsuite("model", collect_model), &

@@ -16,7 +16,6 @@
 # Unit testing
 set(
   tests
-  "charge-gradient"
   "ewald"
   "hessian"
   "model"

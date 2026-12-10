@@ -29,7 +29,6 @@ if not mstore_dep.found()
 endif
 
 tests = [
-  'charge-gradient',
   'ewald',
   'hessian',
   'model',
