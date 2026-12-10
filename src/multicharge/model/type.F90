@@ -63,6 +63,9 @@ module multicharge_model_type
       !> Preconditioner of the iterative solver if the solver leaves the choice
       !> to the model, the Jacobi preconditioner suits a varying diagonal
       integer :: precond = precond_kind%jacobi
+      !> Whether the off-diagonal elements decay as the bare Coulomb interaction
+      !> 1/r, enables the deflation of the sparse approximate inverse
+      logical :: long_range = .false.
    contains
       !> Solve linear equations for the charge model
       procedure :: solve
@@ -1146,7 +1149,8 @@ subroutine setup_preconditioner(self, solver, mol, cache, error, list)
       block
          type(fsai_precond), allocatable :: fsai
          allocate(fsai)
-         call new_fsai_precond(fsai, tprod, pattern, error, mol=mol)
+         call new_fsai_precond(fsai, tprod, pattern, error, mol=mol, &
+            & long_range=self%long_range)
          if (allocated(error)) return
 
          call move_alloc(fsai, cache%prec)

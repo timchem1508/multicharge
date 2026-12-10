@@ -24,16 +24,25 @@
 !> neighbourhood of an atom, which keeps the setup local and parallel, and the
 !> application only requires two sparse matrix-vector products.
 !>
+!> For a Coulomb matrix with a 1/r tail the local factor misses the long-range
+!> coupling, the preconditioned matrix keeps a few large eigenvalues of smooth
+!> collective modes (total charge, dipoles, ...) that grow with the size of the
+!> molecule. These modes are deflated by a Galerkin projection onto piecewise
+!> constant functions on coarse cells in the balancing Neumann-Neumann form,
+!> which keeps the number of iterations nearly independent of the system size.
+!>
 !> L. Yu. Kolotilina and A. Yu. Yeremin, *SIAM J. Matrix Anal. Appl.*,
 !> **1993**, 14, 45.
 !> DOI: [10.1137/0614004](https://doi.org/10.1137/0614004)
+!>
+!> J. M. Tang, R. Nabben, C. Vuik and Y. A. Erlangga, *J. Sci. Comput.*,
+!> **2009**, 39, 340.
+!> DOI: [10.1007/s10915-009-9272-6](https://doi.org/10.1007/s10915-009-9272-6)
 module multicharge_solver_precond
    use mctc_csrlist, only : csr_list
    use mctc_env, only : error_type, fatal_error, i8, wp
    use mctc_io, only : structure_type
-   use mctc_io_constants, only : pi
-   use mctc_io_math, only : matdet_3x3, matinv_3x3
-   use multicharge_blas, only : symv
+   use multicharge_blas, only : gemv, symv
    use multicharge_solver_trialprod, only : trialprod
    implicit none
    private
@@ -135,7 +144,8 @@ module multicharge_solver_precond
    end type jacobi_precond
 
 
-   !> Factorized sparse approximate inverse M^-1 = G^T G
+   !> Factorized sparse approximate inverse M^-1 = G^T G with an optional
+   !> deflation of the smooth long-range modes
    type, extends(precond_type) :: fsai_precond
 
       !> Row offsets of the sparse factor G
@@ -159,23 +169,60 @@ module multicharge_solver_precond
       !> Neighbour cutoff of the sparsity pattern in Bohr
       real(wp) :: cutoff = 0.0_wp
 
-      !> Number of coarse cells in the two-level correction
+      !> Number of coarse cells of the deflation, zero without deflation
       integer :: ncoarse = 0
 
       !> Coarse cell index of each atom
       integer, allocatable :: cidx(:)
 
-      !> Coarse correction matrix W^-1 - B^-1
-      real(wp), allocatable :: cmat(:, :)
+      !> Inverse of the Galerkin matrix E = Z^T A Z
+      real(wp), allocatable :: einv(:, :)
+
+      !> Product of the matrix with the coarse basis A Z, atoms x coarse cells
+      real(wp), allocatable :: azmat(:, :)
    contains
 
-      !> Apply G^T G to the residual vector
+      !> Apply the preconditioner to the residual vector
       procedure :: apply => fsai_apply
 
       !> Name of the preconditioner
       procedure :: get_name => fsai_get_name
 
    end type fsai_precond
+
+
+   !> Binary space partitioning trees over the atoms of each coarse cell
+   type :: cell_tree
+
+      !> Atom indices ordered such that every node covers a contiguous range
+      integer, allocatable :: atom(:)
+
+      !> Root node of each coarse cell
+      integer, allocatable :: root(:)
+
+      !> First position of each node in the ordered atom indices
+      integer, allocatable :: first(:)
+
+      !> Last position of each node in the ordered atom indices
+      integer, allocatable :: last(:)
+
+      !> First of the two consecutive children of each node, zero for a leaf
+      integer, allocatable :: child(:)
+
+      !> Centroid of the atoms of each node
+      real(wp), allocatable :: center(:, :)
+
+      !> Largest distance of an atom of each node from its centroid
+      real(wp), allocatable :: radius(:)
+
+      !> Number of nodes
+      integer :: nnode = 0
+
+      !> Largest depth of a node below its root
+      integer :: depth = 0
+
+   end type cell_tree
+
 
    !> Positive number used to prevent division by zero
    real(wp), parameter :: eps = tiny(1.0_wp)
@@ -187,13 +234,21 @@ module multicharge_solver_precond
    !> overhead of a parallel region exceeds the sparse products
    integer, parameter :: min_rows_apply = 4096
 
-   !> Maximum number of coarse cells per axis to bound coarse setup cost
-   integer, parameter :: max_coarse_grid = 256
+   !> Smallest number of atoms for a deflation
+   integer, parameter :: min_rows_deflation = 16
 
-   !> Target maximum total number of coarse cells in 3D
+   !> Largest number of coarse cells, bounds the storage of A Z
    integer, parameter :: max_coarse_cells = 300
 
-   real(wp), parameter :: sqrtpi = sqrt(pi)
+   !> Edge length of the coarse cells relative to the cutoff of the pattern
+   real(wp), parameter :: coarse_cell_scale = 1.6_wp
+
+   !> Largest number of atoms in a leaf of the cell trees
+   integer, parameter :: leaf_size = 8
+
+   !> Largest ratio of the radius of a tree node and its distance to an atom
+   !> for which the node enters the product A Z by its monopole
+   real(wp), parameter :: max_node_ratio = 0.5_wp
 
 
 contains
@@ -223,8 +278,9 @@ end subroutine new_jacobi_precond
 !> Row i of the factor G couples atom i with its neighbours j > i in the
 !> pattern, its values solve A(J, J) g = e_i normalized to g_i = 1/sqrt(g_i).
 !> Rows with a block that is not positive definite fall back to the inverse
-!> square root of the diagonal.
-subroutine new_fsai_precond(self, tprod, pattern, error, mol)
+!> square root of the diagonal. For a molecule and a matrix with a long-range
+!> 1/r tail, the smooth modes are deflated with a Galerkin coarse matrix.
+subroutine new_fsai_precond(self, tprod, pattern, error, mol, long_range)
 
    !> Factorized sparse approximate inverse instance
    type(fsai_precond), intent(out) :: self
@@ -238,13 +294,18 @@ subroutine new_fsai_precond(self, tprod, pattern, error, mol)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   !> Optional molecular structure for the two-level coarse correction
+   !> Molecular structure data, required for the deflation
    type(structure_type), intent(in), optional :: mol
+
+   !> Whether the off-diagonal elements decay as the bare Coulomb interaction
+   !> 1/r, enables the deflation for molecules, default is false
+   logical, intent(in), optional :: long_range
 
    integer :: ndim, iat, nrow, info, kk
    integer(i8) :: ij
+   logical :: deflate
    integer, allocatable :: cnt(:), mark(:), idx(:)
-   real(wp), allocatable :: block(:, :), gvec(:)
+   real(wp), allocatable :: block(:, :), gvec(:), aval(:)
 
    if (.not. allocated(pattern%inl) .or. .not. allocated(pattern%nlat)) then
       call fatal_error(error, "Sparsity pattern of the FSAI preconditioner "//&
@@ -253,6 +314,13 @@ subroutine new_fsai_precond(self, tprod, pattern, error, mol)
    end if
    ndim = size(pattern%inl) - 1
    if (allocated(pattern%cutoff)) self%cutoff = pattern%cutoff
+
+   deflate = .false.
+   if (present(mol) .and. present(long_range)) then
+      deflate = long_range .and. .not. any(mol%periodic) &
+         & .and. self%cutoff > 0.0_wp .and. mol%nat == ndim &
+         & .and. ndim >= min_rows_deflation
+   end if
 
    ! Count the unique neighbours of each row, the diagonal comes first
    allocate(cnt(ndim))
@@ -276,8 +344,15 @@ subroutine new_fsai_precond(self, tprod, pattern, error, mol)
    end do
    allocate(self%gidx(self%gptr(ndim + 1) - 1), self%gval(self%gptr(ndim + 1) - 1))
 
+   ! The matrix elements in the pattern enter the product with the coarse basis
+   if (deflate) then
+      allocate(aval(self%gptr(ndim + 1) - 1))
+   else
+      allocate(aval(0))
+   end if
+
    ! Solve the local systems of each row independently
-   !$omp parallel default(none) shared(self, tprod, pattern, ndim) &
+   !$omp parallel default(none) shared(self, tprod, pattern, ndim, deflate, aval) &
    !$omp private(iat, mark, idx, nrow, block, gvec, info, kk, ij) &
    !$omp if(ndim >= min_rows_setup)
    allocate(mark(ndim), source=0)
@@ -289,6 +364,10 @@ subroutine new_fsai_precond(self, tprod, pattern, error, mol)
       end if
       if (.not. allocated(block)) allocate(block(nrow, nrow), gvec(nrow))
       call tprod%get_block(idx(:nrow), block(:nrow, :nrow))
+      if (deflate) then
+         ij = self%gptr(iat)
+         aval(ij:ij + nrow - 1) = block(1, :nrow)
+      end if
       gvec(:nrow) = 0.0_wp
       gvec(1) = 1.0_wp
       call solve_spd(block(:nrow, :nrow), gvec(:nrow), info)
@@ -311,9 +390,7 @@ subroutine new_fsai_precond(self, tprod, pattern, error, mol)
    !$omp end parallel
 
    call transpose_factor(self, ndim)
-   if (present(mol) .and. self%cutoff > 0.0_wp) then
-      call setup_coarse_correction(self, mol, ndim)
-   end if
+   if (deflate) call setup_deflation(self, mol, ndim, aval)
 
 end subroutine new_fsai_precond
 
@@ -372,10 +449,76 @@ pure subroutine solve_spd(amat, bvec, info)
    !> Zero on success, otherwise the first non-positive pivot
    integer, intent(out) :: info
 
+   integer :: ii, nn
+
+   nn = size(bvec)
+   call factorize_spd(amat, info)
+   if (info /= 0) return
+
+   ! Forward substitution L y = b
+   do ii = 1, nn
+      bvec(ii) = (bvec(ii) - dot_product(amat(ii, :ii - 1), bvec(:ii - 1))) &
+         & / amat(ii, ii)
+   end do
+
+   ! Backward substitution L^T x = y
+   do ii = nn, 1, -1
+      bvec(ii) = (bvec(ii) - dot_product(amat(ii + 1:, ii), bvec(ii + 1:))) &
+         & / amat(ii, ii)
+   end do
+
+end subroutine solve_spd
+
+
+!> Invert a symmetric positive definite matrix by Cholesky factorization
+pure subroutine invert_spd(amat, ainv, info)
+
+   !> Matrix, overwritten by its Cholesky factor
+   real(wp), intent(inout) :: amat(:, :)
+
+   !> Inverse matrix
+   real(wp), intent(out) :: ainv(:, :)
+
+   !> Zero on success, otherwise the first non-positive pivot
+   integer, intent(out) :: info
+
+   integer :: ii, jj, nn
+
+   nn = size(amat, 1)
+   call factorize_spd(amat, info)
+   if (info /= 0) return
+
+   ainv(:, :) = 0.0_wp
+   do jj = 1, nn
+      ainv(jj, jj) = 1.0_wp
+      do ii = jj, nn
+         ainv(ii, jj) = (ainv(ii, jj) - dot_product(amat(ii, jj:ii - 1), &
+            & ainv(jj:ii - 1, jj))) / amat(ii, ii)
+      end do
+      do ii = nn, 1, -1
+         ainv(ii, jj) = (ainv(ii, jj) - dot_product(amat(ii + 1:, ii), &
+            & ainv(ii + 1:, jj))) / amat(ii, ii)
+      end do
+      ! Keep the inverse exactly symmetric
+      ainv(:jj - 1, jj) = ainv(jj, :jj - 1)
+   end do
+
+end subroutine invert_spd
+
+
+!> Cholesky factorization A = L L^T in the lower triangle of the matrix
+pure subroutine factorize_spd(amat, info)
+
+   !> Matrix, overwritten by its Cholesky factor
+   real(wp), intent(inout) :: amat(:, :)
+
+   !> Zero on success, otherwise the first non-positive pivot
+   integer, intent(out) :: info
+
    integer :: ii, jj, nn
    real(wp) :: piv
 
-   nn = size(bvec)
+   nn = size(amat, 1)
    info = 0
    do jj = 1, nn
       piv = amat(jj, jj) - dot_product(amat(jj, :jj - 1), amat(jj, :jj - 1))
@@ -390,18 +533,7 @@ pure subroutine solve_spd(amat, bvec, info)
       end do
    end do
 
-   ! Forward substitution L y = b
-   do ii = 1, nn
-      bvec(ii) = (bvec(ii) - dot_product(amat(ii, :ii - 1), bvec(:ii - 1))) &
-         & / amat(ii, ii)
-   end do
-   ! Backward substitution L^T x = y
-   do ii = nn, 1, -1
-      bvec(ii) = (bvec(ii) - dot_product(amat(ii + 1:, ii), bvec(ii + 1:))) &
-         & / amat(ii, ii)
-   end do
-
-end subroutine solve_spd
+end subroutine factorize_spd
 
 
 !> Store the transposed factor for a gather-only application
@@ -443,8 +575,14 @@ subroutine transpose_factor(self, ndim)
 end subroutine transpose_factor
 
 
-!> Construct the two-level coarse-space Woodbury correction W^-1 - B^-1
-subroutine setup_coarse_correction(self, mol, ndim)
+!> Construct the Galerkin deflation of the smooth modes of a molecule.
+!>
+!> The coarse basis Z holds the indicator functions of the coarse cells. The
+!> product W = A Z takes the matrix elements within the cutoff of the pattern
+!> and the bare Coulomb interaction 1/r beyond, where the Gaussian damping of
+!> the charges has decayed. The Galerkin matrix E = Z^T W is inverted, the
+!> deflation is skipped if it is not positive definite.
+subroutine setup_deflation(self, mol, ndim, aval)
 
    !> Factorized sparse approximate inverse instance
    type(fsai_precond), intent(inout) :: self
@@ -455,245 +593,324 @@ subroutine setup_coarse_correction(self, mol, ndim)
    !> Dimension of the linear system
    integer, intent(in) :: ndim
 
-   integer :: iat, idir, ic, jc, nc, info
-   integer :: ngrid(3), ix(3), m1, m2, m3, mmax(3)
-   integer(i8) :: ij, kl
-   integer, allocatable :: raw_cid(:), map(:)
-   real(wp) :: hc, xmin(3), xmax(3), span(3), u(3), inv_lat(3, 3), rec_lat(3, 3)
-   real(wp) :: vol, alpha_c, r, gvec(3), g2, wg, val, dxyz(3), scale_grid
-   real(wp), allocatable :: gmat(:, :), wmat(:, :), bmat(:, :), wvec(:)
-   real(wp), allocatable :: rcell(:, :), ref_xyz(:, :), cphase(:), sphase(:)
-   integer, allocatable :: cnt_cell(:)
+   !> Matrix elements in the sparsity pattern of the factor
+   real(wp), intent(in) :: aval(:)
 
-   if (ndim < 16 .or. mol%nat /= ndim) return
-   if (any(mol%periodic) .and. .not. all(mol%periodic)) return
+   integer :: nc, info
+   integer, allocatable :: cidx(:)
+   real(wp), allocatable :: azmat(:, :), emat(:, :), einv(:, :)
+   type(cell_tree) :: tree
 
-   hc = 0.8_wp * self%cutoff
-   if (all(mol%periodic)) then
-      inv_lat = matinv_3x3(mol%lattice)
-      do idir = 1, 3
-         span(idir) = norm2(mol%lattice(:, idir))
-         ngrid(idir) = max(1, nint(span(idir) / hc))
-      end do
-   else
-      xmin = minval(mol%xyz, dim=2)
-      xmax = maxval(mol%xyz, dim=2)
-      span = xmax - xmin
-      do idir = 1, 3
-         ngrid(idir) = max(1, ceiling(span(idir) / hc))
-      end do
-   end if
+   call get_coarse_cells(mol, coarse_cell_scale * self%cutoff, nc, cidx)
+   if (nc == 0) return
 
-   if (product(ngrid) > max_coarse_cells) then
-      scale_grid = (real(max_coarse_cells, wp) / real(product(ngrid), wp))**(1.0_wp / 3.0_wp)
-      do idir = 1, 3
-         ngrid(idir) = max(1, min(max_coarse_grid, nint(real(ngrid(idir), wp) * scale_grid)))
-      end do
-   else
-      do idir = 1, 3
-         ngrid(idir) = min(max_coarse_grid, ngrid(idir))
-      end do
-   end if
+   allocate(azmat(ndim, nc), source=0.0_wp)
+   call add_near_product(self, cidx, aval, azmat)
 
-   if (product(ngrid) <= 1) return
+   call new_cell_tree(tree, mol%xyz, cidx, nc)
+   call add_far_product(tree, mol%xyz, self%cutoff, azmat)
 
-   allocate(raw_cid(ndim))
-   do iat = 1, ndim
-      if (all(mol%periodic)) then
-         u = matmul(inv_lat, mol%xyz(:, iat))
-         u = u - floor(u)
-         do idir = 1, 3
-            ix(idir) = modulo(int(u(idir) * real(ngrid(idir), wp)), ngrid(idir))
-         end do
-      else
-         do idir = 1, 3
-            if (span(idir) > eps) then
-               u(idir) = (mol%xyz(idir, iat) - xmin(idir)) / span(idir)
-               ix(idir) = min(ngrid(idir) - 1, max(0, int(u(idir) * real(ngrid(idir), wp))))
-            else
-               ix(idir) = 0
-            end if
-         end do
-      end if
-      raw_cid(iat) = 1 + ix(1) + ngrid(1) * (ix(2) + ngrid(2) * ix(3))
-   end do
-
-   allocate(map(product(ngrid)), source=0)
-   nc = 0
-   do iat = 1, ndim
-      ic = raw_cid(iat)
-      if (map(ic) == 0) then
-         nc = nc + 1
-         map(ic) = nc
-      end if
-   end do
-
-   if (nc <= 1) return
+   allocate(emat(nc, nc), einv(nc, nc))
+   call get_galerkin_matrix(cidx, azmat, emat)
+   call invert_spd(emat, einv, info)
+   if (info /= 0) return
 
    self%ncoarse = nc
-   allocate(self%cidx(ndim))
-   do iat = 1, ndim
-      self%cidx(iat) = map(raw_cid(iat))
-   end do
+   call move_alloc(cidx, self%cidx)
+   call move_alloc(azmat, self%azmat)
+   call move_alloc(einv, self%einv)
 
-   ! Compute coarse cell centers and W = (G P_0)^T (G P_0)
-   allocate(rcell(3, nc), ref_xyz(3, nc), source=0.0_wp)
-   allocate(cnt_cell(nc), source=0)
-   do iat = 1, ndim
-      ic = self%cidx(iat)
-      if (cnt_cell(ic) == 0) then
-         ref_xyz(:, ic) = mol%xyz(:, iat)
-         rcell(:, ic) = mol%xyz(:, iat)
-      else if (all(mol%periodic)) then
-         dxyz = mol%xyz(:, iat) - ref_xyz(:, ic)
-         u = matmul(inv_lat, dxyz)
-         dxyz = matmul(mol%lattice, u - real(nint(u), wp))
-         rcell(:, ic) = rcell(:, ic) + ref_xyz(:, ic) + dxyz
-      else
-         rcell(:, ic) = rcell(:, ic) + mol%xyz(:, iat)
-      end if
-      cnt_cell(ic) = cnt_cell(ic) + 1
-   end do
-   do ic = 1, nc
-      rcell(:, ic) = rcell(:, ic) / real(cnt_cell(ic), wp)
-   end do
+end subroutine setup_deflation
 
-   allocate(wmat(nc, nc), source=0.0_wp)
-   do iat = 1, ndim
-      do ij = self%gptr(iat), self%gptr(iat + 1) - 1
-         ic = self%cidx(self%gidx(ij))
-         val = self%gval(ij)
-         wmat(ic, ic) = wmat(ic, ic) + val * val
-         do kl = ij + 1, self%gptr(iat + 1) - 1
-            jc = self%cidx(self%gidx(kl))
-            if (ic == jc) then
-               wmat(ic, ic) = wmat(ic, ic) + 2.0_wp * val * self%gval(kl)
-            else
-               wmat(ic, jc) = wmat(ic, jc) + val * self%gval(kl)
-               wmat(jc, ic) = wmat(jc, ic) + val * self%gval(kl)
-            end if
-         end do
-      end do
-   end do
 
-   allocate(wvec(nc))
-   do ic = 1, nc
-      wvec(ic) = sum(wmat(:, ic))
-   end do
+!> Assign the atoms of a molecule to the cells of a regular coarse grid.
+!>
+!> The grid spans the bounding box of the atoms, empty cells are dropped and
+!> the cells are enlarged to bound their number. A single cell returns no grid.
+subroutine get_coarse_cells(mol, edge, ncoarse, cidx)
 
-   ! Build analytical coarse matrix B = W + D_w K_long D_w
-   allocate(bmat(nc, nc))
-   bmat(:, :) = wmat
-   alpha_c = 1.2_wp / self%cutoff
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
 
-   if (all(mol%periodic)) then
-      vol = abs(matdet_3x3(mol%lattice))
-      rec_lat = 2.0_wp * pi * transpose(inv_lat)
+   !> Target edge length of the coarse cells in Bohr
+   real(wp), intent(in) :: edge
+
+   !> Number of non-empty coarse cells, zero if no grid is set up
+   integer, intent(out) :: ncoarse
+
+   !> Coarse cell index of each atom
+   integer, allocatable, intent(out) :: cidx(:)
+
+   integer :: iat, idir, ic, ngrid(3), ix(3)
+   integer, allocatable :: map(:)
+   real(wp) :: xmin(3), span(3), shrink
+
+   ncoarse = 0
+   xmin = minval(mol%xyz, dim=2)
+   span = maxval(mol%xyz, dim=2) - xmin
+   ngrid = max(1, ceiling(span / edge))
+   if (product(ngrid) > max_coarse_cells) then
+      shrink = (real(max_coarse_cells, wp) / real(product(ngrid), wp)) &
+         & **(1.0_wp / 3.0_wp)
+      ngrid = max(1, nint(real(ngrid, wp) * shrink))
+   end if
+   if (product(ngrid) <= 1) return
+
+   ! Number the non-empty cells in the order of their first atom
+   allocate(cidx(mol%nat), map(product(ngrid)), source=0)
+   do iat = 1, mol%nat
       do idir = 1, 3
-         mmax(idir) = max(2, min(6, ceiling(2.5_wp * alpha_c * span(idir) / pi)))
+         if (span(idir) > eps) then
+            ix(idir) = int((mol%xyz(idir, iat) - xmin(idir)) / span(idir) &
+               & * real(ngrid(idir), wp))
+         else
+            ix(idir) = 0
+         end if
       end do
-      allocate(cphase(nc), sphase(nc))
-      do m3 = -mmax(3), mmax(3)
-         do m2 = -mmax(2), mmax(2)
-            do m1 = -mmax(1), mmax(1)
-               if (m1 == 0 .and. m2 == 0 .and. m3 == 0) cycle
-               gvec = matmul(rec_lat, real([m1, m2, m3], wp))
-               g2 = dot_product(gvec, gvec)
-               if (0.25_wp * g2 / (alpha_c * alpha_c) > 10.0_wp) cycle
-               wg = (4.0_wp * pi / vol) * exp(-0.25_wp * g2 / (alpha_c * alpha_c)) / g2
-               do ic = 1, nc
-                  val = dot_product(gvec, rcell(:, ic))
-                  cphase(ic) = wvec(ic) * cos(val)
-                  sphase(ic) = wvec(ic) * sin(val)
-               end do
-               do jc = 1, nc
-                  bmat(:, jc) = bmat(:, jc) + wg * (cphase(jc) * cphase(:) + sphase(jc) * sphase(:))
-               end do
-            end do
-         end do
-      end do
-   else
-      do jc = 1, nc
-         bmat(jc, jc) = bmat(jc, jc) + wvec(jc) * wvec(jc) * (2.0_wp * alpha_c / sqrtpi)
-         do ic = 1, jc - 1
-            r = norm2(rcell(:, ic) - rcell(:, jc))
-            if (r > 1.0e-10_wp) then
-               val = wvec(ic) * wvec(jc) * erf(alpha_c * r) / r
-            else
-               val = wvec(ic) * wvec(jc) * (2.0_wp * alpha_c / sqrtpi)
-            end if
-            bmat(ic, jc) = bmat(ic, jc) + val
-            bmat(jc, ic) = bmat(ic, jc)
-         end do
-      end do
-   end if
-
-   ! Invert W and B by Cholesky factorization: cmat = W^-1 - B^-1
-   allocate(self%cmat(nc, nc), gmat(nc, nc))
-   call invert_spd(wmat, self%cmat, info)
-   if (info /= 0) then
-      self%ncoarse = 0
-      deallocate(self%cidx, self%cmat)
-      return
-   end if
-   call invert_spd(bmat, gmat, info)
-   if (info /= 0) then
-      self%ncoarse = 0
-      deallocate(self%cidx, self%cmat)
-      return
-   end if
-   self%cmat(:, :) = self%cmat - gmat
-
-end subroutine setup_coarse_correction
-
-
-!> Invert a symmetric positive definite matrix by Cholesky factorization
-pure subroutine invert_spd(amat, ainv, info)
-
-   !> Matrix, overwritten by its Cholesky factor
-   real(wp), intent(inout) :: amat(:, :)
-
-   !> Inverse matrix
-   real(wp), intent(out) :: ainv(:, :)
-
-   !> Zero on success, otherwise the first non-positive pivot
-   integer, intent(out) :: info
-
-   integer :: ii, jj, nn
-   real(wp) :: piv
-
-   nn = size(amat, 1)
-   info = 0
-   do jj = 1, nn
-      piv = amat(jj, jj) - dot_product(amat(jj, :jj - 1), amat(jj, :jj - 1))
-      if (.not. piv > 0.0_wp) then
-         info = jj
-         return
+      ix = min(ngrid - 1, max(0, ix))
+      ic = 1 + ix(1) + ngrid(1) * (ix(2) + ngrid(2) * ix(3))
+      if (map(ic) == 0) then
+         ncoarse = ncoarse + 1
+         map(ic) = ncoarse
       end if
-      amat(jj, jj) = sqrt(piv)
-      do ii = jj + 1, nn
-         amat(ii, jj) = (amat(ii, jj) - dot_product(amat(ii, :jj - 1), &
-            & amat(jj, :jj - 1))) / amat(jj, jj)
+      cidx(iat) = map(ic)
+   end do
+
+   if (ncoarse <= 1) then
+      ncoarse = 0
+      deallocate(cidx)
+   end if
+
+end subroutine get_coarse_cells
+
+
+!> Add the matrix elements in the pattern to the product A Z, the factor stores
+!> each pair once in the row of the smaller index
+subroutine add_near_product(self, cidx, aval, azmat)
+
+   !> Factorized sparse approximate inverse instance
+   type(fsai_precond), intent(in) :: self
+
+   !> Coarse cell index of each atom
+   integer, intent(in) :: cidx(:)
+
+   !> Matrix elements in the sparsity pattern of the factor
+   real(wp), intent(in) :: aval(:)
+
+   !> Product of the matrix with the coarse basis
+   real(wp), intent(inout) :: azmat(:, :)
+
+   integer :: iat, jat
+   integer(i8) :: ij
+
+   do iat = 1, size(cidx)
+      do ij = self%gptr(iat), self%gptr(iat + 1) - 1
+         jat = self%gidx(ij)
+         azmat(iat, cidx(jat)) = azmat(iat, cidx(jat)) + aval(ij)
+         if (jat /= iat) azmat(jat, cidx(iat)) = azmat(jat, cidx(iat)) + aval(ij)
       end do
    end do
 
-   ainv(:, :) = 0.0_wp
-   do jj = 1, nn
-      ainv(jj, jj) = 1.0_wp
-      do ii = jj, nn
-         ainv(ii, jj) = (ainv(ii, jj) - dot_product(amat(ii, jj:ii - 1), &
-            & ainv(jj:ii - 1, jj))) / amat(ii, ii)
-      end do
-      do ii = nn, 1, -1
-         ainv(ii, jj) = (ainv(ii, jj) - dot_product(amat(ii + 1:, ii), &
-            & ainv(ii + 1:, jj))) / amat(ii, ii)
-      end do
-      do ii = 1, jj - 1
-         ainv(ii, jj) = ainv(jj, ii)
-      end do
+end subroutine add_near_product
+
+
+!> Build a binary tree over the atoms of each coarse cell.
+!>
+!> A node with more than leaf_size atoms is bisected at the midpoint of the
+!> longest edge of its bounding box. The children of a node are consecutive
+!> and the atoms of every node form a contiguous range of the ordered atoms.
+subroutine new_cell_tree(self, xyz, cidx, ncoarse)
+
+   !> Trees over the atoms of the coarse cells
+   type(cell_tree), intent(out) :: self
+
+   !> Cartesian coordinates of the atoms
+   real(wp), intent(in) :: xyz(:, :)
+
+   !> Coarse cell index of each atom
+   integer, intent(in) :: cidx(:)
+
+   !> Number of coarse cells
+   integer, intent(in) :: ncoarse
+
+   integer :: nat, iat, ic, inode, ii, jj, axis, tmp, maxnode
+   integer, allocatable :: cptr(:), depth(:)
+   real(wp) :: lower(3), upper(3), mid
+
+   nat = size(cidx)
+   maxnode = 2 * nat
+   allocate(self%atom(nat), self%root(ncoarse), self%first(maxnode), &
+      & self%last(maxnode), self%child(maxnode), self%center(3, maxnode), &
+      & self%radius(maxnode), depth(maxnode))
+
+   ! Sort the atoms by their coarse cell, each cell becomes a root node
+   allocate(cptr(ncoarse + 1), source=0)
+   do iat = 1, nat
+      cptr(cidx(iat) + 1) = cptr(cidx(iat) + 1) + 1
+   end do
+   cptr(1) = 1
+   do ic = 1, ncoarse
+      cptr(ic + 1) = cptr(ic + 1) + cptr(ic)
+   end do
+   do ic = 1, ncoarse
+      self%root(ic) = ic
+      self%first(ic) = cptr(ic)
+      self%last(ic) = cptr(ic) - 1
+   end do
+   do iat = 1, nat
+      ic = cidx(iat)
+      self%last(ic) = self%last(ic) + 1
+      self%atom(self%last(ic)) = iat
+   end do
+   self%nnode = ncoarse
+   depth(:ncoarse) = 0
+
+   ! Process the nodes in the order of creation, appending their children
+   inode = 0
+   do while (inode < self%nnode)
+      inode = inode + 1
+      associate(first => self%first(inode), last => self%last(inode))
+         self%center(:, inode) = sum(xyz(:, self%atom(first:last)), dim=2) &
+            & / real(last - first + 1, wp)
+         self%radius(inode) = 0.0_wp
+         lower(:) = huge(1.0_wp)
+         upper(:) = -huge(1.0_wp)
+         do ii = first, last
+            iat = self%atom(ii)
+            self%radius(inode) = max(self%radius(inode), &
+               & norm2(xyz(:, iat) - self%center(:, inode)))
+            lower = min(lower, xyz(:, iat))
+            upper = max(upper, xyz(:, iat))
+         end do
+         self%child(inode) = 0
+         if (last - first + 1 <= leaf_size) cycle
+
+         ! Partition the atoms below and above the midpoint of the longest edge
+         axis = maxloc(upper - lower, dim=1)
+         mid = 0.5_wp * (lower(axis) + upper(axis))
+         ii = first
+         jj = last
+         do while (ii <= jj)
+            if (xyz(axis, self%atom(ii)) < mid) then
+               ii = ii + 1
+            else
+               tmp = self%atom(ii)
+               self%atom(ii) = self%atom(jj)
+               self%atom(jj) = tmp
+               jj = jj - 1
+            end if
+         end do
+         ! Coinciding atoms cannot be separated and remain in a leaf
+         if (ii == first .or. ii > last) cycle
+
+         self%child(inode) = self%nnode + 1
+         self%first(self%nnode + 1) = first
+         self%last(self%nnode + 1) = ii - 1
+         self%first(self%nnode + 2) = ii
+         self%last(self%nnode + 2) = last
+      end associate
+      depth(self%nnode + 1:self%nnode + 2) = depth(inode) + 1
+      self%depth = max(self%depth, depth(inode) + 1)
+      self%nnode = self%nnode + 2
    end do
 
-end subroutine invert_spd
+end subroutine new_cell_tree
+
+
+!> Add the bare Coulomb interaction beyond the cutoff to the product A Z.
+!>
+!> The tree of each coarse cell is traversed from its root, a node enters by
+!> its monopole if it is well separated from the atom and all of its atoms lie
+!> beyond the cutoff. The dipole of unit charges vanishes about the centroid,
+!> so the monopole is accurate to second order. A distant cell is accepted at
+!> its root, such that the cost grows as N log N for a bounded number of cells.
+subroutine add_far_product(tree, xyz, cutoff, azmat)
+
+   !> Trees over the atoms of the coarse cells
+   type(cell_tree), intent(in) :: tree
+
+   !> Cartesian coordinates of the atoms
+   real(wp), intent(in) :: xyz(:, :)
+
+   !> Cutoff of the matrix elements already in the product
+   real(wp), intent(in) :: cutoff
+
+   !> Product of the matrix with the coarse basis
+   real(wp), intent(inout) :: azmat(:, :)
+
+   integer :: nat, ic, iat, inode, ii, nstack
+   integer, allocatable :: stack(:)
+   real(wp) :: cutoff2, dist, r2, pot
+
+   nat = size(xyz, 2)
+   cutoff2 = cutoff**2
+
+   !$omp parallel default(none) &
+   !$omp shared(tree, xyz, cutoff, cutoff2, azmat, nat) &
+   !$omp private(ic, iat, inode, ii, nstack, stack, dist, r2, pot) &
+   !$omp if(nat >= min_rows_setup)
+   allocate(stack(tree%depth + 2))
+   !$omp do schedule(dynamic, 1)
+   do ic = 1, size(tree%root)
+      do iat = 1, nat
+         pot = 0.0_wp
+         nstack = 1
+         stack(1) = tree%root(ic)
+         do while (nstack > 0)
+            inode = stack(nstack)
+            nstack = nstack - 1
+            dist = norm2(xyz(:, iat) - tree%center(:, inode))
+            if (dist > tree%radius(inode) + cutoff &
+               & .and. tree%radius(inode) < max_node_ratio * dist) then
+               pot = pot + real(tree%last(inode) - tree%first(inode) + 1, wp) / dist
+            else if (tree%child(inode) == 0) then
+               do ii = tree%first(inode), tree%last(inode)
+                  r2 = sum((xyz(:, iat) - xyz(:, tree%atom(ii)))**2)
+                  if (r2 > cutoff2) pot = pot + 1.0_wp / sqrt(r2)
+               end do
+            else
+               stack(nstack + 1) = tree%child(inode)
+               stack(nstack + 2) = tree%child(inode) + 1
+               nstack = nstack + 2
+            end if
+         end do
+         azmat(iat, ic) = azmat(iat, ic) + pot
+      end do
+   end do
+   !$omp end do
+   deallocate(stack)
+   !$omp end parallel
+
+end subroutine add_far_product
+
+
+!> Galerkin matrix E = Z^T W from the product W = A Z, symmetrized against
+!> the approximate far field
+subroutine get_galerkin_matrix(cidx, azmat, emat)
+
+   !> Coarse cell index of each atom
+   integer, intent(in) :: cidx(:)
+
+   !> Product of the matrix with the coarse basis
+   real(wp), intent(in) :: azmat(:, :)
+
+   !> Galerkin matrix
+   real(wp), intent(out) :: emat(:, :)
+
+   integer :: iat, jc
+
+   !$omp parallel do default(none) shared(cidx, azmat, emat) private(iat, jc) &
+   !$omp if(size(cidx) >= min_rows_setup)
+   do jc = 1, size(azmat, 2)
+      emat(:, jc) = 0.0_wp
+      do iat = 1, size(cidx)
+         emat(cidx(iat), jc) = emat(cidx(iat), jc) + azmat(iat, jc)
+      end do
+   end do
+   !$omp end parallel do
+   emat(:, :) = 0.5_wp * (emat + transpose(emat))
+
+end subroutine get_galerkin_matrix
 
 
 !> Copy the residual vector
@@ -730,7 +947,11 @@ subroutine jacobi_apply(self, rvec, zvec)
 end subroutine jacobi_apply
 
 
-!> Apply G^T G and the optional two-level coarse correction to the residual vector
+!> Apply G^T G and the optional deflation to the residual vector.
+!>
+!> The deflation applies the balancing Neumann-Neumann form
+!> (I - Q A) M (I - A Q) + Q with Q = Z E^-1 Z^T, which is symmetric for the
+!> approximate product A Z and maps the smooth modes onto the identity.
 subroutine fsai_apply(self, rvec, zvec)
 
    !> Factorized sparse approximate inverse instance
@@ -743,21 +964,30 @@ subroutine fsai_apply(self, rvec, zvec)
    real(wp), intent(out) :: zvec(:)
 
    integer :: ndim
-   real(wp), allocatable :: gres(:), cvec(:), dvec(:), pvec(:), corr(:)
+   real(wp), allocatable :: gres(:), cvec(:), dvec(:), pvec(:)
 
    ndim = size(self%gptr) - 1
    allocate(gres(ndim))
 
-   call fsai_raw_apply(self, ndim, rvec, gres, zvec)
-
-   if (self%ncoarse > 1) then
-      allocate(cvec(self%ncoarse), dvec(self%ncoarse), pvec(ndim), corr(ndim))
-      call restrict_coarse(self%cidx, ndim, self%ncoarse, zvec, cvec)
-      call symv(self%cmat, cvec, dvec)
-      call prolong_coarse(self%cidx, ndim, dvec, pvec)
-      call fsai_raw_apply(self, ndim, pvec, gres, corr)
-      zvec(:) = zvec - corr
+   if (self%ncoarse == 0) then
+      call fsai_raw_apply(self, ndim, rvec, gres, zvec)
+      return
    end if
+
+   allocate(cvec(self%ncoarse), dvec(self%ncoarse), pvec(ndim))
+
+   ! Coarse residual Z^T r and the projected residual (I - A Q) r
+   call restrict_coarse(self%cidx, rvec, cvec)
+   call symv(self%einv, cvec, dvec)
+   pvec(:) = rvec
+   call gemv(self%azmat, dvec, pvec, alpha=-1.0_wp, beta=1.0_wp)
+   call fsai_raw_apply(self, ndim, pvec, gres, zvec)
+
+   ! Coarse solution E^-1 (Z^T r - W^T z) added to z
+   call gemv(self%azmat, zvec, cvec, alpha=-1.0_wp, beta=1.0_wp, trans="t")
+   call symv(self%einv, cvec, dvec)
+   call prolong_coarse(self%cidx, dvec, pvec)
+   zvec(:) = zvec + pvec
 
 end subroutine fsai_apply
 
@@ -809,55 +1039,41 @@ subroutine fsai_raw_apply(self, ndim, rvec, gres, zvec)
 end subroutine fsai_raw_apply
 
 
-!> Restrict a fine-grid vector to coarse cells by summation
-pure subroutine restrict_coarse(cidx, ndim, ncoarse, fvec, cvec)
+!> Restrict an atomic vector to the coarse cells by summation
+pure subroutine restrict_coarse(cidx, fvec, cvec)
 
    !> Coarse cell index of each atom
    integer, intent(in) :: cidx(:)
 
-   !> Number of atoms
-   integer, intent(in) :: ndim
-
-   !> Number of coarse cells
-   integer, intent(in) :: ncoarse
-
-   !> Fine-grid vector
+   !> Atomic vector
    real(wp), intent(in) :: fvec(:)
 
-   !> Coarse-grid vector
+   !> Coarse vector
    real(wp), intent(out) :: cvec(:)
 
-   integer :: iat, ic
+   integer :: iat
 
-   cvec(:ncoarse) = 0.0_wp
-   do iat = 1, ndim
-      ic = cidx(iat)
-      cvec(ic) = cvec(ic) + fvec(iat)
+   cvec(:) = 0.0_wp
+   do iat = 1, size(cidx)
+      cvec(cidx(iat)) = cvec(cidx(iat)) + fvec(iat)
    end do
 
 end subroutine restrict_coarse
 
 
-!> Prolongate a coarse-grid vector to atoms
-pure subroutine prolong_coarse(cidx, ndim, cvec, fvec)
+!> Prolongate a coarse vector to the atoms
+pure subroutine prolong_coarse(cidx, cvec, fvec)
 
    !> Coarse cell index of each atom
    integer, intent(in) :: cidx(:)
 
-   !> Number of atoms
-   integer, intent(in) :: ndim
-
-   !> Coarse-grid vector
+   !> Coarse vector
    real(wp), intent(in) :: cvec(:)
 
-   !> Fine-grid vector
+   !> Atomic vector
    real(wp), intent(out) :: fvec(:)
 
-   integer :: iat
-
-   do iat = 1, ndim
-      fvec(iat) = cvec(cidx(iat))
-   end do
+   fvec(:) = cvec(cidx)
 
 end subroutine prolong_coarse
 
@@ -890,7 +1106,8 @@ pure function jacobi_get_name(self) result(name)
 end function jacobi_get_name
 
 
-!> Name of the factorized sparse approximate inverse with its cutoff
+!> Name of the factorized sparse approximate inverse with its cutoff and the
+!> number of coarse cells of the deflation
 pure function fsai_get_name(self) result(name)
 
    !> Factorized sparse approximate inverse instance
@@ -903,6 +1120,10 @@ pure function fsai_get_name(self) result(name)
 
    write(buffer, "(f0.2)") self%cutoff
    name = "FSAI (cutoff " // trim(buffer) // " Bohr)"
+   if (self%ncoarse > 0) then
+      write(buffer, "(i0)") self%ncoarse
+      name = name // " + deflation (" // trim(buffer) // " cells)"
+   end if
 
 end function fsai_get_name
 

@@ -77,12 +77,12 @@ subroutine collect_coulomb(testsuite)
       & new_unittest("pme-external-gradient", test_pme_external_gradient), &
       & new_unittest("precond-default-model", test_precond_default), &
       & new_unittest("precond-none-dense", test_precond_none_dense), &
-      & new_unittest("precond-fsai-dense", test_precond_fsai_dense), &
       & new_unittest("precond-fsai-dense-projected", test_precond_fsai_projected), &
       & new_unittest("precond-fsai-pbc", test_precond_fsai_pbc), &
       & new_unittest("precond-fsai-pme", test_precond_fsai_pme), &
       & new_unittest("precond-fsai-pme-ice", test_precond_fsai_pme_ice), &
       & new_unittest("precond-fsai-eeqbc-list", test_precond_fsai_eeqbc), &
+      & new_unittest("precond-fsai-deflation", test_precond_fsai_deflation), &
       & new_unittest("precond-fsai-invalid-cutoff", test_precond_invalid_cutoff, &
       & should_fail=.true.), &
       & new_unittest("operator-direct-solver", test_operator_direct, &
@@ -788,19 +788,6 @@ subroutine test_precond_none_dense(error)
 end subroutine test_precond_none_dense
 
 
-subroutine test_precond_fsai_dense(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_structure(mol, "MB16-43", "03")
-   call gen_test_precond(error, mol, precond_kind%fsai, .false.)
-
-end subroutine test_precond_fsai_dense
-
-
 subroutine test_precond_fsai_projected(error)
 
    !> Error handling
@@ -813,6 +800,50 @@ subroutine test_precond_fsai_projected(error)
    call gen_test_precond(error, mol, precond_kind%fsai, .true., cutoff=3.0_wp)
 
 end subroutine test_precond_fsai_projected
+
+
+!> Galerkin deflation of the smooth modes for a molecule spanning several cells
+subroutine test_precond_fsai_deflation(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   class(mchrg_solver_type), allocatable :: solver
+   type(mchrg_cache) :: cache
+   real(wp), allocatable :: trans(:, :), qvec(:)
+
+   call get_structure(mol, "AMYLOSE", "Amylose8")
+   allocate(qvec(mol%nat))
+   call get_solver(error, solver, .true., .false., precond_kind%fsai)
+   if (allocated(error)) return
+
+   call new_eeq2019_model(mol, model, error)
+   if (allocated(error)) return
+
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans)
+   call model%update(mol, cache, trans, .false.)
+   call model%solve(mol, solver, cache, error, qvec=qvec)
+   if (allocated(error)) return
+
+   select type (prec => cache%prec)
+   type is (fsai_precond)
+      if (prec%ncoarse < 2 .or. .not. allocated(prec%azmat)) then
+         call test_failed(error, "Coarse deflation is not set up for the molecule")
+         return
+      end if
+   class default
+      call test_failed(error, "EEQ does not use the FSAI preconditioner")
+      return
+   end select
+
+   call gen_test_precond(error, mol, precond_kind%fsai, .false.)
+   if (allocated(error)) return
+
+   call gen_test_precond(error, mol, precond_kind%fsai, .true.)
+
+end subroutine test_precond_fsai_deflation
 
 
 subroutine test_precond_fsai_pbc(error)

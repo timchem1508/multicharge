@@ -123,6 +123,10 @@ subroutine new_eeq_model(self, mol, error, chi, rad, eta, kcnchi, &
    ! coupling of neighbouring atoms
    self%precond = precond_kind%fsai
 
+   ! The Coulomb interaction of the Gaussian charges decays as 1/r, the smooth
+   ! long-range modes of molecules are deflated by the preconditioner
+   self%long_range = .true.
+
    call new_ncoord(self%ncoord, mol, cn_count%erf, error, &
       & cutoff=cutoff, kcn=cn_exp, rcov=rcov, cut=cn_max)
 
