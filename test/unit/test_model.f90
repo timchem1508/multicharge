@@ -128,7 +128,6 @@ subroutine test_dadr(error, mol, model)
    real(wp), allocatable :: amatr1(:, :), amatr2(:, :), amatl1(:, :), amatl2(:, :)
    type(mchrg_cache), allocatable :: cache
    real(wp), allocatable :: dadr(:, :, :), dadL(:, :, :)
-   logical, parameter :: grad = .true.
 
    allocate(cg_input :: solver_input)
    select type (solver_input)
@@ -157,7 +156,7 @@ subroutine test_dadr(error, mol, model)
    end select
 
    ! Obtain the vector of charges
-   call model%update(mol, error, cache, trans, grad=.false.)
+   call model%update(mol, error, cache, trans)
    if (allocated(error)) return
    call model%solve(mol, solver, cache, error, qvec=qvec, unit=output_unit)
    if (allocated(error)) return
@@ -173,14 +172,14 @@ subroutine test_dadr(error, mol, model)
 
          ! First right-hand side (x+h)
          mol%xyz(ic, iat) = mol%xyz(ic, iat) + step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_coulomb_matrix(mol, cache)
          amatr1 = cache%amat
 
          ! Second right-hand side (x+2h)
          mol%xyz(ic, iat) = mol%xyz(ic, iat) + step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_coulomb_matrix(mol, cache)
          amatr2 = cache%amat
@@ -190,14 +189,14 @@ subroutine test_dadr(error, mol, model)
 
          ! First left-hand side (x-h)
          mol%xyz(ic, iat) = mol%xyz(ic, iat) - step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_coulomb_matrix(mol, cache)
          amatl1 = cache%amat
 
          ! Second left-hand side (x-2h)
          mol%xyz(ic, iat) = mol%xyz(ic, iat) - step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_coulomb_matrix(mol, cache)
          amatl2 = cache%amat
@@ -218,7 +217,7 @@ subroutine test_dadr(error, mol, model)
    end do lp
 
    ! Analytical gradient
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
    allocate(dadr(3, mol%nat, ndim), dadL(3, 3, ndim))
    call model%get_coulomb_derivs(mol, cache, qvec, dadr, dadL)
@@ -262,7 +261,6 @@ subroutine test_dadL(error, mol, model)
    real(wp) :: eps(3, 3)
    type(mchrg_cache), allocatable :: cache
    real(wp), allocatable :: dadr(:, :, :), dadL(:, :, :)
-   logical, parameter :: grad = .true.
 
    allocate(cg_input :: solver_input)
    select type (solver_input)
@@ -281,7 +279,7 @@ subroutine test_dadL(error, mol, model)
    allocate (amatr(ndim, ndim), amatl(ndim, ndim), xyz(3, mol%nat), &
       & numsigma(3, 3, ndim), qvec(mol%nat))
 
-   call model%update(mol, error, cache, trans, grad=.false.)
+   call model%update(mol, error, cache, trans)
    if (allocated(error)) return
    call model%solve(mol, solver, cache, error, qvec=qvec, unit=output_unit)
    if (allocated(error)) return
@@ -295,7 +293,7 @@ subroutine test_dadL(error, mol, model)
          amatr(:, :) = 0.0_wp
          eps(jc, ic) = eps(jc, ic) + step
          mol%xyz(:, :) = matmul(eps, xyz)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_coulomb_matrix(mol, cache)
          if (allocated(error)) exit lp
@@ -304,7 +302,7 @@ subroutine test_dadL(error, mol, model)
          amatl(:, :) = 0.0_wp
          eps(jc, ic) = eps(jc, ic) - 2*step
          mol%xyz(:, :) = matmul(eps, xyz)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_coulomb_matrix(mol, cache)
          if (allocated(error)) exit lp
@@ -321,7 +319,7 @@ subroutine test_dadL(error, mol, model)
    end do lp
    if (allocated(error)) return
 
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
    allocate(dadr(3, mol%nat, ndim), dadL(3, 3, ndim))
    call model%get_coulomb_derivs(mol, cache, qvec, dadr, dadL)
@@ -363,7 +361,6 @@ subroutine test_dbdr(error, mol, model)
    real(wp), allocatable :: dbdr(:, :, :), dbdL(:, :, :)
    real(wp), allocatable :: numgrad(:, :, :), xvecr(:), xvecl(:)
    type(mchrg_cache), allocatable :: cache
-   logical, parameter :: grad = .true.
 
    allocate(cg_input :: solver_input)
    select type (solver_input)
@@ -386,14 +383,14 @@ subroutine test_dbdr(error, mol, model)
          ! Right-hand side
          xvecr(:) = 0.0_wp
          mol%xyz(ic, iat) = mol%xyz(ic, iat) + step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_xvec(mol, cache, xvecr)
 
          ! Left-hand side
          xvecl(:) = 0.0_wp
          mol%xyz(ic, iat) = mol%xyz(ic, iat) - 2*step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_xvec(mol, cache, xvecl)
 
@@ -403,7 +400,7 @@ subroutine test_dbdr(error, mol, model)
    end do lp
 
    ! Analytical gradient
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
    call model%get_xvec(mol, cache, xvecl) ! need to call this for xtmp in cache (eeqbc)
    call model%get_xvec_derivs(mol, cache, dbdr, dbdL)
@@ -447,7 +444,6 @@ subroutine test_dbdL(error, mol, model)
    real(wp), allocatable :: xyz(:, :)
    real(wp) :: eps(3, 3)
    type(mchrg_cache), allocatable :: cache
-   logical, parameter :: grad = .true.
 
    allocate(cg_input :: solver_input)
    select type (solver_input)
@@ -475,7 +471,7 @@ subroutine test_dbdL(error, mol, model)
          xvecr(:) = 0.0_wp
          eps(jc, ic) = eps(jc, ic) + step
          mol%xyz(:, :) = matmul(eps, xyz)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_xvec(mol, cache, xvecr)
 
@@ -483,7 +479,7 @@ subroutine test_dbdL(error, mol, model)
          xvecl(:) = 0.0_wp
          eps(jc, ic) = eps(jc, ic) - 2*step
          mol%xyz(:, :) = matmul(eps, xyz)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%get_xvec(mol, cache, xvecl)
 
@@ -496,7 +492,7 @@ subroutine test_dbdL(error, mol, model)
    end do lp
 
    ! Analytical gradient
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
    call model%get_xvec(mol, cache, xvecl) ! need to call this for xtmp in cache (eeqbc)
    call model%get_xvec_derivs(mol, cache, dbdr, dbdL)
@@ -563,7 +559,7 @@ subroutine gen_test(error, mol, model, qref, eref)
       allocate (qvec(mol%nat))
    end if
 
-   call model%update(mol, error, cache, trans, grad=.false.)
+   call model%update(mol, error, cache, trans)
    if (allocated(error)) return
    call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, &
       & unit=output_unit)
@@ -618,7 +614,6 @@ subroutine test_numgrad(error, mol, model)
    real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
    real(wp), allocatable :: numgrad(:, :)
    real(wp) :: er, el
-   logical, parameter :: grad = .true.
 
    allocate(cg_input :: solver_input)
    select type (solver_input)
@@ -642,7 +637,7 @@ subroutine test_numgrad(error, mol, model)
       do ic = 1, 3
          energy(:) = 0.0_wp
          mol%xyz(ic, iat) = mol%xyz(ic, iat) + step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, energy=energy, unit=output_unit)
          if (allocated(error)) exit lp
@@ -650,7 +645,7 @@ subroutine test_numgrad(error, mol, model)
 
          energy(:) = 0.0_wp
          mol%xyz(ic, iat) = mol%xyz(ic, iat) - 2*step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, energy=energy, unit=output_unit)
          if (allocated(error)) exit lp
@@ -667,10 +662,11 @@ subroutine test_numgrad(error, mol, model)
    ! dqlocdr(:, :, :) = 0.0_wp
    ! dqlocdL(:, :, :) = 0.0_wp
 
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans)
    if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, &
-      & gradient=gradient, sigma=sigma, unit=output_unit)
+   call model%solve(mol, solver, cache, error, unit=output_unit)
+   if (allocated(error)) return
+   call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma)
    if (allocated(error)) return
 
    if (any(abs(gradient(:, :) - numgrad(:, :)) > thr2)) then
@@ -712,7 +708,6 @@ subroutine test_numsigma(error, mol, model)
    real(wp), allocatable :: energy(:), gradient(:, :)
    real(wp), allocatable :: xyz(:, :)
    real(wp) :: er, el, eps(3, 3), numsigma(3, 3), sigma(3, 3)
-   logical, parameter :: grad = .true.
 
    allocate(cg_input :: solver_input)
    select type (solver_input)
@@ -739,7 +734,7 @@ subroutine test_numsigma(error, mol, model)
          energy(:) = 0.0_wp
          eps(jc, ic) = eps(jc, ic) + step
          mol%xyz(:, :) = matmul(eps, xyz)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, energy=energy, unit=output_unit)
          if (allocated(error)) exit lp
@@ -748,7 +743,7 @@ subroutine test_numsigma(error, mol, model)
          energy(:) = 0.0_wp
          eps(jc, ic) = eps(jc, ic) - 2*step
          mol%xyz(:, :) = matmul(eps, xyz)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, energy=energy, unit=output_unit)
          if (allocated(error)) exit lp
@@ -762,10 +757,11 @@ subroutine test_numsigma(error, mol, model)
    if (allocated(error)) return
 
    energy(:) = 0.0_wp
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans)
    if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, &
-      & gradient=gradient, sigma=sigma, unit=output_unit)
+   call model%solve(mol, solver, cache, error, unit=output_unit)
+   if (allocated(error)) return
+   call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma)
    if (allocated(error)) return
 
    if (any(abs(sigma(:, :) - numsigma(:, :)) > thr2)) then
@@ -803,7 +799,6 @@ subroutine test_numdqdr(error, mol, model)
    real(wp), parameter :: step = 1.0e-6_wp
    real(wp), allocatable :: ql(:), qr(:), dqdr(:, :, :), dqdL(:, :, :)
    real(wp), allocatable :: numdr(:, :, :)
-   logical, parameter :: grad = .true.
 
    allocate(direct_input :: solver_input)
    select type (solver_input)
@@ -822,13 +817,13 @@ subroutine test_numdqdr(error, mol, model)
    lp: do iat = 1, mol%nat
       do ic = 1, 3
          mol%xyz(ic, iat) = mol%xyz(ic, iat) + step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, qvec=qr, unit=output_unit)
          if (allocated(error)) exit lp
 
          mol%xyz(ic, iat) = mol%xyz(ic, iat) - 2*step
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, qvec=ql, unit=output_unit)
          if (allocated(error)) exit lp
@@ -839,10 +834,11 @@ subroutine test_numdqdr(error, mol, model)
    end do lp
    if (allocated(error)) return
 
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, &
-      & dqdr=dqdr, dqdL=dqdL, unit=output_unit)
+   call model%solve(mol, solver, cache, error, unit=output_unit)
+   if (allocated(error)) return
+   call model%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, dqdL=dqdL)
    if (allocated(error)) return
 
    if (any(abs(dqdr(:, :, :) - numdr(:, :, :)) > thr2)) then
@@ -882,7 +878,6 @@ subroutine test_numdqdL(error, mol, model)
    real(wp), allocatable :: qr(:), ql(:), dqdr(:, :, :), dqdL(:, :, :)
    real(wp), allocatable :: lattr(:, :), xyz(:, :), numdL(:, :, :)
    real(wp) :: eps(3, 3)
-   logical, parameter :: grad = .true.
 
    allocate(direct_input :: solver_input)
    select type (solver_input)
@@ -906,7 +901,7 @@ subroutine test_numdqdL(error, mol, model)
          eps(jc, ic) = eps(jc, ic) + step
          mol%xyz(:, :) = matmul(eps, xyz)
          lattr(:, :) = matmul(eps, trans)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, qvec=qr, unit=output_unit)
          if (allocated(error)) exit lp
@@ -914,7 +909,7 @@ subroutine test_numdqdL(error, mol, model)
          eps(jc, ic) = eps(jc, ic) - 2*step
          mol%xyz(:, :) = matmul(eps, xyz)
          lattr(:, :) = matmul(eps, trans)
-         call model%update(mol, error, cache, trans, grad=.false.)
+         call model%update(mol, error, cache, trans)
          if (allocated(error)) return
          call model%solve(mol, solver, cache, error, qvec=ql, unit=output_unit)
          if (allocated(error)) exit lp
@@ -927,10 +922,11 @@ subroutine test_numdqdL(error, mol, model)
    end do lp
    if (allocated(error)) return
 
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, &
-      &  dqdr=dqdr, dqdL=dqdL, unit=output_unit)
+   call model%solve(mol, solver, cache, error, unit=output_unit)
+   if (allocated(error)) return
+   call model%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, dqdL=dqdL)
    if (allocated(error)) return
 
    if (any(abs(dqdL(:, :, :) - numdL(:, :, :)) > thr2)) then
@@ -1874,9 +1870,11 @@ subroutine test_dfdr(error, mol, dfdq, model)
 
    ! Reference: contract the charge derivatives of the direct solver
    call new_direct_solver(direct, direct_input())
-   call model%update(mol, error, cache, trans, .true.)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
-   call model%solve(mol, direct, cache, error, dqdr=dqdr, dqdL=dqdL)
+   call model%solve(mol, direct, cache, error)
+   if (allocated(error)) return
+   call model%get_charge_derivs(mol, direct, cache, error, dqdr=dqdr, dqdL=dqdL)
    if (allocated(error)) return
    call gemv(dqdr, dfdq, gradient_ref)
    call gemv(dqdL, dfdq, sigma_ref)
@@ -1886,7 +1884,7 @@ subroutine test_dfdr(error, mol, dfdq, model)
    input%cgmiter = maxiter
    call new_cg_solver(cg, input, error)
    if (allocated(error)) return
-   call model%update(mol, error, cache, trans, .true.)
+   call model%update(mol, error, cache, trans)
    if (allocated(error)) return
    call model%solve(mol, cg, cache, error)
    if (allocated(error)) return
@@ -2027,10 +2025,12 @@ subroutine test_cg_solve_errors(error)
    ! Charge derivatives need the inverse matrix
    call new_cg_solver(solver, input, error)
    if (allocated(error)) return
-   call model%update(mol, error, cache, trans, grad=.true.)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
-   call model%solve(mol, solver, cache, solve_error, qvec=qvec, dqdr=dqdr, &
-      & dqdL=dqdL)
+   call model%solve(mol, solver, cache, solve_error, qvec=qvec)
+   if (.not. allocated(solve_error)) then
+      call model%get_charge_derivs(mol, solver, cache, solve_error, dqdr=dqdr, dqdL=dqdL)
+   end if
    if (.not. allocated(solve_error)) then
       call test_failed(error, "CG solver accepted a charge derivative request")
       return
@@ -2085,12 +2085,14 @@ subroutine test_cache_solver_switch(error)
    call get_charges(model, mol, error, qref, dqdr_ref, dqdL_ref)
    if (allocated(error)) return
 
-   call model%update(mol, error, cache, trans, grad=.true.)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
    energy(:) = 0.0_wp
    gradient(:, :) = 0.0_wp
    sigma(:, :) = 0.0_wp
-   call model%solve(mol, cg, cache, error, energy, gradient, sigma, qvec=qvec)
+   call model%solve(mol, cg, cache, error, energy=energy, qvec=qvec)
+   if (allocated(error)) return
+   call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma)
    if (allocated(error)) return
    if (any(abs(qvec - qref) > thr1)) then
       call test_failed(error, "CG charges do not match the direct solution")
@@ -2100,8 +2102,11 @@ subroutine test_cache_solver_switch(error)
    eref(:) = 0.0_wp
    gref(:, :) = 0.0_wp
    sref(:, :) = 0.0_wp
-   call model%solve(mol, direct, cache, error, eref, gref, sref, qvec, &
-      & dqdr, dqdL)
+   call model%solve(mol, direct, cache, error, energy=eref, qvec=qvec)
+   if (allocated(error)) return
+   call model%get_electrostatic_gradient(mol, cache, error, gref, sref)
+   if (allocated(error)) return
+   call model%get_charge_derivs(mol, direct, cache, error, dqdr, dqdL)
    if (allocated(error)) return
    if (any(abs(qvec - qref) > thr) .or. any(abs(dqdr - dqdr_ref) > thr) &
       & .or. any(abs(dqdL - dqdL_ref) > thr)) then
@@ -2117,7 +2122,9 @@ subroutine test_cache_solver_switch(error)
    energy(:) = 0.0_wp
    gradient(:, :) = 0.0_wp
    sigma(:, :) = 0.0_wp
-   call model%solve(mol, cg, cache, error, energy, gradient, sigma, qvec=qvec)
+   call model%solve(mol, cg, cache, error, energy=energy, qvec=qvec)
+   if (allocated(error)) return
+   call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma)
    if (allocated(error)) return
    if (any(abs(qvec - qref) > thr1) .or. any(abs(energy - eref) > thr1) &
       & .or. any(abs(gradient - gref) > thr1) .or. any(abs(sigma - sref) > thr1)) then
@@ -2155,18 +2162,22 @@ subroutine test_eeqbc_cache_new_geometry(error)
       & dqdr_ref(3, mol%nat, mol%nat), dqdL_ref(3, 3, mol%nat))
    call new_direct_solver(solver, input)
 
-   call model%update(mol, error, cache, trans, grad=.true.)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, qvec=qvec, dqdr=dqdr, dqdL=dqdL)
+   call model%solve(mol, solver, cache, error, qvec=qvec)
+   if (allocated(error)) return
+   call model%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, dqdL=dqdL)
    if (allocated(error)) return
 
    mol%xyz(:, 1) = mol%xyz(:, 1) + [0.3_wp, -0.2_wp, 0.1_wp]
    call get_charges(model, mol, error, qref, dqdr_ref, dqdL_ref)
    if (allocated(error)) return
 
-   call model%update(mol, error, cache, trans, grad=.true.)
+   call model%update(mol, error, cache, trans, qcp=.true.)
    if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, qvec=qvec, dqdr=dqdr, dqdL=dqdL)
+   call model%solve(mol, solver, cache, error, qvec=qvec)
+   if (allocated(error)) return
+   call model%get_charge_derivs(mol, solver, cache, error, dqdr=dqdr, dqdL=dqdL)
    if (allocated(error)) return
 
    if (any(abs(qvec - qref) > thr) .or. any(abs(dqdr - dqdr_ref) > thr) &

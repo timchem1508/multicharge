@@ -37,7 +37,7 @@ program main
    type(mchrg_cache) :: cache
    class(mchrg_solver_type), allocatable :: solver
    class(mchrg_solver_input), allocatable :: solver_input
-   logical :: grad, egrad, qgrad, json, exist
+   logical :: egrad, qgrad, json, exist
    real(wp), allocatable :: trans(:, :)
    real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
    real(wp), allocatable :: qvec(:)
@@ -126,21 +126,33 @@ program main
       dqdL(:, :, :) = 0.0_wp
    end if
 
-   grad = egrad .or. qgrad
-
-   call model%update(mol, error, cache, trans, grad)
+   call model%update(mol, error, cache, trans, qcp=qgrad)
    if (allocated(error)) then
       write(error_unit, "(a)") error%message
       error stop
    end if
 
-   call model%solve(mol, solver, cache, error, &
-      & energy, gradient, sigma, qvec, dqdr, dqdL, &
+   call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, &
       & verbosity=verbosity, unit=output_unit)
-
    if (allocated(error)) then
       write(error_unit, "(a)") error%message
       error stop
+   end if
+
+   if (egrad) then
+      call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma)
+      if (allocated(error)) then
+         write(error_unit, "(a)") error%message
+         error stop
+      end if
+   end if
+
+   if (qgrad) then
+      call model%get_charge_derivs(mol, solver, cache, error, dqdr, dqdL)
+      if (allocated(error)) then
+         write(error_unit, "(a)") error%message
+         error stop
+      end if
    end if
 
    call write_ascii_properties(output_unit, mol, model, cache%cn, qvec)

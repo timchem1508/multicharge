@@ -64,7 +64,7 @@ subroutine get_charges(mchrg_model, mol, error, qvec, dqdr, dqdL, cache)
 
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: ptr
-   logical :: grad
+   logical :: qcp
    real(wp), allocatable :: trans(:, :)
    real(wp), allocatable :: dqdr_resp(:, :, :), dqdL_resp(:, :, :)
    type(direct_solver) :: solver
@@ -80,25 +80,26 @@ subroutine get_charges(mchrg_model, mol, error, qvec, dqdr, dqdL, cache)
    end if
 
    ! The charge Hessian needs the full inverse and the Cartesian response
-   grad = present(cache) .or. (present(dqdr) .and. present(dqdL))
+   qcp = present(cache) .or. present(dqdr) .or. present(dqdL)
 
    call get_lattice_points(mol%periodic, mol%lattice, &
       & mchrg_model%ncoord%cutoff, trans, error)
    if (allocated(error)) return
 
-   call mchrg_model%update(mol, error, ptr, trans, grad)
+   call mchrg_model%update(mol, error, ptr, trans, qcp=qcp)
    if (allocated(error)) return
 
-   if (grad) then
+   call mchrg_model%solve(mol, solver, ptr, error, qvec=qvec, unit=output_unit)
+   if (allocated(error)) return
+
+   if (qcp) then
       allocate(dqdr_resp(3, mol%nat, mol%nat), dqdL_resp(3, 3, mol%nat))
-      call mchrg_model%solve(mol, solver, ptr, error, &
-         & qvec=qvec, dqdr=dqdr_resp, dqdL=dqdL_resp, unit=output_unit)
+      call mchrg_model%get_charge_derivs(mol, solver, ptr, error, &
+         & dqdr_resp, dqdL_resp)
       if (allocated(error)) return
       if (present(dqdr)) dqdr(:, :, :) = dqdr_resp
       if (present(dqdL)) dqdL(:, :, :) = dqdL_resp
       if (present(cache)) call move_alloc(dqdr_resp, cache%dqdr)
-   else
-      call mchrg_model%solve(mol, solver, ptr, error, qvec=qvec, unit=output_unit)
    end if
 
 end subroutine get_charges

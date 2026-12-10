@@ -83,10 +83,9 @@ subroutine collect_charge_gradient(testsuite)
       & new_unittest("charge-conservation", test_conservation), &
       & new_unittest("cache-reuse", test_cache_reuse), &
       & new_unittest("external-gradient", test_external_gradient), &
-      & new_unittest("dcdr-error", test_dcdr_error, .true.), &
       & new_unittest("weights-size-error", test_weights_size_error, .true.), &
       & new_unittest("empty-cache-error", test_empty_cache_error, .true.), &
-      & new_unittest("stale-derivs-error", test_stale_derivs_error, .true.), &
+      & new_unittest("charge-derivs-qcp-error", test_charge_derivs_qcp_error, .true.), &
       & new_unittest("cg-cache-direct-adjoint", test_cg_cache_direct_adjoint) &
       & ]
 
@@ -753,40 +752,6 @@ subroutine test_external_gradient(error)
 
 end subroutine test_external_gradient
 
-!> Test error call if the capacitance derivatives are not present in cache
-subroutine test_dcdr_error(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   type(mchrg_cache) :: cache
-   type(direct_input) :: solver_input
-   type(direct_solver) :: solver
-   real(wp) :: sigma(3, 3), sigma_ref(3, 3)
-   real(wp), allocatable :: qvec(:), weights(:), gradient(:, :)
-   real(wp), allocatable :: gradient_ref(:, :)
-
-   call get_structure(mol, "X23", "urea")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   allocate(qvec(mol%nat), gradient(3, mol%nat), gradient_ref(3, mol%nat))
-   weights = get_weights(mol%nat)
-   call new_direct_solver(solver, solver_input)
-
-   call get_charges(model, mol, error, qvec, cache=cache)
-   if (allocated(error)) return
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   if (allocated(cache%dcdr)) deallocate(cache%dcdr)
-   if (allocated(cache%dcdL)) deallocate(cache%dcdL)
-   call add_charge_gradient(model, mol, error, weights, gradient, sigma, cache)
-   if (allocated(error)) return
-
-end subroutine test_dcdr_error
-
-
 !> Test error call if the weights do not match the number of atoms
 subroutine test_weights_size_error(error)
 
@@ -839,8 +804,8 @@ subroutine test_empty_cache_error(error)
 end subroutine test_empty_cache_error
 
 
-!> Test error call if the cache was updated again without derivatives
-subroutine test_stale_derivs_error(error)
+!> Test error call for charge derivatives from a cache updated without qcp
+subroutine test_charge_derivs_qcp_error(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -848,26 +813,25 @@ subroutine test_stale_derivs_error(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
    type(mchrg_cache) :: cache
-   real(wp) :: sigma(3, 3)
-   real(wp), allocatable :: qvec(:), weights(:), gradient(:, :), trans(:, :)
+   type(direct_input) :: solver_input
+   type(direct_solver) :: solver
+   real(wp), allocatable :: qvec(:), trans(:, :), dqdr(:, :, :), dqdL(:, :, :)
 
    call new(mol, [30, 8, 1], znoh_xyz, charge=1.0_wp)
-   call new_eeq2019_model(mol, model, error)
+   call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   allocate(qvec(mol%nat), gradient(3, mol%nat))
-   weights = get_weights(mol%nat)
+   allocate(qvec(mol%nat), dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat))
+   call new_direct_solver(solver, solver_input)
 
-   call get_charges(model, mol, error, qvec, cache=cache)
-   if (allocated(error)) return
    call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, &
       & trans)
-   call model%update(mol, error, cache, trans, .false.)
+   call model%update(mol, error, cache, trans)
    if (allocated(error)) return
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   call add_charge_gradient(model, mol, error, weights, gradient, sigma, cache)
+   call model%solve(mol, solver, cache, error, qvec=qvec)
+   if (allocated(error)) return
+   call model%get_charge_derivs(mol, solver, cache, error, dqdr, dqdL)
 
-end subroutine test_stale_derivs_error
+end subroutine test_charge_derivs_qcp_error
 
 
 !> A cache solved with the CG solver serves the direct adjoint of add_charge_gradient
@@ -904,7 +868,7 @@ subroutine test_cg_cache_direct_adjoint(error)
    if (allocated(error)) return
    call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, &
       & trans)
-   call model%update(mol, error, cg_cache, trans, .true.)
+   call model%update(mol, error, cg_cache, trans)
    if (allocated(error)) return
    call model%solve(mol, solver, cg_cache, error, qvec=qvec)
    if (allocated(error)) return

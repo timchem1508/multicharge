@@ -28,7 +28,7 @@ module multicharge_model_type
    use mctc_io, only: structure_type
    use mctc_ncoord, only: ncoord_type
    use multicharge_blas, only: symv, gemm
-   use multicharge_model_cache, only : mchrg_cache
+   use multicharge_model_cache, only : mchrg_cache, clear_solve_derivs
    use multicharge_model_hessian, only : add_symmetric_product
    use multicharge_solver_type, only : mchrg_solver_type
    implicit none
@@ -61,6 +61,10 @@ module multicharge_model_type
    contains
       !> Solve linear equations for the charge model
       procedure :: solve
+      !> Gradient of the electrostatic energy at the charges of a solve
+      procedure :: get_electrostatic_gradient
+      !> Derivatives of the charges w.r.t. positions and lattice vectors
+      procedure :: get_charge_derivs
       !> Adjoint gradient of an external function of the charges
       procedure :: get_external_gradient
       !> Contract the second charge response with fixed atomic weights
@@ -86,8 +90,8 @@ module multicharge_model_type
 
    abstract interface
 
-      !> Update model-dependent quantities and cache
-      subroutine update(self, mol, error, cache, trans, grad)
+      !> Update the cache for a structure, dropping all derivatives of a previous update
+      subroutine update(self, mol, error, cache, trans, qcp)
          import :: mchrg_model_type, structure_type, error_type, mchrg_cache, wp
 
          !> Multicharge model type
@@ -105,8 +109,8 @@ module multicharge_model_type
          !> Lattice vectors
          real(wp), intent(in) :: trans(:, :)
 
-         !> Flag to compute derivatives (dcndr, dcndL, dqlocdr, dqlocdL)
-         logical, intent(in) :: grad
+         !> Prepare the charge response, dq/dR and the charge Hessian
+         logical, intent(in), optional :: qcp
       end subroutine update
 
       !> Coulomb interaction matrix (A-matrix) construction
@@ -220,8 +224,7 @@ module multicharge_model_type
 contains
 
 !> Solve the charge model equations for the system prepared in the cache
-subroutine solve(self, mol, solver, cache, error, &
-   & energy, gradient, sigma, qvec, dqdr, dqdL, verbosity, unit)
+subroutine solve(self, mol, solver, cache, error, energy, qvec, verbosity, unit)
 
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: self
@@ -241,20 +244,8 @@ subroutine solve(self, mol, solver, cache, error, &
    !> Optional electrostatic energy result
    real(wp), intent(inout), contiguous, optional :: energy(:)
 
-   !> Optional gradient for electrostatic energy
-   real(wp), intent(inout), contiguous, optional :: gradient(:, :)
-
-   !> Optional stress tensor for electrostatic energy
-   real(wp), intent(inout), contiguous, optional :: sigma(:, :)
-
    !> Optional atomic partial charges result
    real(wp), intent(out), contiguous, optional :: qvec(:)
-
-   !> Optional derivative of the atomic partial charges w.r.t. atomic positions
-   real(wp), intent(out), contiguous, optional :: dqdr(:, :, :)
-
-   !> Optional derivative of the atomic partial charges w.r.t. lattice vectors
-   real(wp), intent(out), contiguous, optional :: dqdL(:, :, :)
 
    !> Optional print verbosity level
    integer, intent(in), optional :: verbosity
@@ -262,44 +253,31 @@ subroutine solve(self, mol, solver, cache, error, &
    !> Optional output unit
    integer, intent(in), optional :: unit
 
-   integer :: iat, ndim, print_level, print_unit
-   logical :: grad, cpq
+   integer :: print_level, print_unit
    real(wp) :: lambda
    real(wp), allocatable :: xvec(:), ones(:), qchi(:)
-   real(wp), allocatable :: dxdr(:, :, :), dxdL(:, :, :), dadr(:, :, :), dadL(:, :, :)
-   real(wp), allocatable :: daqxdr(:, :, :), daqxdL(:, :, :)
    type(timer_type) :: tmr
-
-   ! Calculate gradient if the respective arrays are present
-   grad = present(gradient) .and. present(sigma)
-   cpq = present(dqdr) .and. present(dqdL)
 
    print_level = 0
    if (present(verbosity)) print_level = verbosity
    print_unit = output_unit
    if (present(unit)) print_unit = unit
 
-   ! Solvers of the unconstrained systems apply the charge constraint afterwards
-   if (cpq .and. solver%need_uncons) then
-      call fatal_error(error, "Charge derivatives require the inverse "//&
-         & "matrix, which is not available with an iterative solver")
-      return
-   end if
-   ndim = mol%nat + 1
+   ! New matrices and charges invalidate their inverse
+   call clear_solve_derivs(cache)
 
    call tmr%push("total")
 
    ! Setup the linear system
    call tmr%push("setup")
    call self%get_coulomb_matrix(mol, cache)
-   allocate(xvec(ndim))
+   allocate(xvec(mol%nat + 1))
    call self%get_xvec(mol, cache, xvec)
    call tmr%pop
 
    call tmr%push("solve")
    if (solver%need_uncons) then
       ! Solvers of the unconstrained systems apply the charge constraint afterwards
-      if (allocated(cache%ainv)) deallocate(cache%ainv)
       allocate(ones(mol%nat), qchi(mol%nat))
       ones(:) = 1.0_wp
 
@@ -319,15 +297,8 @@ subroutine solve(self, mol, solver, cache, error, &
       lambda = (sum(qchi) - mol%charge) / (sum(cache%uvec) + tiny(1.0_wp))
       cache%vrhs(:mol%nat) = qchi - lambda * cache%uvec
       cache%vrhs(mol%nat + 1) = lambda
-   else if (cpq) then
-      if (allocated(cache%uvec)) deallocate(cache%uvec)
-      ! The inverse matrix is needed for the charge derivatives
-      if (.not. allocated(cache%ainv)) allocate(cache%ainv(ndim, ndim))
-      call solver%solve(cache%amat, xvec, cache%vrhs, error, cache%ainv)
-      if (allocated(error)) return
    else
       if (allocated(cache%uvec)) deallocate(cache%uvec)
-      if (allocated(cache%ainv)) deallocate(cache%ainv)
       call solver%solve(cache%amat, xvec, cache%vrhs, error)
       if (allocated(error)) return
    end if
@@ -347,43 +318,138 @@ subroutine solve(self, mol, solver, cache, error, &
       call tmr%pop
    end if
 
-   ! Calculate gradients if requested: q^T (dA/dR q / 2 - dx/dR)
-   if (grad) then
-      call tmr%push("gradient")
-      gradient = 0.0_wp
-      call self%get_grad(mol, cache, cache%vrhs(:mol%nat), gradient, sigma, &
-         & error, alpha=0.5_wp, beta=-1.0_wp)
-      if (allocated(error)) return
-      call tmr%pop
-   end if
-
-   ! Allocate and get amat and xvec derivatives for the charge derivatives
-   if (cpq) then
-      call tmr%push("derivatives")
-      allocate(dxdr(3, mol%nat, ndim), dxdL(3, 3, ndim))
-      call self%get_xvec_derivs(mol, cache, dxdr, dxdL)
-      allocate(dadr(3, mol%nat, ndim), dadL(3, 3, ndim))
-      call self%get_coulomb_derivs(mol, cache, cache%vrhs, dadr, dadL)
-      call tmr%pop
-   end if
-
-   ! Calculate charge derivatives if requested
-   if (cpq) then
-      call tmr%push("charge derivatives")
-      allocate(daqxdr(3, mol%nat, ndim), daqxdL(3, 3, ndim), source=0.0_wp)
-      do iat = 1, mol%nat
-         daqxdr(:, :, iat) = dxdr(:, :, iat) - dadr(:, :, iat)
-         daqxdL(:, :, iat) = dxdL(:, :, iat) - dadL(:, :, iat)
-      end do
-      call gemm(daqxdr, cache%ainv(:, :mol%nat), dqdr, alpha=1.0_wp)
-      call gemm(daqxdL, cache%ainv(:, :mol%nat), dqdL, alpha=1.0_wp)
-      call tmr%pop
-   end if
-
    call tmr%pop
    if (print_level > 1) call write_timings(print_unit, tmr)
 
 end subroutine solve
+
+
+!> Add the gradient and virial of the electrostatic energy at the charges of a solve,
+!> q^T (dA/dR q / 2 - dx/dR)
+subroutine get_electrostatic_gradient(self, mol, cache, error, gradient, sigma)
+
+   !> Electronegativity equilibration model
+   class(mchrg_model_type), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Cache from a previous solve
+   type(mchrg_cache), intent(inout) :: cache
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Cartesian gradient of the electrostatic energy, added to
+   real(wp), intent(inout), contiguous :: gradient(:, :)
+
+   !> Strain derivative of the electrostatic energy, added to
+   real(wp), intent(inout), contiguous :: sigma(:, :)
+
+   call check_solved(mol, cache, error)
+   if (allocated(error)) return
+
+   call self%get_grad(mol, cache, cache%vrhs(:mol%nat), gradient, sigma, error, &
+      & alpha=0.5_wp, beta=-1.0_wp)
+
+end subroutine get_electrostatic_gradient
+
+
+!> Derivatives of the charges w.r.t. atomic positions and lattice vectors,
+!> dq/dR = (dx/dR - dA/dR q) A^-1
+subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL)
+
+   !> Electronegativity equilibration model
+   class(mchrg_model_type), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Linear system solver, a direct solver provides the inverse
+   class(mchrg_solver_type), intent(in) :: solver
+
+   !> Cache from a previous solve, updated with qcp
+   type(mchrg_cache), intent(inout) :: cache
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Derivative of the atomic partial charges w.r.t. atomic positions
+   real(wp), intent(out), contiguous, optional :: dqdr(:, :, :)
+
+   !> Derivative of the atomic partial charges w.r.t. lattice vectors
+   real(wp), intent(out), contiguous, optional :: dqdL(:, :, :)
+
+   integer :: iat, ndim
+   real(wp), allocatable :: rhs(:), vtmp(:)
+   real(wp), allocatable :: dxdr(:, :, :), dxdL(:, :, :), dadr(:, :, :), dadL(:, :, :)
+
+   call check_solved(mol, cache, error)
+   if (allocated(error)) return
+   if (.not. allocated(cache%dcndr)) then
+      call fatal_error(error, "Charge derivatives require the CN derivatives, "//&
+         & "update the cache with qcp")
+      return
+   end if
+   if (solver%need_uncons) then
+      call fatal_error(error, "Charge derivatives require the inverse "//&
+         & "matrix, which is not available with an iterative solver")
+      return
+   end if
+   ndim = mol%nat + 1
+
+   ! Inverse of the bordered matrix, kept until the next solve
+   if (.not. allocated(cache%ainv)) then
+      allocate(cache%ainv(ndim, ndim), rhs(ndim), vtmp(ndim))
+      rhs(:) = 0.0_wp
+      call solver%solve(cache%amat, rhs, vtmp, error, cache%ainv)
+      if (allocated(error)) then
+         deallocate(cache%ainv)
+         return
+      end if
+   end if
+
+   ! Right-hand sides of the response equations, dx/dR - dA/dR q
+   allocate(dxdr(3, mol%nat, ndim), dxdL(3, 3, ndim))
+   call self%get_xvec_derivs(mol, cache, dxdr, dxdL)
+   allocate(dadr(3, mol%nat, ndim), dadL(3, 3, ndim))
+   call self%get_coulomb_derivs(mol, cache, cache%vrhs, dadr, dadL)
+   do iat = 1, mol%nat
+      dxdr(:, :, iat) = dxdr(:, :, iat) - dadr(:, :, iat)
+      dxdL(:, :, iat) = dxdL(:, :, iat) - dadL(:, :, iat)
+   end do
+   dxdr(:, :, ndim) = 0.0_wp
+   dxdL(:, :, ndim) = 0.0_wp
+
+   if (present(dqdr)) call gemm(dxdr, cache%ainv(:, :mol%nat), dqdr)
+   if (present(dqdL)) call gemm(dxdL, cache%ainv(:, :mol%nat), dqdL)
+
+end subroutine get_charge_derivs
+
+
+!> Check that the cache holds the charges of a solve for this structure
+subroutine check_solved(mol, cache, error)
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Cache from a previous solve
+   type(mchrg_cache), intent(in) :: cache
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   if (.not. allocated(cache%amat) .or. .not. allocated(cache%vrhs)) then
+      call fatal_error(error, "Charges are not in the cache, solve first")
+      return
+   end if
+   if (any(shape(cache%amat) /= mol%nat + 1) .or. size(cache%vrhs) /= mol%nat + 1) then
+      call fatal_error(error, &
+         & "Coulomb matrix in the cache does not match the structure")
+      return
+   end if
+
+end subroutine check_solved
 
 
 !> Add the adjoint gradient of an external function f(q) of the cached charges:
@@ -400,7 +466,7 @@ subroutine get_external_gradient(self, mol, solver, cache, error, &
    !> Linear system solver for the adjoint system
    class(mchrg_solver_type), intent(in) :: solver
 
-   !> Cache from a previous solve with derivatives (grad=.true.)
+   !> Cache from a previous solve
    type(mchrg_cache), intent(inout) :: cache
 
    !> Error handling
@@ -427,6 +493,9 @@ subroutine get_external_gradient(self, mol, solver, cache, error, &
       return
    end if
 
+   call check_solved(mol, cache, error)
+   if (allocated(error)) return
+
    allocate(padj(mol%nat))
    call get_adjoint(mol, solver, cache, error, dfdq, padj)
    if (allocated(error)) return
@@ -446,7 +515,7 @@ subroutine get_adjoint(mol, solver, cache, error, dfdq, padj)
    !> Linear system solver for the adjoint system
    class(mchrg_solver_type), intent(in) :: solver
 
-   !> Cache from a previous solve with derivatives (grad=.true.)
+   !> Cache from a previous solve
    type(mchrg_cache), intent(in) :: cache
 
    !> Error handling
@@ -459,18 +528,6 @@ subroutine get_adjoint(mol, solver, cache, error, dfdq, padj)
    real(wp), intent(out) :: padj(:)
 
    real(wp), allocatable :: rhs(:), yvec(:)
-
-   if (.not. allocated(cache%dcndr) .or. .not. allocated(cache%amat) &
-      & .or. .not. allocated(cache%vrhs)) then
-      call fatal_error(error, "External gradient requires a cache from "//&
-         & "a previous solve with derivatives (grad=.true.)")
-      return
-   end if
-   if (any(shape(cache%amat) /= mol%nat + 1) .or. size(cache%vrhs) /= mol%nat + 1) then
-      call fatal_error(error, &
-         & "Coulomb matrix in the cache does not match the structure")
-      return
-   end if
 
    if (solver%need_uncons) then
       if (.not. allocated(cache%uvec)) then

@@ -29,7 +29,7 @@ module multicharge_model_eeqbc
    use mctc_ncoord, only: new_ncoord, cn_count
    use mctc_wignerseitz, only: wignerseitz_cell, new_wignerseitz_cell
    use multicharge_blas, only: gemv, gemm, symv
-   use multicharge_model_cache, only: mchrg_cache
+   use multicharge_model_cache, only: mchrg_cache, clear_cache_derivs
    use multicharge_model_hessian, only: coulomb_kernel, add_pair_hessian, &
       & add_chain_hessian
    use multicharge_model_type, only: mchrg_model_type
@@ -216,8 +216,8 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, &
 end subroutine new_eeqbc_model
 
 
-!> Update the model cache
-subroutine update(self, mol, error, cache, trans, grad)
+!> Update the model cache, dropping all derivatives of a previous update
+subroutine update(self, mol, error, cache, trans, qcp)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -234,22 +234,25 @@ subroutine update(self, mol, error, cache, trans, grad)
    !> Lattice translations within the coordination number cutoff
    real(wp), intent(in) :: trans(:, :)
 
-   !> Flag to compute derivatives, otherwise derivatives in the cache are dropped
-   logical, intent(in) :: grad
+   !> Prepare the charge response with the CN, local charge and capacitance
+   !> matrix derivatives
+   logical, intent(in), optional :: qcp
+
+   logical :: deriv
+
+   deriv = .false.
+   if (present(qcp)) deriv = qcp
+
+   call clear_cache_derivs(cache)
 
    ! Allocate CN and local charge arrays in cache
    if (.not. allocated(cache%cn)) allocate(cache%cn(mol%nat))
    if (.not. allocated(cache%qloc)) allocate(cache%qloc(mol%nat))
    if (.not. allocated(cache%vrhs)) allocate(cache%vrhs(mol%nat + 1))
 
-   if (.not. grad) call cache%clear_derivs()
-
-   ! Refer CN and local charge arrays in cache
-   if (grad) then
-      if (.not. allocated(cache%dcndr)) allocate(cache%dcndr(3, mol%nat, mol%nat))
-      if (.not. allocated(cache%dcndL)) allocate(cache%dcndL(3, 3, mol%nat))
-      if (.not. allocated(cache%dqlocdr)) allocate(cache%dqlocdr(3, mol%nat, mol%nat))
-      if (.not. allocated(cache%dqlocdL)) allocate(cache%dqlocdL(3, 3, mol%nat))
+   if (deriv) then
+      allocate(cache%dcndr(3, mol%nat, mol%nat), cache%dcndL(3, 3, mol%nat))
+      allocate(cache%dqlocdr(3, mol%nat, mol%nat), cache%dqlocdL(3, 3, mol%nat))
       call self%ncoord%get_coordination_number(mol, trans, cache%cn, &
          & cache%dcndr, cache%dcndL)
       call self%local_charge(mol, trans, cache%qloc, cache%dqlocdr, cache%dqlocdL)
@@ -278,33 +281,41 @@ subroutine update(self, mol, error, cache, trans, grad)
 
       ! Get full cmat sum over all WSC images (for get_xvec and xvec_derivs)
       call get_cmat_3d(self, mol, cache%wsc, cache%dtrans, cache%cmat)
-      if (grad) then
-         ! Leave dcdr uninitialized for first-touch locality
-         if (.not. allocated(cache%dcdr)) then
-            allocate(cache%dcdr(3, mol%nat, mol%nat))
-         end if
-         if (.not. allocated(cache%dcdL)) then
-            allocate(cache%dcdL(3, 3, mol%nat))
-         end if
-         call get_dcmat_3d(self, mol, cache%wsc, cache%dtrans, cache%dcdr, cache%dcdL)
-      end if
    else
       call get_cmat_0d(self, mol, cache%cmat)
-
-      ! Capacitance matrix gradients
-      if (grad) then
-         ! Leave dcdr uninitialized for first-touch locality
-         if (.not. allocated(cache%dcdr)) then
-            allocate(cache%dcdr(3, mol%nat, mol%nat))
-         end if
-         if (.not. allocated(cache%dcdL)) then
-            allocate(cache%dcdL(3, 3, mol%nat))
-         end if
-         call get_dcmat_0d(self, mol, cache%dcdr, cache%dcdL)
-      end if
    end if
 
+   ! Capacitance matrix derivatives for the charge response
+   if (deriv) call get_capacitance_derivs(self, mol, cache)
+
 end subroutine update
+
+
+!> Full derivatives of the capacitance matrix w.r.t. positions and lattice vectors
+subroutine get_capacitance_derivs(self, mol, cache)
+
+   !> Bond capacitor electronegativity equilibration model
+   class(eeqbc_model), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Cache for the charge model
+   type(mchrg_cache), intent(inout) :: cache
+
+   real(wp), allocatable :: dcdiag(:, :)
+
+   ! Leave dcdr uninitialized for first-touch locality
+   allocate(cache%dcdr(3, mol%nat, mol%nat), cache%dcdL(3, 3, mol%nat))
+   allocate(dcdiag(3, mol%nat))
+   if (any(mol%periodic)) then
+      call get_dcmat_3d(self, mol, cache%wsc, cache%dtrans, dcdiag, cache%dcdL, &
+         & cache%dcdr)
+   else
+      call get_dcmat_0d(self, mol, dcdiag, cache%dcdL, cache%dcdr)
+   end if
+
+end subroutine get_capacitance_derivs
 
 
 !> Evaluate the electronegativity vector
@@ -1609,7 +1620,7 @@ end subroutine get_dcpair
 
 
 !> Capacitance matrix derivatives for a molecular structure
-subroutine get_dcmat_0d(self, mol, dcdr, dcdL)
+subroutine get_dcmat_0d(self, mol, dcdiag, dcdL, dcdr)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -1617,21 +1628,25 @@ subroutine get_dcmat_0d(self, mol, dcdr, dcdL)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Derivative of the capacitance matrix w.r.t. atomic positions
-   real(wp), intent(out) :: dcdr(:, :, :)
+   !> Diagonal of the capacitance matrix derivative w.r.t. positions
+   real(wp), intent(out) :: dcdiag(:, :)
 
    !> Derivative of the capacitance matrix w.r.t. lattice strain
    real(wp), intent(out) :: dcdL(:, :, :)
 
+   !> Optional full derivative of the capacitance matrix w.r.t. positions
+   real(wp), intent(out), optional :: dcdr(:, :, :)
+
    integer :: iat, jat, izp, jzp
    real(wp) :: vec(3), rvdw, dG(3), dS(3, 3), capi, capj
 
+   dcdiag(:, :) = 0.0_wp
    dcdL(:, :, :) = 0.0_wp
 
    !$omp parallel default(none) &
-   !$omp& shared(dcdr, dcdL, mol, self) &
+   !$omp& shared(dcdr, dcdiag, dcdL, mol, self) &
    !$omp& private(iat, izp, jat, jzp, vec, rvdw, dG, dS, capi, capj)
-   !$omp do schedule(guided) reduction(+:dcdL)
+   !$omp do schedule(guided) reduction(+:dcdiag, dcdL)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       capi = self%cap(izp)
@@ -1643,28 +1658,33 @@ subroutine get_dcmat_0d(self, mol, dcdr, dcdL)
 
          call get_dcpair(self%kbc, vec, rvdw, capi, capj, dG, dS)
 
+         ! Diagonal elements as sum over the antisymmetric columns
+         dcdiag(:, iat) = dcdiag(:, iat) - dG
+         dcdiag(:, jat) = dcdiag(:, jat) + dG
+
          ! Off-diagonal elements
-         dcdr(:, iat, jat) = +dG
-         dcdr(:, jat, iat) = -dG
+         if (present(dcdr)) then
+            dcdr(:, iat, jat) = +dG
+            dcdr(:, jat, iat) = -dG
+         end if
          dcdL(:, :, iat) = dcdL(:, :, iat) + dS
          dcdL(:, :, jat) = dcdL(:, :, jat) + dS
       end do
    end do
    !$omp end do
-   ! Diagonal elements as sum over the contiguous antisymmetric column
-   !$omp do schedule(static)
-   do iat = 1, mol%nat
-      dcdr(:, iat, iat) = sum(dcdr(:, :iat - 1, iat), dim=2) &
-         & + sum(dcdr(:, iat + 1:, iat), dim=2)
-   end do
-   !$omp end do
    !$omp end parallel
+
+   if (present(dcdr)) then
+      do iat = 1, mol%nat
+         dcdr(:, iat, iat) = dcdiag(:, iat)
+      end do
+   end if
 
 end subroutine get_dcmat_0d
 
 
 !> Capacitance matrix derivatives for a periodic structure
-subroutine get_dcmat_3d(self, mol, wsc, dtrans, dcdr, dcdL)
+subroutine get_dcmat_3d(self, mol, wsc, dtrans, dcdiag, dcdL, dcdr)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -1678,23 +1698,27 @@ subroutine get_dcmat_3d(self, mol, wsc, dtrans, dcdr, dcdL)
    !> Lattice translations for the capacitance sums
    real(wp), intent(in) :: dtrans(:, :)
 
-   !> Derivative of the capacitance matrix w.r.t. atomic positions
-   real(wp), intent(out) :: dcdr(:, :, :)
+   !> Diagonal of the capacitance matrix derivative w.r.t. positions
+   real(wp), intent(out) :: dcdiag(:, :)
 
    !> Derivative of the capacitance matrix w.r.t. lattice strain
    real(wp), intent(out) :: dcdL(:, :, :)
+
+   !> Optional full derivative of the capacitance matrix w.r.t. positions
+   real(wp), intent(out), optional :: dcdr(:, :, :)
 
    integer :: iat, jat, izp, jzp, img
    real(wp) :: rij(3), vec(3), rvdw, dG(3), dS(3, 3), dG_sum(3), dS_sum(3, 3)
    real(wp) :: capi, capj, wsw
 
+   dcdiag(:, :) = 0.0_wp
    dcdL(:, :, :) = 0.0_wp
 
    !$omp parallel default(none) &
-   !$omp& shared(dcdr, dcdL, mol, self, dtrans, wsc) &
+   !$omp& shared(dcdr, dcdiag, dcdL, mol, self, dtrans, wsc) &
    !$omp& private(iat, izp, jat, jzp, img, rij, vec, rvdw, dG, dS, &
    !$omp& dG_sum, dS_sum, capi, capj, wsw)
-   !$omp do schedule(guided) reduction(+:dcdL)
+   !$omp do schedule(guided) reduction(+:dcdiag, dcdL)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       capi = self%cap(izp)
@@ -1716,9 +1740,15 @@ subroutine get_dcmat_3d(self, mol, wsc, dtrans, dcdr, dcdL)
          dG_sum = dG_sum * wsw
          dS_sum = dS_sum * wsw
 
+         ! Diagonal elements as sum over the antisymmetric columns
+         dcdiag(:, iat) = dcdiag(:, iat) - dG_sum
+         dcdiag(:, jat) = dcdiag(:, jat) + dG_sum
+
          ! Off-diagonal elements
-         dcdr(:, iat, jat) = +dG_sum
-         dcdr(:, jat, iat) = -dG_sum
+         if (present(dcdr)) then
+            dcdr(:, iat, jat) = +dG_sum
+            dcdr(:, jat, iat) = -dG_sum
+         end if
          dcdL(:, :, jat) = dcdL(:, :, jat) + dS_sum
          dcdL(:, :, iat) = dcdL(:, :, iat) + dS_sum
       end do
@@ -1736,14 +1766,13 @@ subroutine get_dcmat_3d(self, mol, wsc, dtrans, dcdr, dcdL)
       dcdL(:, :, iat) = dcdL(:, :, iat) + dS_sum * wsw
    end do
    !$omp end do
-   ! Diagonal elements as sum over the contiguous antisymmetric column
-   !$omp do schedule(static)
-   do iat = 1, mol%nat
-      dcdr(:, iat, iat) = sum(dcdr(:, :iat - 1, iat), dim=2) &
-         & + sum(dcdr(:, iat + 1:, iat), dim=2)
-   end do
-   !$omp end do
    !$omp end parallel
+
+   if (present(dcdr)) then
+      do iat = 1, mol%nat
+         dcdr(:, iat, iat) = dcdiag(:, iat)
+      end do
+   end if
 
 end subroutine get_dcmat_3d
 
@@ -1823,24 +1852,27 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta)
    !> Scaling factor of the electronegativity derivatives (default 1)
    real(wp), intent(in), optional :: beta
 
-   if (.not. allocated(cache%dcdr) .or. .not. allocated(cache%dcdL)) then
-      call fatal_error(error, "EEQ-BC gradient requires the capacitance "//&
-         & "matrix derivatives in the cache (grad=.true.)")
-      return
-   end if
+   real(wp), allocatable :: dcdiag(:, :), dcdL(:, :, :)
+
+   ! Diagonal and strain derivatives of the capacitance matrix, the off-diagonal
+   ! derivatives are formed in the pair loops of the contraction
+   allocate(dcdiag(3, mol%nat), dcdL(3, 3, mol%nat))
    if (any(mol%periodic)) then
-      call get_grad_3d(self, mol, cache, pvec, gradient, sigma, alphain=alpha, &
-         & betain=beta)
+      call get_dcmat_3d(self, mol, cache%wsc, cache%dtrans, dcdiag, dcdL)
+      call get_grad_3d(self, mol, cache, dcdiag, dcdL, pvec, gradient, sigma, &
+         & alphain=alpha, betain=beta)
    else
-      call get_grad_0d(self, mol, cache, pvec, gradient, sigma, alphain=alpha, &
-         & betain=beta)
+      call get_dcmat_0d(self, mol, dcdiag, dcdL)
+      call get_grad_0d(self, mol, cache, dcdiag, dcdL, pvec, gradient, sigma, &
+         & alphain=alpha, betain=beta)
    end if
 
 end subroutine get_grad
 
 
 !> Add the contraction for a molecular structure
-subroutine get_grad_0d(self, mol, cache, p, gradient, sigma, alphain, betain)
+subroutine get_grad_0d(self, mol, cache, dcdiag, dcdL, p, gradient, sigma, &
+   & alphain, betain)
 
    !> EEQBC model type
    class(eeqbc_model), intent(in) :: self
@@ -1850,6 +1882,12 @@ subroutine get_grad_0d(self, mol, cache, p, gradient, sigma, alphain, betain)
 
    !> Multicharge cache
    type(mchrg_cache), intent(in) :: cache
+
+   !> Diagonal of the capacitance matrix derivative w.r.t. positions
+   real(wp), intent(in) :: dcdiag(:, :)
+
+   !> Derivative of the capacitance matrix w.r.t. lattice vectors
+   real(wp), intent(in) :: dcdL(:, :, :)
 
    !> Charge-like contraction vector
    real(wp), intent(in) :: p(:)
@@ -1893,7 +1931,7 @@ subroutine get_grad_0d(self, mol, cache, p, gradient, sigma, alphain, betain)
    allocate(sigma_local(3, 3), source=0.0_wp)
 
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(cache, mol, self, p, v, alpha, beta) &
+   !$omp shared(cache, dcdiag, dcdL, mol, self, p, v, alpha, beta) &
    !$omp private(iat, jat, izp, jzp, gam, vec, r2, dtmp, norm_cn, arg) &
    !$omp private(radi, radj, dradi, dradj, dG, dS, W_ii, W_jj, W_ij) &
    !$omp reduction(+:cnacc, qlocacc, gradient_local, sigma_local)
@@ -1979,12 +2017,12 @@ subroutine get_grad_0d(self, mol, cache, p, gradient, sigma, alphain, betain)
       dtmp = (self%eta(izp) + self%kqeta(izp) &
          & * cache%qloc(iat) + sqrt2pi / radi) * W_ii
       gradient_local(:, iat) = gradient_local(:, iat) + dtmp &
-         & * cache%dcdr(:, iat, iat) * alpha &
-         & + p(iat) * cache%xtmp(iat) * cache%dcdr(:, iat, iat) * beta
+         & * dcdiag(:, iat) * alpha &
+         & + p(iat) * cache%xtmp(iat) * dcdiag(:, iat) * beta
 
-      sigma_local(:, :)   = sigma_local(:, :)   + dtmp * cache%dcdL(:, :, iat) &
+      sigma_local(:, :)   = sigma_local(:, :)   + dtmp * dcdL(:, :, iat) &
          & * alpha &
-         & + p(iat) * cache%xtmp(iat) * cache%dcdL(:, :, iat) * beta
+         & + p(iat) * cache%xtmp(iat) * dcdL(:, :, iat) * beta
    end do
    !$omp end parallel do
 
@@ -2009,7 +2047,8 @@ end subroutine get_grad_0d
 
 
 !> Add the contraction for a periodic structure
-subroutine get_grad_3d(self, mol, cache, p, gradient, sigma, alphain, betain)
+subroutine get_grad_3d(self, mol, cache, dcdiag, dcdL, p, gradient, sigma, &
+   & alphain, betain)
 
    !> EEQBC model type
    class(eeqbc_model), intent(in) :: self
@@ -2019,6 +2058,12 @@ subroutine get_grad_3d(self, mol, cache, p, gradient, sigma, alphain, betain)
 
    !> Multicharge cache
    type(mchrg_cache), intent(in) :: cache
+
+   !> Diagonal of the capacitance matrix derivative w.r.t. positions
+   real(wp), intent(in) :: dcdiag(:, :)
+
+   !> Derivative of the capacitance matrix w.r.t. lattice vectors
+   real(wp), intent(in) :: dcdL(:, :, :)
 
    !> Charge-like contraction vector
    real(wp), intent(in) :: p(:)
@@ -2062,7 +2107,7 @@ subroutine get_grad_3d(self, mol, cache, p, gradient, sigma, alphain, betain)
    allocate(sigma_local(3, 3), source=0.0_wp)
 
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(cache, mol, self, p, dtrans, v, alpha, beta) &
+   !$omp shared(cache, dcdiag, dcdL, mol, self, p, dtrans, v, alpha, beta) &
    !$omp private(iat, izp, jat, jzp, gam, vec, dtmp, radi, radj, dradi, dradj, dG) &
    !$omp private(dS, norm_cn) &
    !$omp private(W_ii, W_jj, W_ij, wsw, capi, capj, rvdw, img, dgam, ctmp) &
@@ -2177,12 +2222,12 @@ subroutine get_grad_3d(self, mol, cache, p, gradient, sigma, alphain, betain)
       dtmp = (self%eta(izp) + self%kqeta(izp) &
          & * cache%qloc(iat) + sqrt2pi / radi) * W_ii
       gradient_local(:, iat) = gradient_local(:, iat) + dtmp &
-         & * cache%dcdr(:, iat, iat) * alpha &
-         & + p(iat) * cache%xtmp(iat) * cache%dcdr(:, iat, iat) * beta
+         & * dcdiag(:, iat) * alpha &
+         & + p(iat) * cache%xtmp(iat) * dcdiag(:, iat) * beta
 
-      sigma_local(:, :)   = sigma_local(:, :)   + dtmp * cache%dcdL(:, :, iat) &
+      sigma_local(:, :)   = sigma_local(:, :)   + dtmp * dcdL(:, :, iat) &
          & * alpha &
-         & + p(iat) * cache%xtmp(iat) * cache%dcdL(:, :, iat) * beta
+         & + p(iat) * cache%xtmp(iat) * dcdL(:, :, iat) * beta
    end do
    !$omp end parallel do
 

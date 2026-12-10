@@ -29,11 +29,11 @@ module multicharge_model_eeq
    use mctc_io_math, only: outerprod
    use mctc_ncoord, only: new_ncoord, cn_count
    use mctc_wignerseitz, only: wignerseitz_cell, new_wignerseitz_cell
-   use multicharge_blas, only: gemv, gemm
+   use multicharge_blas, only: gemm
    use multicharge_ewald, only: ewald_data, ewald_work, get_ewald_setup, &
       & prepare_amat_rec, prepare_damat_rec, prepare_hess_rec, &
       & get_amat_rec, get_damat_rec, get_hess_rec
-   use multicharge_model_cache, only: mchrg_cache
+   use multicharge_model_cache, only: mchrg_cache, clear_cache_derivs
    use multicharge_model_hessian, only: coulomb_kernel, radial_hessian, &
       & add_pair_hessian, add_pair_block
    use multicharge_model_type, only: mchrg_model_type
@@ -137,8 +137,9 @@ subroutine new_eeq_model(self, mol, error, chi, rad, eta, kcnchi, &
 end subroutine new_eeq_model
 
 
-!> Store the coordination numbers and set up the periodic environment
-subroutine update(self, mol, error, cache, trans, grad)
+!> Store the coordination numbers and set up the periodic environment, dropping
+!> all derivatives of a previous update
+subroutine update(self, mol, error, cache, trans, qcp)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -155,23 +156,29 @@ subroutine update(self, mol, error, cache, trans, grad)
    !> Lattice translations within the coordination number cutoff
    real(wp), intent(in) :: trans(:, :)
 
-   !> Flag to compute derivatives, otherwise derivatives in the cache are dropped
-   logical, intent(in) :: grad
+   !> Prepare the charge response with the CN derivatives
+   logical, intent(in), optional :: qcp
+
+   logical :: deriv
+
+   deriv = .false.
+   if (present(qcp)) deriv = qcp
+
+   call clear_cache_derivs(cache)
 
    if (.not. allocated(cache%cn)) allocate(cache%cn(mol%nat))
    if (.not. allocated(cache%vrhs)) allocate(cache%vrhs(mol%nat + 1))
 
-   if (.not. grad) call cache%clear_derivs()
-
-   ! Refer CN arrays in cache
-   if (grad) then
-      if (.not. allocated(cache%dcndr)) allocate(cache%dcndr(3, mol%nat, mol%nat))
-      if (.not. allocated(cache%dcndL)) allocate(cache%dcndL(3, 3, mol%nat))
+   if (deriv) then
+      allocate(cache%dcndr(3, mol%nat, mol%nat), cache%dcndL(3, 3, mol%nat))
       call self%ncoord%get_coordination_number(mol, trans, cache%cn, &
          & cache%dcndr, cache%dcndL)
    else
       call self%ncoord%get_coordination_number(mol, trans, cache%cn)
    end if
+
+   ! Keep the lattice points of the coordination number for the gradient
+   cache%dtrans = trans
 
    if (any(mol%periodic)) then
       if (.not. all(mol%periodic) .and. abs(mol%charge) > eps) then
@@ -739,13 +746,7 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta)
 
    integer :: iat, izp
    real(wp) :: afac, bfac
-   real(wp), allocatable :: cnacc(:)
-
-   if (.not. allocated(cache%dcndr) .or. .not. allocated(cache%dcndL)) then
-      call fatal_error(error, "EEQ gradient requires the coordination number "//&
-         & "derivatives in the cache (grad=.true.)")
-      return
-   end if
+   real(wp), allocatable :: cnacc(:), gtmp(:, :), stmp(:, :)
 
    afac = 1.0_wp
    if (present(alpha)) afac = alpha
@@ -767,8 +768,11 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta)
       cnacc(iat) = pvec(iat) * self%kcnchi(izp) * (0.5_wp*cache%cn(iat) + reg) &
          & / (cache%cn(iat) + reg)**1.5_wp
    end do
-   call gemv(cache%dcndr, cnacc, gradient, alpha=bfac, beta=1.0_wp)
-   call gemv(cache%dcndL, cnacc, sigma, alpha=bfac, beta=1.0_wp)
+   allocate(gtmp(3, mol%nat), stmp(3, 3), source=0.0_wp)
+   call self%ncoord%add_coordination_number_derivs(mol, cache%dtrans, cnacc, &
+      & gtmp, stmp)
+   gradient(:, :) = gradient + bfac * gtmp
+   sigma(:, :) = sigma + bfac * stmp
 
 end subroutine get_grad
 

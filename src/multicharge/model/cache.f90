@@ -24,7 +24,7 @@ module multicharge_model_cache
    implicit none
    private
 
-   public :: mchrg_cache
+   public :: mchrg_cache, clear_cache_derivs, clear_solve_derivs
 
 
    !> Cache for the charge model
@@ -39,7 +39,7 @@ module multicharge_model_cache
       !> Geometry and lattice translations for periodic Ewald summation (EEQ)
       type(ewald_data) :: ewald
 
-      !> Lattice translations within the coordination number cutoff, from update (EEQ-BC)
+      !> Lattice translations within the coordination number cutoff, from update
       real(wp), allocatable :: dtrans(:, :)
 
       !> Local charges
@@ -54,7 +54,7 @@ module multicharge_model_cache
       !> Coulomb matrix
       real(wp), allocatable :: amat(:, :)
 
-      !> Inverse of amat
+      !> Inverse of amat, formed on demand for the charge derivatives
       real(wp), allocatable :: ainv(:, :)
 
       !> Solution of the ES equation
@@ -84,29 +84,37 @@ module multicharge_model_cache
       !> Charge derivatives w.r.t positions retained for the charge Hessian
       real(wp), allocatable :: dqdr(:, :, :)
 
-   contains
-
-      !> Drop the derivatives of a previous update with derivatives
-      procedure :: clear_derivs
-
    end type mchrg_cache
 
 contains
 
 
-!> Drop the derivatives of a previous update with derivatives
-subroutine clear_derivs(self)
+!> Drop all derivatives of the previous structure
+subroutine clear_cache_derivs(cache)
 
    !> Cache for the charge model
-   class(mchrg_cache), intent(inout) :: self
+   type(mchrg_cache), intent(inout) :: cache
 
-   if (allocated(self%dcndr)) deallocate(self%dcndr)
-   if (allocated(self%dcndL)) deallocate(self%dcndL)
-   if (allocated(self%dqlocdr)) deallocate(self%dqlocdr)
-   if (allocated(self%dqlocdL)) deallocate(self%dqlocdL)
-   if (allocated(self%dcdr)) deallocate(self%dcdr)
-   if (allocated(self%dcdL)) deallocate(self%dcdL)
+   call clear_solve_derivs(cache)
 
-end subroutine clear_derivs
+   if (allocated(cache%dcndr)) deallocate(cache%dcndr)
+   if (allocated(cache%dcndL)) deallocate(cache%dcndL)
+   if (allocated(cache%dqlocdr)) deallocate(cache%dqlocdr)
+   if (allocated(cache%dqlocdL)) deallocate(cache%dqlocdL)
+   if (allocated(cache%dcdr)) deallocate(cache%dcdr)
+   if (allocated(cache%dcdL)) deallocate(cache%dcdL)
+
+end subroutine clear_cache_derivs
+
+
+!> Drop the inverse of the previous solve
+subroutine clear_solve_derivs(cache)
+
+   !> Cache for the charge model
+   type(mchrg_cache), intent(inout) :: cache
+
+   if (allocated(cache%ainv)) deallocate(cache%ainv)
+
+end subroutine clear_solve_derivs
 
 end module multicharge_model_cache
