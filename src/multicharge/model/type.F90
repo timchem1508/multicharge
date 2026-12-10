@@ -274,13 +274,6 @@ subroutine solve(self, mol, solver, cache, error, &
    grad = present(gradient) .and. present(sigma)
    cpq = present(dqdr) .and. present(dqdL)
 
-   ! Derivatives need a cache updated with CN and local charge derivatives
-   if ((grad .or. cpq) .and. .not. allocated(cache%dcndr)) then
-      call fatal_error(error, "Gradients and charge derivatives require "//&
-         & "a cache updated with derivatives (grad=.true.)")
-      return
-   end if
-
    print_level = 0
    if (present(verbosity)) print_level = verbosity
    print_unit = output_unit
