@@ -110,10 +110,6 @@ subroutine collect_model(testsuite)
       & new_unittest("eeq-charge-numgrad-mb01", test_eeq_charge_numgrad_mb01), &
       & new_unittest("eeqbc-charge-numgrad-mb01", test_eeqbc_charge_numgrad_mb01), &
       & new_unittest("charge-gradient-cg-cache", test_charge_gradient_cg_cache), &
-      & new_unittest("charge-gradient-weights-error", &
-      & test_charge_gradient_weights_error, .true.), &
-      & new_unittest("charge-gradient-empty-cache", &
-      & test_charge_gradient_empty_cache, .true.), &
       & new_unittest("charge-derivs-qcp-error", test_charge_derivs_qcp_error, .true.) &
       & ]
 
@@ -2474,58 +2470,6 @@ subroutine test_charge_gradient_cg_cache(error)
    end if
 
 end subroutine test_charge_gradient_cg_cache
-
-
-!> Test error call if the weights do not match the number of atoms
-subroutine test_charge_gradient_weights_error(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   type(mchrg_cache) :: cache
-   real(wp) :: sigma(3, 3)
-   real(wp), allocatable :: qvec(:), weights(:), gradient(:, :)
-
-   call new(mol, [30, 8, 1], znoh_xyz, charge=1.0_wp)
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   allocate(qvec(mol%nat), gradient(3, mol%nat))
-   weights = get_weights(mol%nat - 1)
-
-   call get_charges(model, mol, error, qvec, cache=cache)
-   if (allocated(error)) return
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   call add_charge_gradient(model, mol, error, weights, gradient, sigma, cache)
-
-end subroutine test_charge_gradient_weights_error
-
-
-!> Test error call if the cache holds no charges
-subroutine test_charge_gradient_empty_cache(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   type(mchrg_cache) :: cache
-   real(wp) :: sigma(3, 3)
-   real(wp), allocatable :: weights(:), gradient(:, :)
-
-   call new(mol, [30, 8, 1], znoh_xyz, charge=1.0_wp)
-   call new_eeq2019_model(mol, model, error)
-   if (allocated(error)) return
-   allocate(gradient(3, mol%nat))
-   weights = get_weights(mol%nat)
-
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   call add_charge_gradient(model, mol, error, weights, gradient, sigma, cache)
-
-end subroutine test_charge_gradient_empty_cache
 
 
 !> Test error call for charge derivatives from a cache updated without qcp

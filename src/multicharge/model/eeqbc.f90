@@ -548,25 +548,32 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    !> Cartesian Hessian matrix
    real(wp), intent(inout) :: hessian(:, :)
 
-   integer :: nat, iat, jat, izp, jzp, img, itr, nimg
+   integer :: nat, iat, jat, izp, jzp, img, itr, nimg, ipair, npair, ii
    logical :: periodic
    real(wp) :: rij(3), vec(3), uvec(3), r, gam, gi, gj, gii, gjj, gij, wsw
    real(wp) :: val, dr, drr, dg, drg, dgg, cap, dcap, ddcap, k, t
    real(wp) :: udiff, piq, pjq, cross, term, ti, tj, li, lj, ri, rj, cij
    real(wp), allocatable :: width(:), dw(:), v(:), hard(:), dh(:), ddh(:)
-   real(wp), allocatable :: dEdcn(:), dEdqloc(:), second(:, :)
+   real(wp), allocatable :: dEdcn(:), dEdqloc(:), second(:, :), second_diag(:)
    real(wp), allocatable :: mixed(:, :, :), mixed_loc(:, :, :)
+   real(wp), allocatable :: mixed_diag(:, :), mixed_loc_diag(:, :)
+   real(wp), allocatable :: diagonal(:, :, :)
 
    nat = mol%nat
    periodic = any(mol%periodic)
    allocate(width(nat), dw(nat), v(nat), hard(nat), dh(nat), ddh(nat))
-   allocate(dEdcn(nat), dEdqloc(nat), second(nat, nat))
+   allocate(dEdcn(nat), dEdqloc(nat), second(nat, nat), second_diag(nat))
    allocate(mixed(3, nat, nat), mixed_loc(3, nat, nat))
+   allocate(mixed_diag(3, nat), mixed_loc_diag(3, nat), diagonal(3, 3, nat))
    dEdcn = 0.0_wp
    dEdqloc = 0.0_wp
    second = 0.0_wp
+   second_diag = 0.0_wp
    mixed = 0.0_wp
    mixed_loc = 0.0_wp
+   mixed_diag = 0.0_wp
+   mixed_loc_diag = 0.0_wp
+   diagonal = 0.0_wp
 
    do iat = 1, nat
       izp = mol%id(iat)
@@ -580,78 +587,107 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
       ddh(iat) = 2.0_wp * sqrt2pi * dw(iat)**2 / width(iat)**3
    end do
 
-   do iat = 1, nat
+   ! Pairs own their off-diagonal entries, so only the O(N) diagonals are reduced
+   npair = nat * (nat + 1) / 2
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(self, mol, cache, adj, hessian, periodic, npair, width, dw, v, &
+   !$omp& hard, dh, ddh, second, mixed, mixed_loc) &
+   !$omp private(iat, jat, izp, jzp, img, itr, nimg, rij, vec, uvec, r, gam, &
+   !$omp& gi, gj, gii, gjj, gij, wsw, val, dr, drr, dg, drg, dgg, cap, dcap, &
+   !$omp& ddcap, k, t, udiff, piq, pjq, cross, term, ti, tj, li, lj, ri, rj, cij) &
+   !$omp reduction(+:dEdcn, dEdqloc, second_diag, mixed_diag, mixed_loc_diag, &
+   !$omp& diagonal)
+   do ipair = 1, npair
+      iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
+      if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
+      jat = ipair - iat * (iat - 1) / 2
+      if (iat == jat .and. .not. periodic) cycle
       izp = mol%id(iat)
-      do jat = 1, iat
-         if (iat == jat .and. .not. periodic) cycle
-         jzp = mol%id(jat)
-         gam = 1.0_wp / sqrt(width(iat)**2 + width(jat)**2)
-         gi = -width(iat) * dw(iat) * gam**3
-         gj = -width(jat) * dw(jat) * gam**3
-         gii = -dw(iat)**2 * gam**3 + 3.0_wp * (width(iat) * dw(iat))**2 * gam**5
-         gjj = -dw(jat)**2 * gam**3 + 3.0_wp * (width(jat) * dw(jat))**2 * gam**5
-         gij = 3.0_wp * width(iat) * width(jat) * dw(iat) * dw(jat) * gam**5
-         udiff = adj(iat) - adj(jat)
-         piq = adj(iat) * cache%vrhs(iat)
-         pjq = adj(jat) * cache%vrhs(jat)
-         cross = adj(iat) * cache%vrhs(jat) + adj(jat) * cache%vrhs(iat)
-         li = udiff * self%kqchi(izp) - piq * self%kqeta(izp)
-         lj = -udiff * self%kqchi(jzp) - pjq * self%kqeta(jzp)
-         k = self%kbc / self%rvdw(izp, jzp)
-         nimg = 1
-         if (periodic) nimg = cache%wsc%nimg(jat, iat)
-         wsw = 1.0_wp / real(nimg, wp)
-         if (iat == jat) wsw = 0.5_wp * wsw
-         do img = 1, nimg
-            rij = mol%xyz(:, iat) - mol%xyz(:, jat)
-            if (periodic) rij = rij - cache%wsc%trans(:, cache%wsc%tridx(img, jat, iat))
-            do itr = 1, size(cache%dtrans, 2)
-               vec = rij + cache%dtrans(:, itr)
-               r = norm2(vec)
-               if (r < eps) cycle
-               call coulomb_kernel(r, gam, val, dr, drr, dg, drg, dgg)
-               t = -k * (r - self%rvdw(izp, jzp))
-               cap = wsw * sqrt(self%cap(izp) * self%cap(jzp))
-               dcap = -cap * k / sqrtpi * exp(-t * t)
-               ddcap = 2.0_wp * k * t * dcap
-               cap = 0.5_wp * cap * (1.0_wp + erf(t))
+      jzp = mol%id(jat)
+      gam = 1.0_wp / sqrt(width(iat)**2 + width(jat)**2)
+      gi = -width(iat) * dw(iat) * gam**3
+      gj = -width(jat) * dw(jat) * gam**3
+      gii = -dw(iat)**2 * gam**3 + 3.0_wp * (width(iat) * dw(iat))**2 * gam**5
+      gjj = -dw(jat)**2 * gam**3 + 3.0_wp * (width(jat) * dw(jat))**2 * gam**5
+      gij = 3.0_wp * width(iat) * width(jat) * dw(iat) * dw(jat) * gam**5
+      udiff = adj(iat) - adj(jat)
+      piq = adj(iat) * cache%vrhs(iat)
+      pjq = adj(jat) * cache%vrhs(jat)
+      cross = adj(iat) * cache%vrhs(jat) + adj(jat) * cache%vrhs(iat)
+      li = udiff * self%kqchi(izp) - piq * self%kqeta(izp)
+      lj = -udiff * self%kqchi(jzp) - pjq * self%kqeta(jzp)
+      k = self%kbc / self%rvdw(izp, jzp)
+      nimg = 1
+      if (periodic) nimg = cache%wsc%nimg(jat, iat)
+      wsw = 1.0_wp / real(nimg, wp)
+      if (iat == jat) wsw = 0.5_wp * wsw
+      do img = 1, nimg
+         rij = mol%xyz(:, iat) - mol%xyz(:, jat)
+         if (periodic) rij = rij - cache%wsc%trans(:, cache%wsc%tridx(img, jat, iat))
+         do itr = 1, size(cache%dtrans, 2)
+            vec = rij + cache%dtrans(:, itr)
+            r = norm2(vec)
+            if (r < eps) cycle
+            call coulomb_kernel(r, gam, val, dr, drr, dg, drg, dgg)
+            t = -k * (r - self%rvdw(izp, jzp))
+            cap = wsw * sqrt(self%cap(izp) * self%cap(jzp))
+            dcap = -cap * k / sqrtpi * exp(-t * t)
+            ddcap = 2.0_wp * k * t * dcap
+            cap = 0.5_wp * cap * (1.0_wp + erf(t))
 
-               ti = udiff * self%kcnchi(izp) - piq * dh(iat) + cross * dg * gi
-               tj = -udiff * self%kcnchi(jzp) - pjq * dh(jat) + cross * dg * gj
-               dEdcn(iat) = dEdcn(iat) + cap * ti
-               dEdcn(jat) = dEdcn(jat) + cap * tj
-               dEdqloc(iat) = dEdqloc(iat) + cap * li
-               dEdqloc(jat) = dEdqloc(jat) + cap * lj
-               second(iat, iat) = second(iat, iat) &
-                  & + cap * (-piq * ddh(iat) + cross * (dgg * gi * gi + dg * gii))
-               second(jat, jat) = second(jat, jat) &
-                  & + cap * (-pjq * ddh(jat) + cross * (dgg * gj * gj + dg * gjj))
-               cij = cap * cross * (dgg * gi * gj + dg * gij)
-               second(iat, jat) = second(iat, jat) + cij
-               second(jat, iat) = second(jat, iat) + cij
+            ti = udiff * self%kcnchi(izp) - piq * dh(iat) + cross * dg * gi
+            tj = -udiff * self%kcnchi(jzp) - pjq * dh(jat) + cross * dg * gj
+            dEdcn(iat) = dEdcn(iat) + cap * ti
+            dEdcn(jat) = dEdcn(jat) + cap * tj
+            dEdqloc(iat) = dEdqloc(iat) + cap * li
+            dEdqloc(jat) = dEdqloc(jat) + cap * lj
+            second_diag(iat) = second_diag(iat) &
+               & + cap * (-piq * ddh(iat) + cross * (dgg * gi * gi + dg * gii))
+            second_diag(jat) = second_diag(jat) &
+               & + cap * (-pjq * ddh(jat) + cross * (dgg * gj * gj + dg * gjj))
+            cij = cap * cross * (dgg * gi * gj + dg * gij)
 
-               ! Self images contribute through CN and local charge only
-               if (iat == jat) cycle
-               term = udiff * (v(iat) - v(jat)) - piq * hard(iat) - pjq * hard(jat) &
-                  & + cross * val
-               call add_pair_hessian(iat, jat, vec, dcap * term + cap * cross * dr, &
-                  & ddcap * term + 2.0_wp * dcap * cross * dr + cap * cross * drr, &
-                  & hessian)
-               uvec = vec / r
-               ri = dcap * ti + cap * cross * drg * gi
-               rj = dcap * tj + cap * cross * drg * gj
-               mixed(:, iat, iat) = mixed(:, iat, iat) + uvec * ri
-               mixed(:, jat, iat) = mixed(:, jat, iat) - uvec * ri
-               mixed(:, iat, jat) = mixed(:, iat, jat) + uvec * rj
-               mixed(:, jat, jat) = mixed(:, jat, jat) - uvec * rj
-               mixed_loc(:, iat, iat) = mixed_loc(:, iat, iat) + uvec * dcap * li
-               mixed_loc(:, jat, iat) = mixed_loc(:, jat, iat) - uvec * dcap * li
-               mixed_loc(:, iat, jat) = mixed_loc(:, iat, jat) + uvec * dcap * lj
-               mixed_loc(:, jat, jat) = mixed_loc(:, jat, jat) - uvec * dcap * lj
-            end do
+            ! Self images contribute through CN and local charge only
+            if (iat == jat) then
+               second_diag(iat) = second_diag(iat) + 2.0_wp * cij
+               cycle
+            end if
+            second(iat, jat) = second(iat, jat) + cij
+            second(jat, iat) = second(jat, iat) + cij
+
+            term = udiff * (v(iat) - v(jat)) - piq * hard(iat) - pjq * hard(jat) &
+               & + cross * val
+            call add_pair_hessian(iat, jat, vec, dcap * term + cap * cross * dr, &
+               & ddcap * term + 2.0_wp * dcap * cross * dr + cap * cross * drr, &
+               & hessian, diagonal)
+            uvec = vec / r
+            ri = dcap * ti + cap * cross * drg * gi
+            rj = dcap * tj + cap * cross * drg * gj
+            mixed_diag(:, iat) = mixed_diag(:, iat) + uvec * ri
+            mixed(:, jat, iat) = mixed(:, jat, iat) - uvec * ri
+            mixed(:, iat, jat) = mixed(:, iat, jat) + uvec * rj
+            mixed_diag(:, jat) = mixed_diag(:, jat) - uvec * rj
+            mixed_loc_diag(:, iat) = mixed_loc_diag(:, iat) + uvec * dcap * li
+            mixed_loc(:, jat, iat) = mixed_loc(:, jat, iat) - uvec * dcap * li
+            mixed_loc(:, iat, jat) = mixed_loc(:, iat, jat) + uvec * dcap * lj
+            mixed_loc_diag(:, jat) = mixed_loc_diag(:, jat) - uvec * dcap * lj
          end do
       end do
    end do
+   !$omp end parallel do
+
+   !$omp parallel do default(none) schedule(static) &
+   !$omp shared(nat, hessian, diagonal, second, second_diag, mixed, mixed_diag, &
+   !$omp& mixed_loc, mixed_loc_diag) private(ii)
+   do iat = 1, nat
+      ii = 3 * (iat - 1)
+      hessian(ii + 1:ii + 3, ii + 1:ii + 3) = &
+         & hessian(ii + 1:ii + 3, ii + 1:ii + 3) + diagonal(:, :, iat)
+      second(iat, iat) = second(iat, iat) + second_diag(iat)
+      mixed(:, iat, iat) = mixed(:, iat, iat) + mixed_diag(:, iat)
+      mixed_loc(:, iat, iat) = mixed_loc(:, iat, iat) + mixed_loc_diag(:, iat)
+   end do
+   !$omp end parallel do
 
    call self%ncoord%add_coordination_number_hessian(mol, cache%dtrans, dEdcn, &
       & hessian)
@@ -1672,13 +1708,16 @@ subroutine get_dcmat_0d(self, mol, dcdiag, dcdL, dcdr)
       end do
    end do
    !$omp end do
-   !$omp end parallel
 
+   ! Reduced diagonal is complete after the barrier of the loop above
    if (present(dcdr)) then
+      !$omp do schedule(static)
       do iat = 1, mol%nat
          dcdr(:, iat, iat) = dcdiag(:, iat)
       end do
+      !$omp end do
    end if
+   !$omp end parallel
 
 end subroutine get_dcmat_0d
 
@@ -1766,13 +1805,16 @@ subroutine get_dcmat_3d(self, mol, wsc, dtrans, dcdiag, dcdL, dcdr)
       dcdL(:, :, iat) = dcdL(:, :, iat) + dS_sum * wsw
    end do
    !$omp end do
-   !$omp end parallel
 
+   ! Reduced diagonal is complete after the barrier of the loop above
    if (present(dcdr)) then
+      !$omp do schedule(static)
       do iat = 1, mol%nat
          dcdr(:, iat, iat) = dcdiag(:, iat)
       end do
+      !$omp end do
    end if
+   !$omp end parallel
 
 end subroutine get_dcmat_3d
 

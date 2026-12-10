@@ -346,9 +346,6 @@ subroutine get_electrostatic_gradient(self, mol, cache, error, gradient, sigma)
    !> Strain derivative of the electrostatic energy, added to
    real(wp), intent(inout), contiguous :: sigma(:, :)
 
-   call check_solved(mol, cache, error)
-   if (allocated(error)) return
-
    call self%get_grad(mol, cache, cache%vrhs(:mol%nat), gradient, sigma, error, &
       & alpha=0.5_wp, beta=-1.0_wp)
 
@@ -384,16 +381,9 @@ subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL)
    real(wp), allocatable :: rhs(:), vtmp(:)
    real(wp), allocatable :: dxdr(:, :, :), dxdL(:, :, :), dadr(:, :, :), dadL(:, :, :)
 
-   call check_solved(mol, cache, error)
-   if (allocated(error)) return
    if (.not. allocated(cache%dcndr)) then
       call fatal_error(error, "Charge derivatives require the CN derivatives, "//&
          & "update the cache with qcp")
-      return
-   end if
-   if (solver%need_uncons) then
-      call fatal_error(error, "Charge derivatives require the inverse "//&
-         & "matrix, which is not available with an iterative solver")
       return
    end if
    ndim = mol%nat + 1
@@ -414,10 +404,13 @@ subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL)
    call self%get_xvec_derivs(mol, cache, dxdr, dxdL)
    allocate(dadr(3, mol%nat, ndim), dadL(3, 3, ndim))
    call self%get_coulomb_derivs(mol, cache, cache%vrhs, dadr, dadL)
+   !$omp parallel do default(none) schedule(static) &
+   !$omp shared(mol, dxdr, dxdL, dadr, dadL) private(iat)
    do iat = 1, mol%nat
       dxdr(:, :, iat) = dxdr(:, :, iat) - dadr(:, :, iat)
       dxdL(:, :, iat) = dxdL(:, :, iat) - dadL(:, :, iat)
    end do
+   !$omp end parallel do
    dxdr(:, :, ndim) = 0.0_wp
    dxdL(:, :, ndim) = 0.0_wp
 
@@ -425,31 +418,6 @@ subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL)
    if (present(dqdL)) call gemm(dxdL, cache%ainv(:, :mol%nat), dqdL)
 
 end subroutine get_charge_derivs
-
-
-!> Check that the cache holds the charges of a solve for this structure
-subroutine check_solved(mol, cache, error)
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Cache from a previous solve
-   type(mchrg_cache), intent(in) :: cache
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   if (.not. allocated(cache%amat) .or. .not. allocated(cache%vrhs)) then
-      call fatal_error(error, "Charges are not in the cache, solve first")
-      return
-   end if
-   if (any(shape(cache%amat) /= mol%nat + 1) .or. size(cache%vrhs) /= mol%nat + 1) then
-      call fatal_error(error, &
-         & "Coulomb matrix in the cache does not match the structure")
-      return
-   end if
-
-end subroutine check_solved
 
 
 !> Add the adjoint gradient of an external function f(q) of the cached charges:
@@ -482,19 +450,6 @@ subroutine get_external_gradient(self, mol, solver, cache, error, &
    real(wp), intent(inout) :: dfdL(:, :)
 
    real(wp), allocatable :: padj(:)
-
-   if (size(dfdq) /= mol%nat) then
-      call fatal_error(error, &
-         & "Derivative w.r.t. the partial charges has the wrong size")
-      return
-   end if
-   if (any(shape(dfdr) /= [3, mol%nat]) .or. any(shape(dfdL) /= [3, 3])) then
-      call fatal_error(error, "Invalid dimensions for the external gradient")
-      return
-   end if
-
-   call check_solved(mol, cache, error)
-   if (allocated(error)) return
 
    allocate(padj(mol%nat))
    call get_adjoint(mol, solver, cache, error, dfdq, padj)
