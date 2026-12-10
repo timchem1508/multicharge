@@ -27,7 +27,7 @@ module multicharge_model_type
    use mctc_env, only : timer_type, format_time, error_type, fatal_error, wp, ik => IK
    use mctc_io, only: structure_type
    use mctc_ncoord, only: ncoord_type
-   use multicharge_blas, only: symv, gemm
+   use multicharge_blas, only: gemv, symv, gemm
    use multicharge_model_cache, only : mchrg_cache
    use multicharge_model_hessian, only : add_symmetric_product
    use multicharge_solver_type, only : mchrg_solver_type
@@ -451,11 +451,11 @@ subroutine get_external_gradient(self, mol, solver, cache, error, &
 
    real(wp), allocatable :: padj(:)
 
-   allocate(padj(mol%nat))
+   allocate(padj(mol%nat + 1))
    call get_adjoint(mol, solver, cache, error, dfdq, padj)
    if (allocated(error)) return
 
-   call self%get_grad(mol, cache, padj, dfdr, dfdL, error, &
+   call self%get_grad(mol, cache, padj(:mol%nat), dfdr, dfdL, error, &
       & alpha=-1.0_wp, beta=1.0_wp)
 
 end subroutine get_external_gradient
@@ -471,7 +471,7 @@ subroutine get_adjoint(mol, solver, cache, error, dfdq, padj)
    class(mchrg_solver_type), intent(in) :: solver
 
    !> Cache from a previous solve
-   type(mchrg_cache), intent(in) :: cache
+   type(mchrg_cache), intent(inout) :: cache
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -479,14 +479,14 @@ subroutine get_adjoint(mol, solver, cache, error, dfdq, padj)
    !> Derivative of the external function w.r.t. the atomic partial charges
    real(wp), intent(in) :: dfdq(:)
 
-   !> Adjoint vector, restricted to the atoms
+   !> Adjoint vector and Lagrange multiplier
    real(wp), intent(out) :: padj(:)
 
-   real(wp), allocatable :: yvec(:), uvec(:), ones(:)
+   real(wp), allocatable :: yvec(:), ones(:)
 
    ! The bordered inverse acts on (df/dq, 0) through its atomic block only
    if (allocated(cache%ainv)) then
-      call symv(cache%ainv, dfdq, padj, uplo="l", n=mol%nat)
+      call gemv(cache%ainv(:, :mol%nat), dfdq, padj)
       return
    end if
 
@@ -496,17 +496,19 @@ subroutine get_adjoint(mol, solver, cache, error, dfdq, padj)
    if (allocated(error)) return
 
    ! Response to a uniform unit potential, A*u = 1, unless kept by the solve
-   if (allocated(cache%uvec)) then
-      uvec = cache%uvec
-   else
-      allocate(uvec(mol%nat), ones(mol%nat))
+   if (.not. allocated(cache%uvec)) then
+      allocate(cache%uvec(mol%nat), ones(mol%nat))
       ones(:) = 1.0_wp
-      call solver%solve(cache%amat, ones, uvec, error)
-      if (allocated(error)) return
+      call solver%solve(cache%amat, ones, cache%uvec, error)
+      if (allocated(error)) then
+         deallocate(cache%uvec)
+         return
+      end if
    end if
 
    ! Project out the total charge constraint
-   padj(:) = yvec - sum(yvec) / (sum(uvec) + tiny(1.0_wp)) * uvec
+   padj(mol%nat + 1) = sum(yvec) / (sum(cache%uvec) + tiny(1.0_wp))
+   padj(:mol%nat) = yvec - padj(mol%nat + 1) * cache%uvec
 
 end subroutine get_adjoint
 
