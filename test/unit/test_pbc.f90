@@ -107,7 +107,9 @@ subroutine collect_pbc(testsuite)
       & new_unittest("eeq-slab-3d-limit", test_eeq_slab_3d_limit), &
       & new_unittest("supercell-1d", test_supercell_1d), &
       & new_unittest("supercell-2d", test_supercell_2d), &
-      & new_unittest("supercell-3d", test_supercell_3d) &
+      & new_unittest("supercell-3d", test_supercell_3d), &
+      & new_unittest("eeq-molecule-cell", test_eeq_molecule_cell), &
+      & new_unittest("eeqbc-molecule-cell", test_eeqbc_molecule_cell) &
       & ]
 
 end subroutine collect_pbc
@@ -1865,6 +1867,136 @@ subroutine test_supercell_3d(error)
    call check_supercell_scaling(error, mol, mchrg_model%eeqbc2025, reps_bc, thr)
 
 end subroutine test_supercell_3d
+
+
+!> Verify that EEQ for a molecule in a large cell approaches the molecular result
+subroutine test_eeq_molecule_cell(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   ! Ewald images leave interactions of order 1/L^3 with the periodic copies,
+   ! at most about 2e-7 for the 1000 bohr cell
+   call check_molecule_cell(error, mchrg_model%eeq2019, 1.0e-6_wp)
+
+end subroutine test_eeq_molecule_cell
+
+
+!> Verify that EEQ-BC for a molecule in a large cell reproduces the molecular result
+subroutine test_eeqbc_molecule_cell(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   ! Bond capacitances vanish beyond the cell, both sums contain the origin only
+   call check_molecule_cell(error, mchrg_model%eeqbc2025, thr)
+
+end subroutine test_eeqbc_molecule_cell
+
+
+!> Compare a molecule with the same molecule in a large periodic cell
+subroutine check_molecule_cell(error, model_id, tol)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Charge model selector from mchrg_model
+   integer, intent(in) :: model_id
+
+   !> Comparison tolerance
+   real(wp), intent(in) :: tol
+
+   real(wp), parameter :: cell = 1000.0_wp
+
+   type(structure_type) :: mol, pbc
+   real(wp) :: lat(3, 3), diff(6)
+   real(wp), allocatable :: e0(:), q0(:), g0(:, :), s0(:, :), dqdr0(:, :, :)
+   real(wp), allocatable :: dqdL0(:, :, :), e3(:), q3(:), g3(:, :), s3(:, :)
+   real(wp), allocatable :: dqdr3(:, :, :), dqdL3(:, :, :)
+
+   call get_structure(mol, "MB16-43", "01")
+   lat = 0.0_wp
+   lat(1, 1) = cell
+   lat(2, 2) = cell
+   lat(3, 3) = cell
+   call new(pbc, mol%num(mol%id), mol%xyz, charge=mol%charge, lattice=lat, &
+      & periodic=[.true.])
+
+   call solve_cell_derivs(mol, model_id, e0, q0, g0, s0, dqdr0, dqdL0, error)
+   if (allocated(error)) return
+
+   call solve_cell_derivs(pbc, model_id, e3, q3, g3, s3, dqdr3, dqdL3, error)
+   if (allocated(error)) return
+
+   diff = [abs(sum(e3) - sum(e0)), maxval(abs(q3 - q0)), maxval(abs(g3 - g0)), &
+      & maxval(abs(s3 - s0)), maxval(abs(dqdr3 - dqdr0)), &
+      & maxval(abs(dqdL3 - dqdL0))]
+   if (any(diff > tol)) then
+      call test_failed(error, "Molecule in a large cell differs from the molecule")
+      write(output_unit, "(a, 6es10.2)") &
+         & "energy, charges, gradient, sigma, dqdr, dqdL:", diff
+   end if
+
+end subroutine check_molecule_cell
+
+
+!> Solve the charge model with all derivatives
+subroutine solve_cell_derivs(mol, model_id, energy, qvec, gradient, sigma, &
+   & dqdr, dqdL, error)
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Charge model selector from mchrg_model
+   integer, intent(in) :: model_id
+
+   !> Atomic electrostatic energies
+   real(wp), allocatable, intent(out) :: energy(:)
+
+   !> Atomic partial charges
+   real(wp), allocatable, intent(out) :: qvec(:)
+
+   !> Gradient of the electrostatic energy
+   real(wp), allocatable, intent(out) :: gradient(:, :)
+
+   !> Strain derivative of the electrostatic energy
+   real(wp), allocatable, intent(out) :: sigma(:, :)
+
+   !> Derivative of the charges w.r.t. atomic positions
+   real(wp), allocatable, intent(out) :: dqdr(:, :, :)
+
+   !> Derivative of the charges w.r.t. lattice strain
+   real(wp), allocatable, intent(out) :: dqdL(:, :, :)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   class(mchrg_model_type), allocatable :: model
+   class(mchrg_solver_type), allocatable :: solver
+   class(mchrg_solver_input), allocatable :: solver_input
+   type(mchrg_cache) :: cache
+   real(wp), allocatable :: trans(:, :)
+
+   call new_test_model(mol, model_id, model, error)
+   if (allocated(error)) return
+
+   allocate(direct_input :: solver_input)
+   call new_mchrg_solver(solver, solver_input, error)
+   if (allocated(error)) return
+
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, &
+      & trans, error)
+   if (allocated(error)) return
+
+   allocate(energy(mol%nat), qvec(mol%nat), gradient(3, mol%nat), sigma(3, 3), &
+      & dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat), source=0.0_wp)
+   call model%update(mol, error, cache, trans, grad=.true.)
+   if (allocated(error)) return
+
+   call model%solve(mol, solver, cache, error, energy=energy, gradient=gradient, &
+      & sigma=sigma, qvec=qvec, dqdr=dqdr, dqdL=dqdL)
+
+end subroutine solve_cell_derivs
 
 
 !> Check linear extensivity of total energy and invariance of atomic energies/charges

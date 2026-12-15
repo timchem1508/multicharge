@@ -80,11 +80,8 @@ module multicharge_model_eeqbc
       !> Calculate the capacitance matrix summed over all images
       procedure :: get_cmat
 
-      !> Calculate constraint matrix derivatives (molecular)
-      procedure :: get_dcmat_0d
-
-      !> Calculate constraint matrix derivatives (periodic)
-      procedure :: get_dcmat_3d
+      !> Calculate the capacitance matrix derivatives summed over all images
+      procedure :: get_dcmat
 
    end type eeqbc_model
 
@@ -294,11 +291,7 @@ subroutine update(self, mol, error, cache, trans, grad)
       if (.not. allocated(cache%dcdL)) then
          allocate(cache%dcdL(3, 3, mol%nat))
       end if
-      if (any(mol%periodic)) then
-         call get_dcmat_3d(self, mol, cache%dtrans, cache%dcdr, cache%dcdL)
-      else
-         call get_dcmat_0d(self, mol, cache%dcdr, cache%dcdL)
-      end if
+      call get_dcmat(self, mol, cache%dtrans, cache%dcdr, cache%dcdL)
    end if
 
 end subroutine update
@@ -370,7 +363,8 @@ subroutine get_xvec_derivs(self, mol, cache, dxdr, dxdL)
    real(wp), intent(out), contiguous :: dxdL(:, :, :)
 
    integer :: iat, izp, jat, jzp
-   real(wp) :: capi, capj, rij(3), vec(3), csum, rvdw, xij
+   logical :: origin_only
+   real(wp) :: capi, capj, rij(3), csum, rvdw, xij
    real(wp) :: dG(3), dS(3, 3)
    real(wp), allocatable :: dtmpdr(:, :, :), dtmpdL(:, :, :)
    real(wp), allocatable :: dxdiag(:, :), dxdL_red(:, :, :)
@@ -400,7 +394,11 @@ subroutine get_xvec_derivs(self, mol, cache, dxdr, dxdL)
 
    allocate(dxdiag(3, mol%nat), dxdL_red(3, 3, mol%nat), source=0.0_wp)
 
-   if (any(mol%periodic)) then
+   ! With the origin as only image the cached capacitance derivatives give the
+   ! pair strain derivatives, and there are no self images
+   origin_only = size(cache%dtrans, 2) == 1
+
+   if (.not. origin_only) then
       ! Capacitance terms for i = j, T != 0
       !$omp parallel do default(none) schedule(runtime) &
       !$omp& shared(mol, self, cache, dtmpdr, dtmpdL, dxdr, dxdL) &
@@ -415,67 +413,43 @@ subroutine get_xvec_derivs(self, mol, cache, dxdr, dxdL)
          dxdL(:, :, iat) = dxdL(:, :, iat) - csum * dtmpdL(:, :, iat)
       end do
       !$omp end parallel do
-
-      ! Off-diagonal pairs (jat < iat) have unique owners; reduce only O(N) terms
-      !$omp parallel do default(none) schedule(guided) &
-      !$omp& shared(mol, self, cache, dxdr) &
-      !$omp& private(iat, izp, jat, jzp, capi, capj, rvdw, rij, dG, dS, xij) &
-      !$omp& reduction(+:dxdiag, dxdL_red)
-      do iat = 1, mol%nat
-         izp = mol%id(iat)
-         capi = self%cap(izp)
-         do jat = 1, iat - 1
-            jzp = mol%id(jat)
-            capj = self%cap(jzp)
-            rvdw = self%rvdw(izp, jzp)
-            xij = cache%xtmp(iat) - cache%xtmp(jat)
-
-            ! Diagonal elements
-            dxdiag(:, iat) = dxdiag(:, iat) + cache%xtmp(jat) * cache%dcdr(:, iat, jat)
-            dxdiag(:, jat) = dxdiag(:, jat) + cache%xtmp(iat) * cache%dcdr(:, jat, iat)
-
-            ! Derivative of capacitance matrix
-            dxdr(:, iat, jat) = dxdr(:, iat, jat) + xij * cache%dcdr(:, iat, jat)
-            dxdr(:, jat, iat) = dxdr(:, jat, iat) - xij * cache%dcdr(:, jat, iat)
-
-            rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-            call get_dcpair_dir(self%kbc, rij, cache%dtrans, rvdw, capi, capj, dG, dS)
-            dxdL_red(:, :, iat) = dxdL_red(:, :, iat) + xij * dS
-            dxdL_red(:, :, jat) = dxdL_red(:, :, jat) - xij * dS
-         end do
-         dxdiag(:, iat) = dxdiag(:, iat) + cache%xtmp(iat) * cache%dcdr(:, iat, iat)
-      end do
-      !$omp end parallel do
-   else
-      ! Off-diagonal pairs (jat < iat) have unique owners; reduce only O(N) terms
-      !$omp parallel do default(none) schedule(guided) &
-      !$omp& shared(mol, cache, dxdr) &
-      !$omp& private(iat, jat, vec, xij) &
-      !$omp& reduction(+:dxdiag, dxdL_red)
-      do iat = 1, mol%nat
-         do jat = 1, iat - 1
-            xij = cache%xtmp(iat) - cache%xtmp(jat)
-
-            ! Diagonal elements
-            dxdiag(:, iat) = dxdiag(:, iat) + cache%xtmp(jat) * cache%dcdr(:, iat, jat)
-            dxdiag(:, jat) = dxdiag(:, jat) + cache%xtmp(iat) * cache%dcdr(:, jat, iat)
-
-            ! Derivative of capacitance matrix
-            dxdr(:, iat, jat) = dxdr(:, iat, jat) + xij * cache%dcdr(:, iat, jat)
-            dxdr(:, jat, iat) = dxdr(:, jat, iat) - xij * cache%dcdr(:, jat, iat)
-
-            vec = mol%xyz(:, iat) - mol%xyz(:, jat)
-            dxdL_red(:, :, iat) = dxdL_red(:, :, iat) &
-               & + cache%xtmp(jat) * outerprod(vec, cache%dcdr(:, iat, jat))
-            dxdL_red(:, :, jat) = dxdL_red(:, :, jat) &
-               & + cache%xtmp(iat) * outerprod(-vec, cache%dcdr(:, jat, iat))
-         end do
-         dxdiag(:, iat) = dxdiag(:, iat) + cache%xtmp(iat) * cache%dcdr(:, iat, iat)
-         dxdL_red(:, :, iat) = dxdL_red(:, :, iat) &
-            & + cache%xtmp(iat) * cache%dcdL(:, :, iat)
-      end do
-      !$omp end parallel do
    end if
+
+   ! Off-diagonal pairs (jat < iat) have unique owners; reduce only O(N) terms
+   !$omp parallel do default(none) schedule(guided) &
+   !$omp& shared(mol, self, cache, dxdr, origin_only) &
+   !$omp& private(iat, izp, jat, jzp, capi, capj, rvdw, rij, dG, dS, xij) &
+   !$omp& reduction(+:dxdiag, dxdL_red)
+   do iat = 1, mol%nat
+      izp = mol%id(iat)
+      capi = self%cap(izp)
+      do jat = 1, iat - 1
+         jzp = mol%id(jat)
+         capj = self%cap(jzp)
+         rvdw = self%rvdw(izp, jzp)
+         xij = cache%xtmp(iat) - cache%xtmp(jat)
+
+         ! Diagonal elements
+         dxdiag(:, iat) = dxdiag(:, iat) + cache%xtmp(jat) * cache%dcdr(:, iat, jat)
+         dxdiag(:, jat) = dxdiag(:, jat) + cache%xtmp(iat) * cache%dcdr(:, jat, iat)
+
+         ! Derivative of capacitance matrix
+         dxdr(:, iat, jat) = dxdr(:, iat, jat) + xij * cache%dcdr(:, iat, jat)
+         dxdr(:, jat, iat) = dxdr(:, jat, iat) - xij * cache%dcdr(:, jat, iat)
+
+         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
+         if (origin_only) then
+            dS(:, :) = outerprod(rij, cache%dcdr(:, iat, jat))
+         else
+            call get_dcpair_dir(self%kbc, rij, cache%dtrans, rvdw, capi, capj, &
+               & dG, dS)
+         end if
+         dxdL_red(:, :, iat) = dxdL_red(:, :, iat) + xij * dS
+         dxdL_red(:, :, jat) = dxdL_red(:, :, jat) - xij * dS
+      end do
+      dxdiag(:, iat) = dxdiag(:, iat) + cache%xtmp(iat) * cache%dcdr(:, iat, iat)
+   end do
+   !$omp end parallel do
 
    !$omp parallel do default(none) schedule(static) &
    !$omp& shared(mol, dxdr, dxdL, dxdiag, dxdL_red) private(iat)
@@ -794,21 +768,15 @@ subroutine get_coulomb_derivs(self, mol, cache, qvec, dadr, dadL)
    !> Derivative of the Coulomb matrix w.r.t. lattice strain
    real(wp), intent(out), contiguous :: dadL(:, :, :)
 
-   if (any(mol%periodic)) then
-      call get_damat_3d(self, mol, cache%dtrans, cache%cn, &
-         & cache%qloc, qvec, cache%dcndr, cache%dcndL, cache%dqlocdr, &
-         & cache%dqlocdL, cache%cmat, cache%dcdr, cache%dcdL, dadr, dadL)
-   else
-      call get_damat_0d(self, mol, cache%cn, &
-         & cache%qloc, qvec, cache%dcndr, cache%dcndL, cache%dqlocdr, &
-         & cache%dqlocdL, cache%cmat, cache%dcdr, cache%dcdL, dadr, dadL)
-   end if
+   call get_damat(self, mol, cache%dtrans, cache%cn, cache%qloc, qvec, &
+      & cache%dcndr, cache%dcndL, cache%dqlocdr, cache%dqlocdL, cache%cmat, &
+      & cache%dcdr, cache%dcdL, dadr, dadL)
 
 end subroutine get_coulomb_derivs
 
 
-!> Coulomb matrix derivatives for a molecular structure
-subroutine get_damat_0d(self, mol, cn, qloc, qvec, dcndr, dcndL, &
+!> Coulomb matrix derivatives summed over all images, molecular and periodic
+subroutine get_damat(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
    & dqlocdr, dqlocdL, cmat, dcdr, dcdL, dadr, dadL)
 
    !> Bond capacitor electronegativity equilibration model
@@ -817,179 +785,7 @@ subroutine get_damat_0d(self, mol, cn, qloc, qvec, dcndr, dcndL, &
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Coordination numbers
-   real(wp), intent(in) :: cn(:)
-
-   !> Local charges
-   real(wp), intent(in) :: qloc(:)
-
-   !> Partial charge vector
-   real(wp), intent(in) :: qvec(:)
-
-   !> Derivative of the coordination numbers w.r.t. atomic positions
-   real(wp), intent(in) :: dcndr(:, :, :)
-
-   !> Derivative of the coordination numbers w.r.t. lattice strain
-   real(wp), intent(in) :: dcndL(:, :, :)
-
-   !> Derivative of the local charges w.r.t. atomic positions
-   real(wp), intent(in) :: dqlocdr(:, :, :)
-
-   !> Derivative of the local charges w.r.t. lattice strain
-   real(wp), intent(in) :: dqlocdL(:, :, :)
-
-   !> Capacitance matrix
-   real(wp), intent(in) :: cmat(:, :)
-
-   !> Derivative of the capacitance matrix w.r.t. atomic positions
-   real(wp), intent(in) :: dcdr(:, :, :)
-
-   !> Derivative of the capacitance matrix w.r.t. lattice strain
-   real(wp), intent(in) :: dcdL(:, :, :)
-
-   !> Derivative of the Coulomb matrix w.r.t. atomic positions
-   real(wp), intent(out) :: dadr(:, :, :)
-
-   !> Derivative of the Coulomb matrix w.r.t. lattice strain
-   real(wp), intent(out) :: dadL(:, :, :)
-
-   integer :: iat, jat, izp, jzp
-   real(wp) :: vec(3), r2, gam, arg, dtmp, norm_cn
-   real(wp) :: radi, radj, dradi, dradj, dG(3), dS(3, 3), dgamdL(3, 3)
-   real(wp), allocatable :: dgamdr(:, :)
-
-   ! Thread-private arrays for reduction
-   real(wp), allocatable :: dadr_local(:, :, :), dadL_local(:, :, :)
-
-   allocate(dgamdr(3, mol%nat))
-
-   dadr(:, :, :) = 0.0_wp
-   dadL(:, :, :) = 0.0_wp
-
-   !$omp parallel default(none) &
-   !$omp& shared(dadr, dadL, mol, self, cn, qloc, qvec) &
-   !$omp& shared(cmat, dcdr, dcdL, dcndr, dcndL, dqlocdr, dqlocdL) &
-   !$omp& private(iat, izp, jat, jzp, gam, vec, r2, dtmp, norm_cn, arg) &
-   !$omp& private(radi, radj, dradi, dradj, dgamdr, dgamdL, dG, dS) &
-   !$omp& private(dadr_local, dadL_local)
-   allocate(dadr_local, source=dadr)
-   allocate(dadL_local, source=dadL)
-   !$omp do schedule(guided)
-   do iat = 1, mol%nat
-      izp = mol%id(iat)
-      ! Effective charge width of i
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      radi = self%rad(izp) * (1.0_wp - self%kcnrad * cn(iat) * norm_cn)
-      dradi = -self%rad(izp) * self%kcnrad * norm_cn
-      do jat = 1, iat - 1
-         jzp = mol%id(jat)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-         r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
-         ! Effective charge width of j
-         norm_cn = 1.0_wp / self%avg_cn(jzp)**self%norm_exp
-         radj = self%rad(jzp) * (1.0_wp - self%kcnrad * cn(jat) * norm_cn)
-         dradj = -self%rad(jzp) * self%kcnrad * norm_cn
-
-         ! Coulomb interaction of Gaussian charges
-         gam = 1.0_wp / sqrt(radi**2 + radj**2)
-         dgamdr(:, :) = -(radi * dradi * dcndr(:, :, iat) &
-            & + radj * dradj * dcndr(:, :, jat)) * gam**3.0_wp
-         dgamdL(:, :) = -(radi * dradi * dcndL(:, :, iat) &
-            & + radj * dradj * dcndL(:, :, jat)) * gam**3.0_wp
-
-         ! Explicit derivative
-         arg = gam * gam * r2
-         dtmp = 2.0_wp * gam * exp(-arg) / (sqrtpi * r2) &
-            & - erf(sqrt(arg)) / (r2 * sqrt(r2))
-         dG(:) = dtmp * vec
-         dS(:, :) = outerprod(vec, dG)
-         dadr_local(:, iat, iat) = -dG * qvec(jat) * cmat(jat, iat) &
-            & + dadr_local(:, iat, iat)
-         dadr_local(:, jat, jat) = +dG * qvec(iat) * cmat(iat, jat) &
-            & + dadr_local(:, jat, jat)
-         dadr_local(:, iat, jat) = -dG * qvec(iat) * cmat(iat, jat) &
-            & + dadr_local(:, iat, jat)
-         dadr_local(:, jat, iat) = +dG * qvec(jat) * cmat(jat, iat) &
-            & + dadr_local(:, jat, iat)
-         dadL_local(:, :, iat) = +dS * qvec(jat) * cmat(jat, iat) + dadL_local(:, :, iat)
-         dadL_local(:, :, jat) = +dS * qvec(iat) * cmat(iat, jat) + dadL_local(:, :, jat)
-
-         ! Effective charge width derivative
-         dtmp = 2.0_wp * exp(-arg) / (sqrtpi)
-         ! The widths depend on CN, so every atom can contribute to this pair
-         dadr_local(:, :, iat) = dadr_local(:, :, iat) &
-            & + dtmp * qvec(jat) * cmat(jat, iat) * dgamdr
-         dadr_local(:, :, jat) = dadr_local(:, :, jat) &
-            & + dtmp * qvec(iat) * cmat(iat, jat) * dgamdr
-         dadL_local(:, :, iat) = +dtmp * qvec(jat) * dgamdL(:, :) * cmat(jat, iat) &
-            & + dadL_local(:, :, iat)
-         dadL_local(:, :, jat) = +dtmp * qvec(iat) * dgamdL(:, :) * cmat(iat, jat) &
-            & + dadL_local(:, :, jat)
-
-         ! Capacitance derivative off-diagonal
-         dtmp = erf(sqrt(r2) * gam) / (sqrt(r2))
-         dadr_local(:, iat, iat) = -dtmp * qvec(jat) * dcdr(:, jat, iat) &
-            & + dadr_local(:, iat, iat)
-         dadr_local(:, jat, jat) = -dtmp * qvec(iat) * dcdr(:, iat, jat) &
-            & + dadr_local(:, jat, jat)
-         dadr_local(:, iat, jat) = +dtmp * qvec(iat) * dcdr(:, iat, jat) &
-            & + dadr_local(:, iat, jat)
-         dadr_local(:, jat, iat) = +dtmp * qvec(jat) * dcdr(:, jat, iat) &
-            & + dadr_local(:, jat, iat)
-         dadL_local(:, :, iat) = -dtmp * qvec(jat) * outerprod(dcdr(:, iat, jat), vec) &
-            & + dadL_local(:, :, iat)
-         dadL_local(:, :, jat) = -dtmp * qvec(iat) * outerprod(dcdr(:, iat, jat), vec) &
-            & + dadL_local(:, :, jat)
-
-         ! Capacitance derivative diagonal
-         dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
-            & * qvec(iat)
-         dadr_local(:, jat, iat) = -dtmp * dcdr(:, jat, iat) + dadr_local(:, jat, iat)
-
-         dtmp = (self%eta(jzp) + self%kqeta(jzp) * qloc(jat) + sqrt2pi / radj) &
-            & * qvec(jat)
-         dadr_local(:, iat, jat) = -dtmp * dcdr(:, iat, jat) + dadr_local(:, iat, jat)
-      end do
-
-      ! Hardness derivative
-      dtmp = self%kqeta(izp) * qvec(iat) * cmat(iat, iat)
-      dadr_local(:, :, iat) = +dtmp * dqlocdr(:, :, iat) + dadr_local(:, :, iat)
-      dadL_local(:, :, iat) = +dtmp * dqlocdL(:, :, iat) + dadL_local(:, :, iat)
-
-      ! Effective charge width derivative
-      dtmp = -sqrt2pi * dradi / (radi**2) * qvec(iat) * cmat(iat, iat)
-      dadr_local(:, :, iat) = +dtmp * dcndr(:, :, iat) + dadr_local(:, :, iat)
-      dadL_local(:, :, iat) = +dtmp * dcndL(:, :, iat) + dadL_local(:, :, iat)
-
-      ! Capacitance derivative
-      dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
-         & * qvec(iat)
-      dadr_local(:, iat, iat) = +dtmp * dcdr(:, iat, iat) + dadr_local(:, iat, iat)
-      dadL_local(:, :, iat) = +dtmp * dcdL(:, :, iat) + dadL_local(:, :, iat)
-
-   end do
-   !$omp end do
-   !$omp critical (get_damat_0d_)
-   dadr(:, :, :) = dadr + dadr_local
-   dadL(:, :, :) = dadL + dadL_local
-   !$omp end critical (get_damat_0d_)
-   deallocate(dadL_local, dadr_local)
-   !$omp end parallel
-
-end subroutine get_damat_0d
-
-
-!> Coulomb matrix derivatives for a periodic structure
-subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
-   & dqlocdr, dqlocdL, cmat, dcdr, dcdL, dadr, dadL)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Lattice translations for the capacitance sums
+   !> Lattice translations of the capacitance sums, the origin for a molecule
    real(wp), intent(in) :: dtrans(:, :)
 
    !> Coordination numbers
@@ -1029,13 +825,17 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
    real(wp), intent(out) :: dadL(:, :, :)
 
    integer :: iat, jat, izp, jzp
-   real(wp) :: rij(3), gam, dtmp, norm_cn, rvdw, dgam
-   real(wp) :: radi, radj, dradi, dradj, dG(3), dS(3, 3)
-   real(wp) :: dgamdL(3, 3), capi, capj
+   logical :: origin_only
+   real(wp) :: rij(3), gam, dtmp, norm_cn, rvdw, dgam, csum
+   real(wp) :: radi, radj, dradi, dradj, capi, capj
+   real(wp) :: dA(3), sA(3, 3), dC(3), sC(3, 3), dgamdL(3, 3)
    real(wp), allocatable :: dgamdr(:, :)
 
    ! Thread-private arrays for reduction
    real(wp), allocatable :: dadr_local(:, :, :), dadL_local(:, :, :)
+
+   ! Self images exist only for periodic structures
+   origin_only = size(dtrans, 2) == 1
 
    allocate(dgamdr(3, mol%nat))
 
@@ -1043,11 +843,11 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
    dadL(:, :, :) = 0.0_wp
 
    !$omp parallel default(none) &
-   !$omp& shared(self, mol, cn, qloc, qvec, dadr, dadL) &
+   !$omp& shared(self, mol, cn, qloc, qvec, dadr, dadL, origin_only) &
    !$omp& shared(cmat, dcdr, dcdL, dcndr, dcndL, dqlocdr, dqlocdL, dtrans) &
-   !$omp& private(iat, izp, jat, jzp, gam, rij, dtmp, norm_cn) &
+   !$omp& private(iat, izp, jat, jzp, gam, rij, dtmp, norm_cn, csum) &
    !$omp& private(rvdw, radi, radj, dradi, dradj, capi, capj, dgamdr, dgamdL) &
-   !$omp& private(dG, dS, dgam, dadr_local, dadL_local)
+   !$omp& private(dA, sA, dC, sC, dgam, dadr_local, dadL_local)
    allocate(dadr_local, source=dadr)
    allocate(dadL_local, source=dadL)
    !$omp do schedule(guided)
@@ -1071,21 +871,21 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
          dgamdr(:, :) = -(radi * dradi * dcndr(:, :, iat) &
-            & + radj * dradj * dcndr(:, :, jat)) * gam**3.0_wp
+            & + radj * dradj * dcndr(:, :, jat)) * gam**3
          dgamdL(:, :) = -(radi * dradi * dcndL(:, :, iat) &
-            & + radj * dradj * dcndL(:, :, jat)) * gam**3.0_wp
+            & + radj * dradj * dcndL(:, :, jat)) * gam**3
 
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_damat_dir(rij, dtrans, capi, capj, rvdw, self%kbc, gam, dG, dS, &
-            & dgam)
+         call get_pair_derivs(rij, dtrans, gam, self%kbc, rvdw, capi, capj, &
+            & csum, dA, sA, dgam, dC, sC)
 
-         ! Explicit derivative
-         dadr_local(:, iat, iat) = -dG * qvec(jat) + dadr_local(:, iat, iat)
-         dadr_local(:, jat, jat) = +dG * qvec(iat) + dadr_local(:, jat, jat)
-         dadr_local(:, iat, jat) = -dG * qvec(iat) + dadr_local(:, iat, jat)
-         dadr_local(:, jat, iat) = +dG * qvec(jat) + dadr_local(:, jat, iat)
-         dadL_local(:, :, jat) = +dS * qvec(iat) + dadL_local(:, :, jat)
-         dadL_local(:, :, iat) = +dS * qvec(jat) + dadL_local(:, :, iat)
+         ! Explicit and capacitance derivative of the off-diagonal element
+         dadr_local(:, iat, iat) = +qvec(jat) * dA + dadr_local(:, iat, iat)
+         dadr_local(:, jat, jat) = -qvec(iat) * dA + dadr_local(:, jat, jat)
+         dadr_local(:, iat, jat) = +qvec(iat) * dA + dadr_local(:, iat, jat)
+         dadr_local(:, jat, iat) = -qvec(jat) * dA + dadr_local(:, jat, iat)
+         dadL_local(:, :, jat) = -qvec(iat) * sA + dadL_local(:, :, jat)
+         dadL_local(:, :, iat) = -qvec(jat) * sA + dadL_local(:, :, iat)
 
          ! CN-dependent widths respond to every atom, including third atoms
          dadr_local(:, :, iat) = dadr_local(:, :, iat) - dgam * qvec(jat) * dgamdr
@@ -1095,44 +895,29 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
          dadL_local(:, :, jat) = -dgam * qvec(iat) * dgamdL(:, :) &
             & + dadL_local(:, :, jat)
 
-         call get_damat_dc_dir(rij, dtrans, capi, capj, rvdw, self%kbc, gam, dG, dS)
-
-         ! Capacitance derivative off-diagonal
-         dadr_local(:, iat, iat) = +qvec(jat) * dG(:) + dadr_local(:, iat, iat)
-         dadr_local(:, jat, jat) = -qvec(iat) * dG(:) + dadr_local(:, jat, jat)
-         dadr_local(:, jat, iat) = -qvec(jat) * dG(:) + dadr_local(:, jat, iat)
-         dadr_local(:, iat, jat) = +qvec(iat) * dG(:) + dadr_local(:, iat, jat)
-         dadL_local(:, :, jat) = -qvec(iat) * dS(:, :) + dadL_local(:, :, jat)
-         dadL_local(:, :, iat) = -qvec(jat) * dS(:, :) + dadL_local(:, :, iat)
-
-         call get_dcpair_dir(self%kbc, rij, dtrans, rvdw, capi, capj, dG, dS)
-
          ! Capacitance derivative diagonal
          dtmp = (self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi) &
             & * qvec(iat)
-         dadr_local(:, jat, iat) = +dtmp * dG(:) + dadr_local(:, jat, iat)
+         dadr_local(:, jat, iat) = +dtmp * dC + dadr_local(:, jat, iat)
          dtmp = (self%eta(jzp) + self%kqeta(jzp) * qloc(jat) + sqrt2pi / radj) &
             & * qvec(jat)
-         dadr_local(:, iat, jat) = -dtmp * dG(:) + dadr_local(:, iat, jat)
+         dadr_local(:, iat, jat) = -dtmp * dC + dadr_local(:, iat, jat)
       end do
 
-      ! Diagonal explicit, charge width, and capacitance derivative terms
-      gam = 1.0_wp / sqrt(2.0_wp * radi**2)
-      dgamdr = -2.0_wp * radi * dradi * gam**3 * dcndr(:, :, iat)
-      dgamdL = -2.0_wp * radi * dradi * gam**3 * dcndL(:, :, iat)
-      rvdw = self%rvdw(izp, izp)
-      call get_damat_dir(zero, dtrans, capi, capi, rvdw, self%kbc, gam, dG, dS, dgam)
+      if (.not. origin_only) then
+         ! Explicit, charge width, and capacitance terms of the self images
+         gam = 1.0_wp / sqrt(2.0_wp * radi**2)
+         dgamdr = -2.0_wp * radi * dradi * gam**3 * dcndr(:, :, iat)
+         dgamdL = -2.0_wp * radi * dradi * gam**3 * dcndL(:, :, iat)
+         rvdw = self%rvdw(izp, izp)
+         call get_pair_derivs(zero, dtrans, gam, self%kbc, rvdw, capi, capi, &
+            & csum, dA, sA, dgam, dC, sC)
+         dadL_local(:, :, iat) = -qvec(iat) * sA + dadL_local(:, :, iat)
 
-      ! Explicit derivative
-      dadL_local(:, :, iat) = +dS * qvec(iat) + dadL_local(:, :, iat)
-
-      ! Self-image distances are fixed, but their width changes with the CN
-      dadr_local(:, :, iat) = dadr_local(:, :, iat) - dgam * qvec(iat) * dgamdr
-      dadL_local(:, :, iat) = dadL_local(:, :, iat) - dgam * qvec(iat) * dgamdL
-
-      ! Capacitance derivative
-      call get_damat_dc_dir(zero, dtrans, capi, capi, rvdw, self%kbc, gam, dG, dS)
-      dadL_local(:, :, iat) = -qvec(iat) * dS + dadL_local(:, :, iat)
+         ! Self-image distances are fixed, but their width changes with the CN
+         dadr_local(:, :, iat) = dadr_local(:, :, iat) - dgam * qvec(iat) * dgamdr
+         dadL_local(:, :, iat) = dadL_local(:, :, iat) - dgam * qvec(iat) * dgamdL
+      end if
 
       ! Hardness derivative
       dtmp = self%kqeta(izp) * qvec(iat) * cmat(iat, iat)
@@ -1152,18 +937,20 @@ subroutine get_damat_3d(self, mol, dtrans, cn, qloc, qvec, dcndr, dcndL, &
 
    end do
    !$omp end do
-   !$omp critical (get_damat_3d_)
+   !$omp critical (get_damat_)
    dadr(:, :, :) = dadr + dadr_local
    dadL(:, :, :) = dadL + dadL_local
-   !$omp end critical (get_damat_3d_)
+   !$omp end critical (get_damat_)
    deallocate(dadL_local, dadr_local)
    !$omp end parallel
 
-end subroutine get_damat_3d
+end subroutine get_damat
 
 
-!> Lattice-summed explicit and width derivatives of a Coulomb matrix element
-subroutine get_damat_dir(rij, trans, capi, capj, rvdw, kbc, gam, dG, dS, dgam)
+!> Lattice-summed derivatives of the capacitance-weighted Coulomb interaction
+!> of an atom pair, all evaluated in one pass over the lattice translations
+pure subroutine get_pair_derivs(rij, trans, gam, kbc, rvdw, capi, capj, csum, &
+   & dA, sA, dgam, dC, sC)
 
    !> Interatomic displacement vector
    real(wp), intent(in) :: rij(3)
@@ -1171,101 +958,83 @@ subroutine get_damat_dir(rij, trans, capi, capj, rvdw, kbc, gam, dG, dS, dgam)
    !> Lattice translation vectors
    real(wp), intent(in) :: trans(:, :)
 
+   !> Effective Gaussian charge width parameter
+   real(wp), intent(in) :: gam
+
+   !> Exponent of error function in bond capacitance
+   real(wp), intent(in) :: kbc
+
+   !> Van-der-Waals radius of the pair
+   real(wp), intent(in) :: rvdw
+
    !> Bond capacitance of atom i
    real(wp), intent(in) :: capi
 
    !> Bond capacitance of atom j
    real(wp), intent(in) :: capj
 
-   !> Van-der-Waals radius of the pair
-   real(wp), intent(in) :: rvdw
+   !> Lattice-summed bond capacitance
+   real(wp), intent(out) :: csum
 
-   !> Exponent of error function in bond capacitance
-   real(wp), intent(in) :: kbc
+   !> Displacement derivative of the summed pair interaction c(r) erf(gam r) / r
+   real(wp), intent(out) :: dA(3)
 
-   !> Effective Gaussian charge width parameter
-   real(wp), intent(in) :: gam
+   !> Strain derivative of the summed pair interaction
+   real(wp), intent(out) :: sA(3, 3)
 
-   !> Position derivative contribution
-   real(wp), intent(out) :: dG(3)
-
-   !> Strain derivative contribution
-   real(wp), intent(out) :: dS(3, 3)
-
-   !> Derivative w.r.t. the Gaussian charge width parameter
+   !> Derivative of the summed pair interaction w.r.t. the charge width
    real(wp), intent(out) :: dgam
 
-   integer :: itr
-   real(wp) :: vec(3), r1, r2, gtmp, gam2, cmat
+   !> Displacement derivative of the summed bond capacitance
+   real(wp), intent(out) :: dC(3)
 
-   dG(:) = 0.0_wp
-   dS(:, :) = 0.0_wp
+   !> Strain derivative of the summed bond capacitance
+   real(wp), intent(out) :: sC(3, 3)
+
+   integer :: itr
+   real(wp) :: vec(3), vv(3, 3), r1, r2, cfac, kfac, arg, cpair, dcpair
+   real(wp) :: gerf, gexp, coul, wa, wc
+
+   cfac = sqrt(capi * capj)
+   kfac = kbc / rvdw
+   csum = 0.0_wp
+   dA(:) = 0.0_wp
+   sA(:, :) = 0.0_wp
    dgam = 0.0_wp
-
-   gam2 = gam * gam
-
-   do itr = 1, size(trans, 2)
-      vec(:) = rij(:) + trans(:, itr)
-      r1 = norm2(vec)
-      if (r1 < eps) cycle
-      r2 = r1 * r1
-      call get_cpair(kbc, cmat, r1, rvdw, capi, capj)
-      gtmp = 2.0_wp * gam * exp(-r2 * gam2) / (sqrtpi * r2) - erf(r1 * gam) / (r2 * r1)
-      dG(:) = dG - cmat * gtmp * vec
-      dS(:, :) = dS - cmat * gtmp * outerprod(vec, vec)
-      dgam = dgam + cmat * 2.0_wp * exp(-gam2 * r2) / sqrtpi
-   end do
-
-end subroutine get_damat_dir
-
-
-!> Lattice-summed capacitance derivatives of a Coulomb matrix element
-subroutine get_damat_dc_dir(rij, trans, capi, capj, rvdw, kbc, gam, dG, dS)
-
-   !> Interatomic displacement vector
-   real(wp), intent(in) :: rij(3)
-
-   !> Lattice translation vectors
-   real(wp), intent(in) :: trans(:, :)
-
-   !> Bond capacitance of atom i
-   real(wp), intent(in) :: capi
-
-   !> Bond capacitance of atom j
-   real(wp), intent(in) :: capj
-
-   !> Van-der-Waals radius of the pair
-   real(wp), intent(in) :: rvdw
-
-   !> Exponent of error function in bond capacitance
-   real(wp), intent(in) :: kbc
-
-   !> Effective Gaussian charge width parameter
-   real(wp), intent(in) :: gam
-
-   !> Position derivative contribution
-   real(wp), intent(out) :: dG(3)
-
-   !> Strain derivative contribution
-   real(wp), intent(out) :: dS(3, 3)
-
-   integer :: itr
-   real(wp) :: vec(3), r1, gtmp(3), stmp(3, 3), tmp
-
-   dG(:) = 0.0_wp
-   dS(:, :) = 0.0_wp
+   dC(:) = 0.0_wp
+   sC(:, :) = 0.0_wp
 
    do itr = 1, size(trans, 2)
-      vec(:) = rij(:) + trans(:, itr)
-      r1 = norm2(vec)
+      vec(:) = rij + trans(:, itr)
+      r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
+      r1 = sqrt(r2)
       if (r1 < eps) cycle
-      call get_dcpair(kbc, vec, rvdw, capi, capj, gtmp, stmp)
-      tmp = erf(gam * r1) / r1
-      dG(:) = dG(:) + tmp * gtmp
-      dS(:, :) = dS(:, :) + tmp * stmp
+
+      ! Bond capacitance and its radial derivative
+      arg = kfac * (r1 - rvdw)
+      cpair = 0.5_wp * cfac * (1.0_wp - erf(arg))
+      dcpair = -cfac * kfac * exp(-arg * arg) / sqrtpi
+
+      ! Coulomb interaction of Gaussian charges and its radial derivative
+      gerf = erf(gam * r1)
+      gexp = exp(-gam * gam * r2)
+      coul = gerf / r1
+
+      ! Radial derivatives divided by the distance
+      wa = cpair * (2.0_wp * gam * gexp / sqrtpi - coul) / r2 &
+         & + coul * dcpair / r1
+      wc = dcpair / r1
+
+      vv(:, :) = outerprod(vec, vec)
+      csum = csum + cpair
+      dA(:) = dA + wa * vec
+      sA(:, :) = sA + wa * vv
+      dgam = dgam + cpair * 2.0_wp * gexp / sqrtpi
+      dC(:) = dC + wc * vec
+      sC(:, :) = sC + wc * vv
    end do
 
-end subroutine get_damat_dc_dir
+end subroutine get_pair_derivs
 
 
 !> Capacitance matrix summed over all images, molecular and periodic structures
@@ -1421,7 +1190,7 @@ pure subroutine get_dcpair(kbc, vec, rvdw, capi, capj, dgpair, dspair)
    dgpair(:) = 0.0_wp
    dspair(:, :) = 0.0_wp
 
-   r1 = norm2(vec)
+   r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
    ! Capacitance of bond between atom i and j
    arg = -(kbc * (r1 - rvdw) / rvdw)**2
    dtmp = -sqrt(capi * capj) * kbc * exp(arg) / (sqrtpi * rvdw)
@@ -1431,8 +1200,8 @@ pure subroutine get_dcpair(kbc, vec, rvdw, capi, capj, dgpair, dspair)
 end subroutine get_dcpair
 
 
-!> Capacitance matrix derivatives for a molecular structure
-subroutine get_dcmat_0d(self, mol, dcdr, dcdL)
+!> Capacitance matrix derivatives summed over all images, molecular and periodic
+subroutine get_dcmat(self, mol, dtrans, dcdr, dcdL)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -1440,62 +1209,7 @@ subroutine get_dcmat_0d(self, mol, dcdr, dcdL)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Derivative of the capacitance matrix w.r.t. atomic positions
-   real(wp), intent(out) :: dcdr(:, :, :)
-
-   !> Derivative of the capacitance matrix w.r.t. lattice strain
-   real(wp), intent(out) :: dcdL(:, :, :)
-
-   integer :: iat, jat, izp, jzp
-   real(wp) :: vec(3), rvdw, dG(3), dS(3, 3), capi, capj
-
-   dcdL(:, :, :) = 0.0_wp
-
-   !$omp parallel default(none) &
-   !$omp& shared(dcdr, dcdL, mol, self) &
-   !$omp& private(iat, izp, jat, jzp, vec, rvdw, dG, dS, capi, capj)
-   !$omp do schedule(guided) reduction(+:dcdL)
-   do iat = 1, mol%nat
-      izp = mol%id(iat)
-      capi = self%cap(izp)
-      do jat = 1, iat - 1
-         jzp = mol%id(jat)
-         capj = self%cap(jzp)
-         rvdw = self%rvdw(izp, jzp)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-
-         call get_dcpair(self%kbc, vec, rvdw, capi, capj, dG, dS)
-
-         ! Off-diagonal elements
-         dcdr(:, iat, jat) = +dG
-         dcdr(:, jat, iat) = -dG
-         dcdL(:, :, iat) = dcdL(:, :, iat) + dS
-         dcdL(:, :, jat) = dcdL(:, :, jat) + dS
-      end do
-   end do
-   !$omp end do
-   ! Diagonal elements as sum over the contiguous antisymmetric column
-   !$omp do schedule(static)
-   do iat = 1, mol%nat
-      dcdr(:, iat, iat) = sum(dcdr(:, :iat - 1, iat), dim=2) &
-         & + sum(dcdr(:, iat + 1:, iat), dim=2)
-   end do
-   !$omp end do
-   !$omp end parallel
-
-end subroutine get_dcmat_0d
-
-
-!> Capacitance matrix derivatives for a periodic structure
-subroutine get_dcmat_3d(self, mol, dtrans, dcdr, dcdL)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Lattice translations for the capacitance sums
+   !> Lattice translations of the capacitance sums, the origin for a molecule
    real(wp), intent(in) :: dtrans(:, :)
 
    !> Derivative of the capacitance matrix w.r.t. atomic positions
@@ -1531,7 +1245,7 @@ subroutine get_dcmat_3d(self, mol, dtrans, dcdr, dcdL)
          dcdL(:, :, iat) = dcdL(:, :, iat) + dS
       end do
 
-      ! Positive diagonal elements from the self images
+      ! Positive diagonal elements from the self images, none for a molecule
       rvdw = self%rvdw(izp, izp)
       call get_dcpair_dir(self%kbc, zero, dtrans, rvdw, capi, capi, dG, dS)
       dcdL(:, :, iat) = dcdL(:, :, iat) + dS
@@ -1546,11 +1260,11 @@ subroutine get_dcmat_3d(self, mol, dtrans, dcdr, dcdL)
    !$omp end do
    !$omp end parallel
 
-end subroutine get_dcmat_3d
+end subroutine get_dcmat
 
 
 !> Bond capacitance derivatives of an atom pair summed over lattice translations
-subroutine get_dcpair_dir(kbc, rij, trans, rvdw, capi, capj, dgpair, dspair)
+pure subroutine get_dcpair_dir(kbc, rij, trans, rvdw, capi, capj, dgpair, dspair)
 
    !> Exponent of error function in bond capacitance
    real(wp), intent(in) :: kbc
@@ -1583,7 +1297,7 @@ subroutine get_dcpair_dir(kbc, rij, trans, rvdw, capi, capj, dgpair, dspair)
    dspair(:, :) = 0.0_wp
    do itr = 1, size(trans, 2)
       vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
+      r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
       if (r1 < eps) cycle
       call get_dcpair(kbc, vec, rvdw, capi, capj, dgtmp, dstmp)
       dgpair(:) = dgpair + dgtmp
