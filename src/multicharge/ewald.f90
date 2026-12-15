@@ -94,7 +94,8 @@ module multicharge_ewald
 contains
 
 
-!> Prepare periodic Ewald geometry, splitting parameter, and converged lattice translations
+!> Prepare Ewald geometry, splitting parameter, and converged translations;
+!> a molecule gets the origin as only direct translation and no reciprocal part
 subroutine get_ewald_setup(mol, gam, ewald, error)
 
    !> Molecular structure data
@@ -110,6 +111,13 @@ subroutine get_ewald_setup(mol, gam, ewald, error)
    type(error_type), allocatable, intent(out) :: error
 
    real(wp) :: rmax
+
+   ! Direct sum over the origin, no splitting parameter or reciprocal vectors
+   if (.not. any(mol%periodic)) then
+      allocate(ewald%dtrans(3, 1), source=0.0_wp)
+      allocate(ewald%rtrans(3, 0))
+      return
+   end if
 
    call get_ewald_geometry(mol%periodic, mol%lattice, ewald%ndim, &
       & ewald%covolume, ewald%axis_vec, error)

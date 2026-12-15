@@ -167,17 +167,14 @@ subroutine update(self, mol, error, cache, trans, grad)
       call self%ncoord%get_coordination_number(mol, trans, cache%cn)
    end if
 
-   if (any(mol%periodic)) then
-      if (.not. all(mol%periodic) .and. abs(mol%charge) > eps) then
-         call fatal_error(error, &
-            & "Charged 1D and 2D periodic systems are not supported by EEQ")
-         return
-      end if
+   ! Molecules get the direct sum over the origin only
+   call get_ewald_setup(mol, get_gam_min(self), cache%ewald, error)
+   if (allocated(error)) return
 
-      call get_ewald_setup(mol, get_gam_min(self), cache%ewald, error)
-      if (allocated(error)) return
-   else
-      cache%ewald = ewald_data()
+   if (any(cache%ewald%ndim == [1, 2]) .and. abs(mol%charge) > eps) then
+      call fatal_error(error, &
+         & "Charged 1D and 2D periodic systems are not supported by EEQ")
+      return
    end if
 
 end subroutine update
@@ -267,11 +264,7 @@ subroutine get_coulomb_matrix(self, mol, cache)
       allocate(cache%amat(mol%nat + 1, mol%nat + 1))
    end if
 
-   if (any(mol%periodic)) then
-      call get_amat_pbc(self, mol, cache%ewald, cache%amat)
-   else
-      call get_amat_0d(self, mol, cache%amat)
-   end if
+   call get_amat(self, mol, cache%ewald, cache%amat)
 
    ! Border the matrix with the total charge constraint
    cache%amat(mol%nat + 1, 1:mol%nat + 1) = 1.0_wp
@@ -279,48 +272,6 @@ subroutine get_coulomb_matrix(self, mol, cache)
    cache%amat(mol%nat + 1, mol%nat + 1) = 0.0_wp
 
 end subroutine get_coulomb_matrix
-
-
-!> Coulomb matrix of Gaussian charges for a molecular structure
-subroutine get_amat_0d(self, mol, amat)
-
-   !> Electronegativity equilibration model
-   class(eeq_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Coulomb matrix, bordered by the charge constraint
-   real(wp), intent(out) :: amat(:, :)
-
-   integer :: iat, jat, izp, jzp, ipair, npair
-   real(wp) :: vec(3), r2, gam, tmp
-
-   ! Every matrix element belongs to one pair; no thread-local matrix is needed.
-   npair = mol%nat*(mol%nat+1)/2
-   !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(amat, mol, self, npair) &
-   !$omp private(iat, jat, izp, jzp, gam, vec, r2, tmp)
-   do ipair = 1, npair
-      iat = int(0.5_wp*(sqrt(8.0_wp*real(ipair, wp)+1.0_wp)-1.0_wp))
-      if (iat*(iat+1)/2 < ipair) iat = iat+1
-      jat = ipair-iat*(iat-1)/2
-      izp = mol%id(iat)
-      if (iat == jat) then
-         tmp = self%eta(izp) + sqrt2pi / self%rad(izp)
-      else
-         jzp = mol%id(jat)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-         r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
-         gam = 1.0_wp / (self%rad(izp)**2 + self%rad(jzp)**2)
-         tmp = erf(sqrt(r2 * gam)) / sqrt(r2)
-      end if
-      amat(jat, iat) = tmp
-      amat(iat, jat) = tmp
-   end do
-   !$omp end parallel do
-
-end subroutine get_amat_0d
 
 
 !> Smallest Gaussian charge exponent of any pair, set by the widest charge
@@ -337,8 +288,9 @@ pure function get_gam_min(self) result(gam)
 end function get_gam_min
 
 
-!> Coulomb matrix of Gaussian charges for a 1D, 2D, or 3D periodic structure (Ewald sum)
-subroutine get_amat_pbc(self, mol, ewald, amat)
+!> Coulomb matrix of Gaussian charges, Ewald sum for 1D, 2D, and 3D periodic
+!> structures and direct sum for molecules
+subroutine get_amat(self, mol, ewald, amat)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -353,11 +305,15 @@ subroutine get_amat_pbc(self, mol, ewald, amat)
    real(wp), intent(out) :: amat(:, :)
 
    integer :: iat, jat, izp, jzp, ipair, npair
-   real(wp) :: rij(3), gam, dtmp, rtmp, rself, tmp
+   logical :: origin_only
+   real(wp) :: rij(3), r1, gam, dtmp, rtmp, rself, tmp
    real(wp), allocatable :: self_diag(:)
    type(ewald_work) :: work
 
    call prepare_amat_rec(ewald, work, rself)
+
+   ! A molecule has the origin as only translation and no splitting parameter
+   origin_only = ewald%ndim == 0
 
    ! Self-interaction depends only on species; precompute once per unique element
    allocate(self_diag(mol%nid))
@@ -371,8 +327,8 @@ subroutine get_amat_pbc(self, mol, ewald, amat)
    ! Every matrix element belongs to one pair; no thread-local matrix is needed.
    npair = mol%nat * (mol%nat + 1) / 2
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(amat, mol, self, ewald, work, self_diag, npair) &
-   !$omp private(iat, jat, izp, jzp, gam, rij, dtmp, rtmp, tmp)
+   !$omp shared(amat, mol, self, ewald, work, self_diag, npair, origin_only) &
+   !$omp private(iat, jat, izp, jzp, gam, rij, r1, dtmp, rtmp, tmp)
    do ipair = 1, npair
       iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
       if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
@@ -385,16 +341,24 @@ subroutine get_amat_pbc(self, mol, ewald, amat)
       else
          gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_amat_dir(rij, gam, ewald%alpha, ewald%dtrans, dtmp)
-         call get_amat_rec(ewald, work, rij, rtmp)
-         tmp = dtmp + rtmp
+         if (origin_only) then
+            ! Single unsplit term, evaluated in place for molecules
+            r1 = sqrt(rij(1)**2 + rij(2)**2 + rij(3)**2)
+            tmp = erf(gam * r1) / r1
+         else
+            call get_amat_dir(rij, gam, ewald%alpha, ewald%dtrans, tmp)
+         end if
+         if (ewald%ndim > 0) then
+            call get_amat_rec(ewald, work, rij, rtmp)
+            tmp = tmp + rtmp
+         end if
       end if
       amat(jat, iat) = tmp
       amat(iat, jat) = tmp
    end do
    !$omp end parallel do
 
-end subroutine get_amat_pbc
+end subroutine get_amat
 
 
 !> Direct-space Ewald contribution to the Coulomb matrix
@@ -422,11 +386,13 @@ pure subroutine get_amat_dir(rij, gam, alp, trans, amat)
 
    do itr = 1, size(trans, 2)
       vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
+      r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
       if (r1 < eps) cycle
 
-      tmp = (erf(gam * r1) - erf(alp * r1)) / r1
-      amat = amat + tmp
+      ! Without splitting parameter (molecules) there is no long-range part
+      tmp = erf(gam * r1)
+      if (alp > 0.0_wp) tmp = tmp - erf(alp * r1)
+      amat = amat + tmp / r1
    end do
 
 end subroutine get_amat_dir
@@ -453,88 +419,14 @@ subroutine get_coulomb_derivs(self, mol, cache, qvec, dadr, dadL)
    !> Derivative of the Coulomb matrix w.r.t. lattice strain
    real(wp), intent(out), contiguous :: dadL(:, :, :)
 
-   if (any(mol%periodic)) then
-      call get_damat_pbc(self, mol, cache%ewald, qvec, dadr, dadL)
-   else
-      call get_damat_0d(self, mol, qvec, dadr, dadL)
-   end if
+   call get_damat(self, mol, cache%ewald, qvec, dadr, dadL)
 
 end subroutine get_coulomb_derivs
 
 
-!> Coulomb matrix derivatives for a molecular structure
-subroutine get_damat_0d(self, mol, qvec, dadr, dadL)
-
-   !> Electronegativity equilibration model
-   class(eeq_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Partial charge vector
-   real(wp), intent(in) :: qvec(:)
-
-   !> Derivative of the Coulomb matrix w.r.t. atomic positions
-   real(wp), intent(out) :: dadr(:, :, :)
-
-   !> Derivative of the Coulomb matrix w.r.t. lattice strain
-   real(wp), intent(out) :: dadL(:, :, :)
-
-   integer :: iat, jat, izp, jzp, ipair, npair
-   real(wp) :: vec(3), r2, gam, arg, dtmp, dG(3), dS(3, 3)
-   real(wp), allocatable :: dadL_local(:, :, :)
-
-   dadL(:, :, :) = 0.0_wp
-   npair = mol%nat*(mol%nat+1)/2
-   ! Pair blocks have unique owners; atom-wise sums go to thread-local buffers
-   !$omp parallel default(none) shared(dadr, dadL, mol, self, qvec, npair) &
-   !$omp private(iat, jat, izp, jzp, ipair, gam, r2, vec, dG, dS, dtmp, arg) &
-   !$omp private(dadL_local)
-   allocate(dadL_local(3, 3, mol%nat), source=0.0_wp)
-   !$omp do schedule(static)
-   do iat = 1, size(dadr, 3)
-      dadr(:, :, iat) = 0.0_wp
-   end do
-   !$omp end do
-   !$omp do schedule(runtime)
-   do ipair = 1, npair
-      iat = int(0.5_wp*(sqrt(8.0_wp*real(ipair, wp)+1.0_wp)-1.0_wp))
-      if (iat*(iat+1)/2 < ipair) iat = iat+1
-      jat = ipair-iat*(iat-1)/2
-      if (iat == jat) cycle
-      izp = mol%id(iat)
-      jzp = mol%id(jat)
-      vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-      r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
-      gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
-      arg = gam * gam * r2
-      dtmp = 2.0_wp * gam * exp(-arg) / (sqrtpi * r2) &
-         & - erf(sqrt(arg)) / (r2 * sqrt(r2))
-      dG = dtmp * vec
-      dS = outerprod(vec, dG)
-      dadr(:, iat, jat) = -dG * qvec(iat)
-      dadr(:, jat, iat) = +dG * qvec(jat)
-      dadL_local(:, :, jat) = dadL_local(:, :, jat) + dS * qvec(iat)
-      dadL_local(:, :, iat) = dadL_local(:, :, iat) + dS * qvec(jat)
-   end do
-   !$omp end do
-   ! On-site derivatives are the negative sum over the off-site ones
-   !$omp do schedule(static)
-   do iat = 1, mol%nat
-      dadr(:, iat, iat) = -sum(dadr(:, :, iat), dim=2)
-   end do
-   !$omp end do nowait
-   !$omp critical (eeq_get_damat_0d_)
-   dadL(:, :, :mol%nat) = dadL(:, :, :mol%nat) + dadL_local
-   !$omp end critical (eeq_get_damat_0d_)
-   deallocate(dadL_local)
-   !$omp end parallel
-
-end subroutine get_damat_0d
-
-
-!> Coulomb matrix derivatives for a 1D, 2D, or 3D periodic structure (Ewald sum)
-subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
+!> Coulomb matrix derivatives, Ewald sum for 1D, 2D, and 3D periodic structures
+!> and direct sum for molecules
+subroutine get_damat(self, mol, ewald, qvec, dadr, dadL)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -555,12 +447,16 @@ subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
    real(wp), intent(out) :: dadL(:, :, :)
 
    integer :: iat, jat, izp, jzp, ipair, npair
-   real(wp) :: gam, rij(3), ds_self(3, 3)
+   logical :: origin_only
+   real(wp) :: gam, rij(3), ds_self(3, 3), r2, arg, dtmp
    real(wp) :: dg(3), ds(3, 3), dgd(3), dsd(3, 3), dgr(3), dsr(3, 3)
    real(wp), allocatable :: self_strain(:, :, :), dadL_local(:, :, :)
    type(ewald_work) :: work
 
    call prepare_damat_rec(ewald, work, ds_self)
+
+   ! A molecule has the origin as only translation and no splitting parameter
+   origin_only = ewald%ndim == 0
 
    ! Self-image strain depends only on species; precompute once per unique element
    allocate(self_strain(3, 3, mol%nid))
@@ -575,7 +471,8 @@ subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
    ! Pair blocks have unique owners; atom-wise sums go to thread-local buffers
    !$omp parallel default(none) &
    !$omp shared(dadr, dadL, mol, self, ewald, work, self_strain, qvec, npair) &
-   !$omp private(iat, jat, izp, jzp, ipair, gam, rij, &
+   !$omp shared(origin_only) &
+   !$omp private(iat, jat, izp, jzp, ipair, gam, rij, r2, arg, dtmp, &
    !$omp& dg, ds, dgd, dsd, dgr, dsr) &
    !$omp private(dadL_local)
    allocate(dadL_local(3, 3, mol%nat), source=0.0_wp)
@@ -597,10 +494,22 @@ subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
       else
          gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_damat_dir(rij, gam, ewald%alpha, ewald%dtrans, dgd, dsd)
-         call get_damat_rec(ewald, work, rij, dgr, dsr)
-         dg = dgd + dgr
-         ds = dsd + dsr
+         if (origin_only) then
+            ! Single unsplit term, evaluated in place for molecules
+            r2 = rij(1)**2 + rij(2)**2 + rij(3)**2
+            arg = gam * gam * r2
+            dtmp = 2.0_wp * gam * exp(-arg) / (sqrtpi * r2) &
+               & - erf(sqrt(arg)) / (r2 * sqrt(r2))
+            dg = dtmp * rij
+            ds = outerprod(rij, dg)
+         else
+            call get_damat_dir(rij, gam, ewald%alpha, ewald%dtrans, dg, ds)
+         end if
+         if (ewald%ndim > 0) then
+            call get_damat_rec(ewald, work, rij, dgr, dsr)
+            dg = dg + dgr
+            ds = ds + dsr
+         end if
          dadr(:, iat, jat) = -dg * qvec(iat)
          dadr(:, jat, iat) = +dg * qvec(jat)
          dadL_local(:, :, jat) = dadL_local(:, :, jat) + ds * qvec(iat)
@@ -614,13 +523,13 @@ subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
       dadr(:, iat, iat) = -sum(dadr(:, :, iat), dim=2)
    end do
    !$omp end do nowait
-   !$omp critical (eeq_get_damat_pbc_)
+   !$omp critical (eeq_get_damat_)
    dadL(:, :, :mol%nat) = dadL(:, :, :mol%nat) + dadL_local
-   !$omp end critical (eeq_get_damat_pbc_)
+   !$omp end critical (eeq_get_damat_)
    deallocate(dadL_local)
    !$omp end parallel
 
-end subroutine get_damat_pbc
+end subroutine get_damat
 
 
 !> Direct-space Ewald derivatives of the Coulomb matrix
@@ -645,7 +554,7 @@ pure subroutine get_damat_dir(rij, gam, alp, trans, dg, ds)
    real(wp), intent(out) :: ds(3, 3)
 
    integer :: itr
-   real(wp) :: vec(3), r1, r2, inv_r, inv_r2, gtmp, atmp, dtmp
+   real(wp) :: vec(3), r1, r2, inv_r, inv_r2, dtmp
    real(wp) :: gam2, alp2, fac_g, fac_a
 
    dg(:) = 0.0_wp
@@ -658,15 +567,18 @@ pure subroutine get_damat_dir(rij, gam, alp, trans, dg, ds)
 
    do itr = 1, size(trans, 2)
       vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
+      r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
       if (r1 < eps) cycle
 
       r2 = r1 * r1
       inv_r = 1.0_wp / r1
       inv_r2 = inv_r * inv_r
-      gtmp = fac_g * exp(-r2 * gam2) - erf(r1 * gam) * inv_r
-      atmp = erf(r1 * alp) * inv_r - fac_a * exp(-r2 * alp2)
-      dtmp = (gtmp + atmp) * inv_r2
+      dtmp = fac_g * exp(-r2 * gam2) - erf(r1 * gam) * inv_r
+      ! Without splitting parameter (molecules) there is no long-range part
+      if (alp > 0.0_wp) then
+         dtmp = dtmp + erf(r1 * alp) * inv_r - fac_a * exp(-r2 * alp2)
+      end if
+      dtmp = dtmp * inv_r2
       dg(:) = dg + dtmp * vec
       ds(:, :) = ds + dtmp * outerprod(vec, vec)
    end do
@@ -722,12 +634,8 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
 
    ! Coulomb contribution, diagonal blocks are accumulated separately
    allocate(diagonal(3, 3, nat), source=0.0_wp)
-   if (any(mol%periodic)) then
-      call add_coulomb_hessian_pbc(self, mol, cache%ewald, cache%vrhs, &
-         & adj, hessian, diagonal)
-   else
-      call add_coulomb_hessian_0d(self, mol, cache%vrhs, adj, hessian, diagonal)
-   end if
+   call add_coulomb_hessian(self, mol, cache%ewald, cache%vrhs, adj, hessian, &
+      & diagonal)
 
    !$omp parallel do default(none) schedule(static) &
    !$omp shared(nat, hessian, diagonal) private(ii)
@@ -741,58 +649,9 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
 end subroutine add_model_hessian
 
 
-!> Coulomb Hessian blocks for a molecular structure
-subroutine add_coulomb_hessian_0d(self, mol, qvec, adj, hessian, diagonal)
-
-   !> Electronegativity equilibration model
-   class(eeq_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Partial charge vector
-   real(wp), intent(in) :: qvec(:)
-
-   !> Adjoint vector
-   real(wp), intent(in) :: adj(:)
-
-   !> Off-diagonal Cartesian Hessian blocks
-   real(wp), intent(inout) :: hessian(:, :)
-
-   !> Diagonal Cartesian Hessian blocks
-   real(wp), intent(inout) :: diagonal(:, :, :)
-
-   integer :: iat, jat, izp, jzp, ipair, npair
-   real(wp) :: vec(3), r, gam, val, dr, drr, weight
-
-   ! Pairs own their off-diagonal blocks, so only the diagonal is reduced
-   npair = mol%nat * (mol%nat + 1) / 2
-   !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(self, mol, qvec, adj, hessian, npair) &
-   !$omp private(iat, jat, izp, jzp, vec, r, gam, val, dr, drr, weight) &
-   !$omp reduction(+:diagonal)
-   do ipair = 1, npair
-      iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
-      if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
-      jat = ipair - iat * (iat - 1) / 2
-      if (iat == jat) cycle
-      izp = mol%id(iat)
-      jzp = mol%id(jat)
-      vec = mol%xyz(:, iat) - mol%xyz(:, jat)
-      r = norm2(vec)
-      gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
-      call coulomb_kernel(r, gam, val, dr, drr)
-      weight = -(adj(iat) * qvec(jat) + adj(jat) * qvec(iat))
-      call add_pair_hessian(iat, jat, vec, weight * dr, weight * drr, hessian, &
-         & diagonal)
-   end do
-   !$omp end parallel do
-
-end subroutine add_coulomb_hessian_0d
-
-
-!> Coulomb Hessian blocks for a 1D, 2D, or 3D periodic structure (Ewald sum)
-subroutine add_coulomb_hessian_pbc(self, mol, ewald, qvec, adj, hessian, &
+!> Coulomb Hessian blocks, Ewald sum for 1D, 2D, and 3D periodic structures
+!> and direct sum for molecules
+subroutine add_coulomb_hessian(self, mol, ewald, qvec, adj, hessian, &
    & diagonal)
 
    !> Electronegativity equilibration model
@@ -840,12 +699,15 @@ subroutine add_coulomb_hessian_pbc(self, mol, ewald, qvec, adj, hessian, &
       weight = -(adj(iat) * qvec(jat) + adj(jat) * qvec(iat))
       rij = mol%xyz(:, jat) - mol%xyz(:, iat)
       call get_hess_dir(rij, gam, ewald%alpha, ewald%dtrans, dbox)
-      call get_hess_rec(ewald, work, rij, rbox)
-      call add_pair_block(iat, jat, weight * (dbox + rbox), hessian, diagonal)
+      if (ewald%ndim > 0) then
+         call get_hess_rec(ewald, work, rij, rbox)
+         dbox = dbox + rbox
+      end if
+      call add_pair_block(iat, jat, weight * dbox, hessian, diagonal)
    end do
    !$omp end parallel do
 
-end subroutine add_coulomb_hessian_pbc
+end subroutine add_coulomb_hessian
 
 
 !> Direct-space Ewald pair Hessian block
@@ -873,12 +735,17 @@ pure subroutine get_hess_dir(rij, gam, alp, trans, dbox)
 
    do itr = 1, size(trans, 2)
       vec = rij + trans(:, itr)
-      r1 = norm2(vec)
+      r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
       if (r1 < eps) cycle
 
       call coulomb_kernel(r1, gam, val, dr_g, drr_g)
-      call coulomb_kernel(r1, alp, val, dr_a, drr_a)
-      dbox = dbox + radial_hessian(vec, dr_g - dr_a, drr_g - drr_a)
+      ! Without splitting parameter (molecules) there is no long-range part
+      if (alp > 0.0_wp) then
+         call coulomb_kernel(r1, alp, val, dr_a, drr_a)
+         dr_g = dr_g - dr_a
+         drr_g = drr_g - drr_a
+      end if
+      dbox = dbox + radial_hessian(vec, dr_g, drr_g)
    end do
 
 end subroutine get_hess_dir
