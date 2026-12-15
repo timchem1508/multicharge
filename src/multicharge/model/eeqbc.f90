@@ -77,11 +77,8 @@ module multicharge_model_eeqbc
       !> Add the explicit Hessian at fixed lattice
       procedure :: add_model_hessian
 
-      !> Calculate constraint matrix (molecular)
-      procedure :: get_cmat_0d
-
-      !> Calculate full constraint matrix (periodic)
-      procedure :: get_cmat_3d
+      !> Calculate the capacitance matrix summed over all images
+      procedure :: get_cmat
 
       !> Calculate constraint matrix derivatives (molecular)
       procedure :: get_dcmat_0d
@@ -274,40 +271,32 @@ subroutine update(self, mol, error, cache, trans, grad)
       allocate(cache%cmat(mol%nat, mol%nat))
    end if
 
-   if (any(mol%periodic)) then
-      ! Bond capacitances decay as erfc beyond the largest vdW distance;
-      ! translations cover every pair image within this cutoff
-      call get_pair_extent(mol, rmax, error)
-      if (allocated(error)) return
-      rcut = maxval(self%rvdw) * (1.0_wp + cap_cutoff / self%kbc)
-      call get_cutoff_trans(mol%periodic, mol%lattice, rcut + rmax, cache%dtrans, error)
-      if (allocated(error)) return
+   ! Bond capacitances decay as erfc beyond the largest vdW distance;
+   ! translations cover every pair image within this cutoff, a molecule
+   ! keeps only the origin
+   call get_pair_extent(mol, rmax, error)
+   if (allocated(error)) return
 
-      ! Get full cmat lattice sum (for get_xvec and xvec_derivs)
-      call get_cmat_3d(self, mol, cache%dtrans, cache%cmat)
-      if (grad) then
-         ! Leave dcdr uninitialized for first-touch locality
-         if (.not. allocated(cache%dcdr)) then
-            allocate(cache%dcdr(3, mol%nat, mol%nat))
-         end if
-         if (.not. allocated(cache%dcdL)) then
-            allocate(cache%dcdL(3, 3, mol%nat))
-         end if
-         call get_dcmat_3d(self, mol, cache%dtrans, cache%dcdr, cache%dcdL)
+   rcut = maxval(self%rvdw) * (1.0_wp + cap_cutoff / self%kbc)
+   call get_cutoff_trans(mol%periodic, mol%lattice, rcut + rmax, cache%dtrans, &
+      & error)
+   if (allocated(error)) return
+
+   ! Capacitance matrix summed over all images (for get_xvec and xvec_derivs)
+   call get_cmat(self, mol, cache%dtrans, cache%cmat)
+
+   ! Capacitance matrix gradients
+   if (grad) then
+      ! Leave dcdr uninitialized for first-touch locality
+      if (.not. allocated(cache%dcdr)) then
+         allocate(cache%dcdr(3, mol%nat, mol%nat))
       end if
-   else
-      cache%dtrans = trans
-      call get_cmat_0d(self, mol, cache%cmat)
-
-      ! Capacitance matrix gradients
-      if (grad) then
-         ! Leave dcdr uninitialized for first-touch locality
-         if (.not. allocated(cache%dcdr)) then
-            allocate(cache%dcdr(3, mol%nat, mol%nat))
-         end if
-         if (.not. allocated(cache%dcdL)) then
-            allocate(cache%dcdL(3, 3, mol%nat))
-         end if
+      if (.not. allocated(cache%dcdL)) then
+         allocate(cache%dcdL(3, 3, mol%nat))
+      end if
+      if (any(mol%periodic)) then
+         call get_dcmat_3d(self, mol, cache%dtrans, cache%dcdr, cache%dcdL)
+      else
          call get_dcmat_0d(self, mol, cache%dcdr, cache%dcdL)
       end if
    end if
@@ -346,20 +335,18 @@ subroutine get_xvec(self, mol, cache, xvec)
    call gemv(cache%cmat, cache%xtmp, xvec(:mol%nat))
    xvec(mol%nat + 1) = mol%charge
 
-   if (any(mol%periodic)) then
-      !$omp parallel do default(none) schedule(runtime) &
-      !$omp& shared(mol, self, cache, xvec) &
-      !$omp& private(iat, izp, capi, rvdw, ctmp)
-      do iat = 1, mol%nat
-         izp = mol%id(iat)
-         capi = self%cap(izp)
-         ! Eliminate self-interaction (quasi off-diagonal)
-         rvdw = self%rvdw(izp, izp)
-         call get_cpair_dir(self%kbc, zero, cache%dtrans, rvdw, capi, capi, ctmp)
-         xvec(iat) = xvec(iat) - ctmp * cache%xtmp(iat)
-      end do
-      !$omp end parallel do
-   end if
+   ! Remove the self-interaction with the periodic images (none for a molecule)
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp& shared(mol, self, cache, xvec) &
+   !$omp& private(iat, izp, capi, rvdw, ctmp)
+   do iat = 1, mol%nat
+      izp = mol%id(iat)
+      capi = self%cap(izp)
+      rvdw = self%rvdw(izp, izp)
+      call get_cpair_dir(self%kbc, zero, cache%dtrans, rvdw, capi, capi, ctmp)
+      xvec(iat) = xvec(iat) - ctmp * cache%xtmp(iat)
+   end do
+   !$omp end parallel do
 
 end subroutine get_xvec
 
@@ -653,12 +640,8 @@ subroutine get_coulomb_matrix(self, mol, cache)
       allocate(cache%amat(mol%nat + 1, mol%nat + 1))
    end if
 
-   if (any(mol%periodic)) then
-      call get_amat_3d(self, mol, cache%dtrans, cache%cn, cache%qloc, &
-         & cache%cmat, cache%amat)
-   else
-      call get_amat_0d(self, mol, cache%cn, cache%qloc, cache%cmat, cache%amat)
-   end if
+   call get_amat(self, mol, cache%dtrans, cache%cn, cache%qloc, cache%cmat, &
+      & cache%amat)
 
    ! Border the matrix with the total charge constraint
    cache%amat(mol%nat + 1, 1:mol%nat + 1) = 1.0_wp
@@ -668,8 +651,8 @@ subroutine get_coulomb_matrix(self, mol, cache)
 end subroutine get_coulomb_matrix
 
 
-!> Coulomb matrix of Gaussian charges for a molecular structure
-subroutine get_amat_0d(self, mol, cn, qloc, cmat, amat)
+!> Coulomb matrix of capacitance-weighted Gaussian charges over all images
+subroutine get_amat(self, mol, dtrans, cn, qloc, cmat, amat)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -677,61 +660,7 @@ subroutine get_amat_0d(self, mol, cn, qloc, cmat, amat)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Coordination numbers
-   real(wp), intent(in) :: cn(:)
-
-   !> Local charges
-   real(wp), intent(in) :: qloc(:)
-
-   !> Capacitance matrix
-   real(wp), intent(in) :: cmat(:, :)
-
-   !> Coulomb matrix
-   real(wp), intent(out) :: amat(:, :)
-
-   integer :: iat, jat, izp, jzp
-   real(wp) :: vec(3), r2, gam2, tmp, norm_cn, radi, radj
-
-   !$omp parallel do default(none) schedule(guided) &
-   !$omp& shared(amat, mol, self, cn, qloc, cmat) &
-   !$omp& private(iat, izp, jat, jzp, gam2, vec, r2, tmp, norm_cn, radi, radj)
-   do iat = 1, mol%nat
-      izp = mol%id(iat)
-      ! Effective charge width of i
-      norm_cn = 1.0_wp / self%avg_cn(izp)**self%norm_exp
-      radi = self%rad(izp) * (1.0_wp - self%kcnrad * cn(iat) * norm_cn)
-      do jat = 1, iat - 1
-         jzp = mol%id(jat)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-         r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
-         ! Effective charge width of j
-         norm_cn = cn(jat) / self%avg_cn(jzp)**self%norm_exp
-         radj = self%rad(jzp) * (1.0_wp - self%kcnrad * norm_cn)
-         ! Coulomb interaction of Gaussian charges
-         gam2 = 1.0_wp / (radi**2 + radj**2)
-         tmp = erf(sqrt(r2 * gam2)) / sqrt(r2) * cmat(jat, iat)
-         amat(jat, iat) = tmp
-         amat(iat, jat) = tmp
-      end do
-      ! Effective hardness
-      tmp = self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi
-      amat(iat, iat) = tmp * cmat(iat, iat) + 1.0_wp
-   end do
-   !$omp end parallel do
-
-end subroutine get_amat_0d
-
-
-!> Coulomb matrix of Gaussian charges for a periodic structure
-subroutine get_amat_3d(self, mol, dtrans, cn, qloc, cmat, amat)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Lattice translations for the capacitance sums
+   !> Lattice translations of the capacitance sums, the origin for a molecule
    real(wp), intent(in) :: dtrans(:, :)
 
    !> Coordination numbers
@@ -747,12 +676,17 @@ subroutine get_amat_3d(self, mol, dtrans, cn, qloc, cmat, amat)
    real(wp), intent(out) :: amat(:, :)
 
    integer :: iat, jat, izp, jzp
-   real(wp) :: rij(3), gam, dtmp, tmp, capi, capj, radi, radj, norm_cn
+   logical :: origin_only
+   real(wp) :: rij(3), r1, gam, dtmp, tmp, capi, capj, radi, radj, norm_cn
    real(wp) :: rvdw
 
+   ! With the origin as only image the capacitance matrix holds the negative
+   ! pair capacitance, which saves recomputing it for every pair
+   origin_only = size(dtrans, 2) == 1
+
    !$omp parallel do default(none) schedule(guided) &
-   !$omp& shared(amat, cmat, mol, cn, qloc, self, dtrans) &
-   !$omp& private(iat, izp, jat, jzp, gam, rij, dtmp, tmp, norm_cn) &
+   !$omp& shared(amat, cmat, mol, cn, qloc, self, dtrans, origin_only) &
+   !$omp& private(iat, izp, jat, jzp, gam, rij, r1, dtmp, tmp, norm_cn) &
    !$omp& private(radi, radj, capi, capj, rvdw)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -771,15 +705,20 @@ subroutine get_amat_3d(self, mol, dtrans, cn, qloc, cmat, amat)
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_amat_dir_3d(rij, gam, dtrans, self%kbc, rvdw, capi, capj, tmp)
+         if (origin_only) then
+            r1 = sqrt(rij(1)**2 + rij(2)**2 + rij(3)**2)
+            tmp = erf(gam * r1) / r1 * cmat(jat, iat)
+         else
+            call get_amat_dir(rij, gam, dtrans, self%kbc, rvdw, capi, capj, tmp)
+         end if
          amat(jat, iat) = tmp
          amat(iat, jat) = tmp
       end do
 
-      ! Diagonal Coulomb interaction terms
+      ! Diagonal Coulomb interaction terms with the periodic images
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      call get_amat_dir_3d(zero, gam, dtrans, self%kbc, rvdw, capi, capi, tmp)
+      call get_amat_dir(zero, gam, dtrans, self%kbc, rvdw, capi, capi, tmp)
 
       ! Effective hardness
       dtmp = self%eta(izp) + self%kqeta(izp) * qloc(iat) + sqrt2pi / radi
@@ -787,11 +726,11 @@ subroutine get_amat_3d(self, mol, dtrans, cn, qloc, cmat, amat)
    end do
    !$omp end parallel do
 
-end subroutine get_amat_3d
+end subroutine get_amat
 
 
 !> Lattice-summed Coulomb matrix element of a capacitance-weighted pair
-subroutine get_amat_dir_3d(rij, gam, trans, kbc, rvdw, capi, capj, amat)
+pure subroutine get_amat_dir(rij, gam, trans, kbc, rvdw, capi, capj, amat)
 
    !> Interatomic displacement vector
    real(wp), intent(in) :: rij(3)
@@ -824,14 +763,14 @@ subroutine get_amat_dir_3d(rij, gam, trans, kbc, rvdw, capi, capj, amat)
 
    do itr = 1, size(trans, 2)
       vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
+      r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
       if (r1 < eps) cycle
       call get_cpair(kbc, ctmp, r1, rvdw, capi, capj)
       tmp = -ctmp * erf(gam * r1) / r1
       amat = amat + tmp
    end do
 
-end subroutine get_amat_dir_3d
+end subroutine get_amat_dir
 
 
 !> Evaluate the derivatives of the Coulomb matrix contracted with a charge vector
@@ -1329,8 +1268,8 @@ subroutine get_damat_dc_dir(rij, trans, capi, capj, rvdw, kbc, gam, dG, dS)
 end subroutine get_damat_dc_dir
 
 
-!> Capacitance matrix for a molecular structure
-subroutine get_cmat_0d(self, mol, cmat)
+!> Capacitance matrix summed over all images, molecular and periodic structures
+subroutine get_cmat(self, mol, dtrans, cmat)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -1338,55 +1277,7 @@ subroutine get_cmat_0d(self, mol, cmat)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Capacitance matrix
-   real(wp), intent(out) :: cmat(:, :)
-
-   integer :: iat, jat, izp, jzp
-   real(wp) :: vec(3), rvdw, tmp, capi, capj, r1
-
-   !$omp parallel default(none) &
-   !$omp& shared(cmat, mol, self) &
-   !$omp& private(iat, izp, jat, jzp, vec, r1, rvdw, tmp, capi, capj)
-   !$omp do schedule(guided)
-   do iat = 1, mol%nat
-      izp = mol%id(iat)
-      capi = self%cap(izp)
-      do jat = 1, iat - 1
-         jzp = mol%id(jat)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-         r1 = norm2(vec)
-         rvdw = self%rvdw(izp, jzp)
-         capj = self%cap(jzp)
-
-         call get_cpair(self%kbc, tmp, r1, rvdw, capi, capj)
-
-         ! Off-diagonal elements
-         cmat(jat, iat) = -tmp
-         cmat(iat, jat) = -tmp
-      end do
-   end do
-   !$omp end do
-   ! Diagonal elements as negative sum over the contiguous off-diagonal column
-   !$omp do schedule(static)
-   do iat = 1, mol%nat
-      cmat(iat, iat) = -sum(cmat(:iat - 1, iat)) - sum(cmat(iat + 1:, iat))
-   end do
-   !$omp end do
-   !$omp end parallel
-
-end subroutine get_cmat_0d
-
-
-!> Capacitance matrix summed over all images for a periodic structure
-subroutine get_cmat_3d(self, mol, dtrans, cmat)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Lattice translations for the capacitance sums
+   !> Lattice translations of the capacitance sums, the origin for a molecule
    real(wp), intent(in) :: dtrans(:, :)
 
    !> Capacitance matrix
@@ -1414,7 +1305,7 @@ subroutine get_cmat_3d(self, mol, dtrans, cmat)
          cmat(iat, jat) = -csum
       end do
 
-      ! Diagonal capacitance (interaction with images)
+      ! Diagonal capacitance (interaction with images, none for a molecule)
       rvdw = self%rvdw(izp, izp)
       call get_cpair_dir(self%kbc, zero, dtrans, rvdw, capi, capi, csum)
       cmat(iat, iat) = csum
@@ -1429,7 +1320,7 @@ subroutine get_cmat_3d(self, mol, dtrans, cmat)
    !$omp end do
    !$omp end parallel
 
-end subroutine get_cmat_3d
+end subroutine get_cmat
 
 
 !> Bond capacitance of an atom pair at a given distance
@@ -1463,7 +1354,7 @@ end subroutine get_cpair
 
 
 !> Bond capacitance of an atom pair summed over lattice translations
-subroutine get_cpair_dir(kbc, rij, trans, rvdw, capi, capj, cpair)
+pure subroutine get_cpair_dir(kbc, rij, trans, rvdw, capi, capj, cpair)
 
    !> Exponent of error function in bond capacitance
    real(wp), intent(in) :: kbc
@@ -1492,7 +1383,7 @@ subroutine get_cpair_dir(kbc, rij, trans, rvdw, capi, capj, cpair)
    cpair = 0.0_wp
    do itr = 1, size(trans, 2)
       vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
+      r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
       if (r1 < eps) cycle
       call get_cpair(kbc, tmp, r1, rvdw, capi, capj)
       cpair = cpair + tmp

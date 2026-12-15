@@ -48,6 +48,10 @@ subroutine get_pair_extent(mol, rmax, error)
    real(wp) :: lat(3, 3), ginv(3, 3), proj(3, 3), vec(3), rmax2
 
    rmax = 0.0_wp
+
+   ! No periodic subspace, nothing to project onto
+   if (.not. any(mol%periodic)) return
+
    call get_inverse_metric(mol%periodic, mol%lattice, lat, ginv, error)
    if (allocated(error)) return
 
