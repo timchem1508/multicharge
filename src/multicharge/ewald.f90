@@ -38,17 +38,17 @@ module multicharge_ewald
    use multicharge_ewald_cutoff, only : get_alpha, get_ewald_geometry, &
       & get_ewald_trans
    use multicharge_ewald_pbc1d, only : get_amat_rec_1d, get_damat_rec_1d, &
-      & get_hess_rec_1d
+      & get_hess_rec_1d, get_strain_hess_rec_1d
    use multicharge_ewald_pbc2d, only : get_amat_rec_2d, get_damat_rec_2d, &
-      & get_hess_rec_2d
+      & get_hess_rec_2d, get_strain_hess_rec_2d
    use multicharge_ewald_pbc3d, only : get_rec_weights, get_amat_rec_3d, &
-      & get_damat_rec_3d, get_hess_rec_3d
+      & get_damat_rec_3d, get_hess_rec_3d, add_strain_hess_rec_3d
    implicit none
    private
 
    public :: ewald_data, ewald_work, get_alpha, get_ewald_setup
    public :: prepare_amat_rec, prepare_damat_rec, prepare_hess_rec
-   public :: get_amat_rec, get_damat_rec, get_hess_rec
+   public :: get_amat_rec, get_damat_rec, get_hess_rec, add_strain_hess_rec
 
    !> Geometry and translations, valid until the next structure update.
    type :: ewald_data
@@ -315,6 +315,62 @@ pure subroutine get_hess_rec(ewald, work, rij, rbox)
    end select
 
 end subroutine get_hess_rec
+
+
+!> Second strain derivative of the reciprocal-space part of sum_ij left_i A_ij right_j,
+!> including the terms i = j
+subroutine add_strain_hess_rec(ewald, xyz, left, right, elst)
+
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Cartesian coordinates of all atoms
+   real(wp), intent(in) :: xyz(:, :)
+
+   !> Left atomic weights
+   real(wp), intent(in) :: left(:)
+
+   !> Right atomic weights
+   real(wp), intent(in) :: right(:)
+
+   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
+   real(wp), intent(inout) :: elst(:, :, :, :)
+
+   integer :: iat, jat, nat
+   real(wp) :: weight, rij(3), tmp(3, 3, 3, 3), elst_local(3, 3, 3, 3)
+
+   if (ewald%ndim == 3) then
+      call add_strain_hess_rec_3d(xyz, ewald%covolume, ewald%alpha, ewald%rtrans, &
+         & left, right, elst)
+      return
+   end if
+   if (ewald%ndim == 0) return
+
+   nat = size(xyz, 2)
+   elst_local(:, :, :, :) = 0.0_wp
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(ewald, xyz, left, right, nat) private(iat, jat, weight, rij, tmp) &
+   !$omp reduction(+:elst_local)
+   do iat = 1, nat
+      do jat = 1, iat
+         rij = xyz(:, jat) - xyz(:, iat)
+         weight = left(iat) * right(jat) + left(jat) * right(iat)
+         if (iat == jat) weight = 0.5_wp * weight
+         select case (ewald%ndim)
+         case (1)
+            call get_strain_hess_rec_1d(rij, ewald%alpha, ewald%covolume, &
+               & ewald%axis_vec, ewald%rtrans, tmp)
+         case (2)
+            call get_strain_hess_rec_2d(rij, ewald%alpha, ewald%covolume, &
+               & ewald%axis_vec, ewald%rtrans, tmp)
+         end select
+         elst_local(:, :, :, :) = elst_local + weight * tmp
+      end do
+   end do
+   !$omp end parallel do
+   elst(:, :, :, :) = elst + elst_local
+
+end subroutine add_strain_hess_rec
 
 
 end module multicharge_ewald

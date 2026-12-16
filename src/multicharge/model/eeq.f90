@@ -32,10 +32,10 @@ module multicharge_model_eeq
    use multicharge_blas, only: gemm
    use multicharge_ewald, only: ewald_data, ewald_work, get_ewald_setup, &
       & prepare_amat_rec, prepare_damat_rec, prepare_hess_rec, &
-      & get_amat_rec, get_damat_rec, get_hess_rec
+      & get_amat_rec, get_damat_rec, get_hess_rec, add_strain_hess_rec
    use multicharge_model_cache, only: cache_container, model_cache
    use multicharge_model_hessian, only: coulomb_kernel, radial_hessian, &
-      & add_pair_hessian, add_pair_block
+      & add_pair_hessian, add_pair_block, add_radial_strain, expand_strain
    use multicharge_model_type, only: mchrg_model_type
    implicit none
    private
@@ -69,7 +69,7 @@ module multicharge_model_eeq
       !> Calculate EN vector derivatives
       procedure :: get_xvec_derivs
 
-      !> Cartesian second-response curvature at fixed lattice
+      !> Cartesian and strain second-response curvature
       procedure :: add_model_hessian
 
    end type eeq_model
@@ -746,7 +746,7 @@ end subroutine get_damat_dir
 
 
 !> u^T(x_ab - A_ab q), with u and q held fixed
-subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
+subroutine add_model_hessian(self, mol, error, cache, adj, hessian, elst)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -766,8 +766,11 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    !> Cartesian Hessian matrix
    real(wp), intent(inout) :: hessian(:, :)
 
-   integer :: iat, izp, nat, ii
-   real(wp) :: c, weight
+   !> Optional second strain derivative
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
+
+   integer :: iat, izp, nat, ii, ic, jc
+   real(wp) :: c, weight, elst_cn(3, 3, 3, 3)
    real(wp), allocatable :: dEdcn(:), dcndr(:, :), work(:, :), trans(:, :)
    real(wp), allocatable :: diagonal(:, :, :)
    type(eeq_cache), pointer :: ptr
@@ -781,6 +784,7 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    ! Coordination number contribution through the electronegativity vector
    nat = mol%nat
    allocate(dEdcn(nat), work(3 * nat, nat))
+   elst_cn(:, :, :, :) = 0.0_wp
    dcndr = reshape(ptr%dcndr, [3 * nat, nat])
    do iat = 1, nat
       izp = mol%id(iat)
@@ -788,22 +792,32 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
       dEdcn(iat) = adj(iat) * self%kcnchi(izp) * (0.5_wp * c + reg) / (c + reg)**1.5_wp
       weight = -adj(iat) * self%kcnchi(izp) * (0.25_wp * c + reg) / (c + reg)**2.5_wp
       work(:, iat) = weight * dcndr(:, iat)
+      if (present(elst)) then
+         do jc = 1, 3
+            do ic = 1, 3
+               elst_cn(:, :, ic, jc) = elst_cn(:, :, ic, jc) &
+                  & + weight * ptr%dcndL(ic, jc, iat) * ptr%dcndL(:, :, iat)
+            end do
+         end do
+      end if
    end do
    call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, trans, &
       & error)
    if (allocated(error)) return
 
-   call self%ncoord%add_coordination_number_hessian(mol, trans, dEdcn, hessian)
+   call self%ncoord%add_coordination_number_hessian(mol, trans, dEdcn, hessian, &
+      & elst_cn)
    call gemm(work, dcndr, hessian, transb="t", beta=1.0_wp)
 
    ! Coulomb contribution, diagonal blocks are accumulated separately
    allocate(diagonal(3, 3, nat), source=0.0_wp)
    if (any(mol%periodic)) then
       call add_coulomb_hessian_pbc(self, mol, ptr, cache%qvec, adj, hessian, &
-         & diagonal)
+         & diagonal, elst)
    else
-      call add_coulomb_hessian_0d(self, mol, cache%qvec, adj, hessian, diagonal)
+      call add_coulomb_hessian_0d(self, mol, cache%qvec, adj, hessian, diagonal, elst)
    end if
+   if (present(elst)) elst(:, :, :, :) = elst + elst_cn
 
    !$omp parallel do default(none) schedule(static) &
    !$omp shared(nat, hessian, diagonal) private(ii)
@@ -818,7 +832,7 @@ end subroutine add_model_hessian
 
 
 !> Coulomb Hessian blocks for a molecular structure
-subroutine add_coulomb_hessian_0d(self, mol, qvec, adj, hessian, diagonal)
+subroutine add_coulomb_hessian_0d(self, mol, qvec, adj, hessian, diagonal, elst)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -838,16 +852,24 @@ subroutine add_coulomb_hessian_0d(self, mol, qvec, adj, hessian, diagonal)
    !> Diagonal Cartesian Hessian blocks
    real(wp), intent(inout) :: diagonal(:, :, :)
 
+   !> Optional second strain derivative
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
+
    integer :: iat, jat, izp, jzp, ipair, npair
-   real(wp) :: vec(3), r, gam, val, dr, drr, weight
+   real(wp) :: vec(3), r, gam, val, dr, drr, weight, virial(6), quartic(6, 6)
+   logical :: lstrain
+
+   lstrain = present(elst)
+   virial(:) = 0.0_wp
+   quartic(:, :) = 0.0_wp
 
    ! Each pair owns its off-diagonal blocks. Only the diagonal blocks are
    ! reduced, avoiding a full (3N, 3N) Hessian copy for every OpenMP thread.
    npair = mol%nat * (mol%nat + 1) / 2
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(self, mol, qvec, adj, hessian, npair) &
+   !$omp shared(self, mol, qvec, adj, hessian, npair, lstrain) &
    !$omp private(iat, jat, izp, jzp, vec, r, gam, val, dr, drr, weight) &
-   !$omp reduction(+:diagonal)
+   !$omp reduction(+:diagonal, virial, quartic)
    do ipair = 1, npair
       iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
       if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
@@ -862,14 +884,18 @@ subroutine add_coulomb_hessian_0d(self, mol, qvec, adj, hessian, diagonal)
       weight = -(adj(iat) * qvec(jat) + adj(jat) * qvec(iat))
       call add_pair_hessian(iat, jat, vec, weight * dr, weight * drr, hessian, &
          & diagonal)
+      if (lstrain) then
+         call add_radial_strain(vec, weight * dr, weight * drr, virial, quartic)
+      end if
    end do
    !$omp end parallel do
+   if (lstrain) call expand_strain(virial, quartic, elst)
 
 end subroutine add_coulomb_hessian_0d
 
 
 !> Coulomb Hessian blocks for a 1D, 2D, or 3D periodic structure (Ewald sum)
-subroutine add_coulomb_hessian_pbc(self, mol, ptr, qvec, adj, hessian, diagonal)
+subroutine add_coulomb_hessian_pbc(self, mol, ptr, qvec, adj, hessian, diagonal, elst)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -892,28 +918,43 @@ subroutine add_coulomb_hessian_pbc(self, mol, ptr, qvec, adj, hessian, diagonal)
    !> Diagonal Cartesian Hessian blocks
    real(wp), intent(inout) :: diagonal(:, :, :)
 
+   !> Optional second strain derivative
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
+
    integer :: iat, jat, izp, jzp, img, ipair, npair
    real(wp) :: rij(3), vec(3), box(3, 3), dbox(3, 3), rbox(3, 3), gam, weight, wsw
+   real(wp) :: virial(6), quartic(6, 6)
+   logical :: lstrain
    type(ewald_work) :: work
 
+   lstrain = present(elst)
+   virial(:) = 0.0_wp
+   quartic(:, :) = 0.0_wp
    call prepare_hess_rec(ptr%ewald, work)
 
    ! Each pair owns its off-diagonal blocks. Only the diagonal blocks are
    ! reduced, avoiding a full (3N, 3N) Hessian copy for every OpenMP thread.
    npair = mol%nat * (mol%nat + 1) / 2
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(self, mol, ptr, work, qvec, adj, hessian, npair) &
+   !$omp shared(self, mol, ptr, work, qvec, adj, hessian, npair, lstrain) &
    !$omp private(iat, jat, izp, jzp, img, rij, vec, box, dbox, rbox, &
    !$omp& gam, weight, wsw) &
-   !$omp reduction(+:diagonal)
+   !$omp reduction(+:diagonal, virial, quartic)
    do ipair = 1, npair
       iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
       if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
       jat = ipair - iat * (iat - 1) / 2
-      if (iat == jat) cycle
       izp = mol%id(iat)
       jzp = mol%id(jat)
       gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
+      if (iat == jat) then
+         ! Self-images move rigidly with the atom, but respond to the strain
+         if (lstrain) then
+            call add_strain_dir(zero, gam, ptr%ewald%alpha, ptr%ewald%dtrans, &
+               & -adj(iat) * qvec(iat), virial, quartic)
+         end if
+         cycle
+      end if
       weight = -(adj(iat) * qvec(jat) + adj(jat) * qvec(iat))
       rij = mol%xyz(:, jat) - mol%xyz(:, iat)
       wsw = 1.0_wp / real(ptr%wsc%nimg(jat, iat), wp)
@@ -922,6 +963,10 @@ subroutine add_coulomb_hessian_pbc(self, mol, ptr, qvec, adj, hessian, diagonal)
          vec = rij + ptr%wsc%trans(:, ptr%wsc%tridx(img, jat, iat))
          call get_hess_dir(vec, gam, ptr%ewald%alpha, ptr%ewald%dtrans, dbox)
          box = box + dbox
+         if (lstrain) then
+            call add_strain_dir(vec, gam, ptr%ewald%alpha, ptr%ewald%dtrans, &
+               & weight * wsw, virial, quartic)
+         end if
       end do
       ! Reciprocal Hessian is invariant under lattice shifts; evaluate once
       call get_hess_rec(ptr%ewald, work, &
@@ -929,6 +974,11 @@ subroutine add_coulomb_hessian_pbc(self, mol, ptr, qvec, adj, hessian, diagonal)
       call add_pair_block(iat, jat, weight * (box * wsw + rbox), hessian, diagonal)
    end do
    !$omp end parallel do
+
+   if (lstrain) then
+      call expand_strain(virial, quartic, elst)
+      call add_strain_hess_rec(ptr%ewald, mol%xyz, -adj(:mol%nat), qvec(:mol%nat), elst)
+   end if
 
 end subroutine add_coulomb_hessian_pbc
 
@@ -967,6 +1017,47 @@ pure subroutine get_hess_dir(rij, gam, alp, trans, dbox)
    end do
 
 end subroutine get_hess_dir
+
+
+!> Direct-space Ewald contribution to the radial strain sums
+pure subroutine add_strain_dir(rij, gam, alp, trans, weight, virial, quartic)
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: rij(3)
+
+   !> Effective Gaussian charge width parameter
+   real(wp), intent(in) :: gam
+
+   !> Ewald splitting parameter
+   real(wp), intent(in) :: alp
+
+   !> Direct-space lattice translation vectors
+   real(wp), intent(in) :: trans(:, :)
+
+   !> Weight of the pair
+   real(wp), intent(in) :: weight
+
+   !> Accumulated second-order sum
+   real(wp), intent(inout) :: virial(6)
+
+   !> Accumulated fourth-order sum
+   real(wp), intent(inout) :: quartic(6, 6)
+
+   integer :: itr
+   real(wp) :: vec(3), r1, val, dr_g, drr_g, dr_a, drr_a
+
+   do itr = 1, size(trans, 2)
+      vec = rij + trans(:, itr)
+      r1 = norm2(vec)
+      if (r1 < eps) cycle
+
+      call coulomb_kernel(r1, gam, val, dr_g, drr_g)
+      call coulomb_kernel(r1, alp, val, dr_a, drr_a)
+      call add_radial_strain(vec, weight * (dr_g - dr_a), weight * (drr_g - drr_a), &
+         & virial, quartic)
+   end do
+
+end subroutine add_strain_dir
 
 
 !> Inspect cache and reallocate it in case of type mismatch

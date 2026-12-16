@@ -26,7 +26,7 @@ module multicharge_model_hessian
    private
 
    public :: coulomb_kernel, radial_hessian, add_pair_hessian, add_pair_block, &
-      & add_chain_hessian, add_symmetric_product
+      & add_chain_hessian, add_symmetric_product, add_radial_strain, expand_strain
 
 
 contains
@@ -166,6 +166,72 @@ subroutine add_pair_block(iat, jat, box, hessian, diagonal)
    hessian(jj:jj + 2, ii:ii + 2) = hessian(jj:jj + 2, ii:ii + 2) - box
 
 end subroutine add_pair_block
+
+
+!> Accumulate the strain curvature of a radial kernel. With x -> (1 + eps) x every
+!> pair contributes h v_a v_b v_c v_d + g (delta_ac v_b v_d + delta_bc v_a v_d), where
+!> g = dr/r and h = (drr - g)/r^2. Sum the symmetric parts over all pairs first.
+pure subroutine add_radial_strain(vec, dr, drr, virial, quartic)
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: vec(3)
+
+   !> First radial derivative
+   real(wp), intent(in) :: dr
+
+   !> Second radial derivative
+   real(wp), intent(in) :: drr
+
+   !> Sum of g v_a v_b, compressed to the pairs 11, 22, 33, 12, 13, 23
+   real(wp), intent(inout) :: virial(6)
+
+   !> Sum of h v_a v_b v_c v_d, compressed to the same pairs
+   real(wp), intent(inout) :: quartic(6, 6)
+
+   integer :: ij
+   real(wp) :: r2, g, h, vv(6)
+
+   r2 = dot_product(vec, vec)
+   g = dr / sqrt(r2)
+   h = (drr - g) / r2
+   vv(:) = [vec(1)**2, vec(2)**2, vec(3)**2, vec(1)*vec(2), vec(1)*vec(3), vec(2)*vec(3)]
+   virial(:) = virial + g * vv
+   do ij = 1, 6
+      quartic(:, ij) = quartic(:, ij) + (h * vv(ij)) * vv
+   end do
+
+end subroutine add_radial_strain
+
+
+!> Expand the accumulated radial terms to the full second strain derivative
+pure subroutine expand_strain(virial, quartic, elst)
+
+   !> Sum of g v_a v_b from add_radial_strain
+   real(wp), intent(in) :: virial(6)
+
+   !> Sum of h v_a v_b v_c v_d from add_radial_strain
+   real(wp), intent(in) :: quartic(6, 6)
+
+   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
+   real(wp), intent(inout) :: elst(:, :, :, :)
+
+   integer, parameter :: map(3, 3) = reshape([1, 4, 5, 4, 2, 6, 5, 6, 3], [3, 3])
+   integer :: ia, ib, ic, id
+
+   do id = 1, 3
+      do ic = 1, 3
+         do ib = 1, 3
+            do ia = 1, 3
+               elst(ia, ib, ic, id) = elst(ia, ib, ic, id) &
+                  & + quartic(map(ia, ib), map(ic, id))
+            end do
+         end do
+         elst(ic, :, ic, id) = elst(ic, :, ic, id) + virial(map(:, id))
+         elst(:, ic, ic, id) = elst(:, ic, ic, id) + virial(map(:, id))
+      end do
+   end do
+
+end subroutine expand_strain
 
 
 !> Add F_Rz z_R + transpose and z_R^T F_zz z_R for an atomic variable z

@@ -187,6 +187,7 @@ subroutine solve(self, mol, error, cn, qloc, dcndr, dcndL, dqlocdr, dqlocdL, &
       if (allocated(cache%qvec)) deallocate(cache%qvec)
       if (allocated(cache%ainv)) deallocate(cache%ainv)
       if (allocated(cache%dqdr)) deallocate(cache%dqdr)
+      if (allocated(cache%dqdL)) deallocate(cache%dqdL)
       if (allocated(cache%raw)) deallocate(cache%raw)
       if (.not. dcn) then
          call fatal_error(error, "Retaining charge response requires CN derivatives")
@@ -282,7 +283,8 @@ subroutine solve(self, mol, error, cn, qloc, dcndr, dcndL, dqlocdr, dqlocdL, &
 
       if (present(dqdL)) call gemm(dadL, ainv(:, :mol%nat), dqdL, alpha=-1.0_wp)
       if (present(response)) then
-         allocate(cache%dqdr(3, mol%nat, mol%nat))
+         allocate(cache%dqdr(3, mol%nat, mol%nat), cache%dqdL(3, 3, mol%nat))
+         call gemm(dadL, ainv(:, :mol%nat), cache%dqdL, alpha=-1.0_wp)
          call gemm(dadr, ainv(:, :mol%nat), cache%dqdr, alpha=-1.0_wp)
          if (present(dqdr)) dqdr(:, :, :) = cache%dqdr
          call move_alloc(vrhs, cache%qvec)
@@ -295,7 +297,9 @@ end subroutine solve
 
 !> Add the Cartesian charge Hessian contracted with fixed weights and lattice.
 !> Ay=x, A^T u=(weights,0): H_ab=u^T(x_ab-A_ab y-A_a y_b-A_b y_a).
-subroutine add_charge_hessian(self, mol, error, weights, hessian, cache)
+!> The optional strain Hessian holds the second derivatives w.r.t. the strain
+!> x -> (1 + eps) x of atoms and lattice, element (a, b, c, d) belongs to eps_ab, eps_cd.
+subroutine add_charge_hessian(self, mol, error, weights, hessian, cache, strain_hessian)
    use multicharge_model_hessian, only: add_symmetric_product
    class(mchrg_model_type), intent(in) :: self
    type(structure_type), intent(in) :: mol
@@ -303,11 +307,13 @@ subroutine add_charge_hessian(self, mol, error, weights, hessian, cache)
    real(wp), intent(in) :: weights(:)
    real(wp), intent(inout) :: hessian(:, :)
    type(cache_container), target, intent(inout) :: cache
+   real(wp), intent(inout), optional :: strain_hessian(:, :, :, :)
 
    integer :: nat, iat
-   real(wp), allocatable :: adj(:), rhs(:), dadL(:, :,:), atrace(:, :)
-   real(wp), allocatable, target :: dadr(:, :, :)
-   real(wp), pointer :: da(:, :), dq(:, :)
+   real(wp), allocatable :: adj(:), rhs(:), atrace(:, :)
+   real(wp), allocatable, target :: dadr(:, :, :), dadL(:, :, :)
+   real(wp), target :: elst(3, 3, 3, 3)
+   real(wp), pointer :: da(:, :), dq(:, :), strain(:, :)
 
    nat = mol%nat
    if (size(weights) /= nat .or. any(shape(hessian) /= 3*nat)) then
@@ -315,12 +321,14 @@ subroutine add_charge_hessian(self, mol, error, weights, hessian, cache)
       return
    end if
    if (.not. allocated(cache%qvec) .or. .not. allocated(cache%ainv) &
-      & .or. .not. allocated(cache%dqdr) .or. .not. allocated(cache%raw)) then
+      & .or. .not. allocated(cache%dqdr) .or. .not. allocated(cache%dqdL) &
+      & .or. .not. allocated(cache%raw)) then
       call fatal_error(error, "Charge Hessian requires a response cache from get_charges")
       return
    end if
    if (size(cache%qvec) /= nat+1 .or. any(shape(cache%ainv) /= nat+1) &
-      & .or. any(shape(cache%dqdr) /= [3, nat, nat])) then
+      & .or. any(shape(cache%dqdr) /= [3, nat, nat]) &
+      & .or. any(shape(cache%dqdL) /= [3, 3, nat])) then
       call fatal_error(error, "Charge response cache has incompatible dimensions")
       return
    end if
@@ -329,7 +337,12 @@ subroutine add_charge_hessian(self, mol, error, weights, hessian, cache)
    rhs(:nat) = weights
    rhs(nat+1) = 0.0_wp
    call symv(cache%ainv, rhs, adj, uplo="l")
-   call self%add_model_hessian(mol, error, cache, adj, hessian)
+   if (present(strain_hessian)) then
+      elst(:, :, :, :) = 0.0_wp
+      call self%add_model_hessian(mol, error, cache, adj, hessian, elst)
+   else
+      call self%add_model_hessian(mol, error, cache, adj, hessian)
+   end if
    if (allocated(error)) return
 
    ! Reuse the first derivative action with the adjoint in place of the charges.
@@ -341,17 +354,26 @@ subroutine add_charge_hessian(self, mol, error, weights, hessian, cache)
    da(1:3*nat, 1:nat+1) => dadr
    dq(1:3*nat, 1:nat) => cache%dqdr
    call add_symmetric_product(da(:, :nat), dq, hessian, alpha=-1.0_wp)
+
+   if (present(strain_hessian)) then
+      da(1:9, 1:nat+1) => dadL
+      dq(1:9, 1:nat) => cache%dqdL
+      strain(1:9, 1:9) => elst
+      call add_symmetric_product(da(:, :nat), dq, strain, alpha=-1.0_wp)
+      strain_hessian(:, :, :, :) = strain_hessian + elst
+   end if
 end subroutine add_charge_hessian
 
 
 !> Concrete models override this curvature contraction when supported.
-subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
+subroutine add_model_hessian(self, mol, error, cache, adj, hessian, elst)
    class(mchrg_model_type), intent(in) :: self
    type(structure_type), intent(in) :: mol
    type(error_type), allocatable, intent(out) :: error
    type(cache_container), intent(inout) :: cache
    real(wp), intent(in) :: adj(:)
    real(wp), intent(inout) :: hessian(:, :)
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    call fatal_error(error, "Analytical charge Hessian is not implemented for this model")
 end subroutine add_model_hessian

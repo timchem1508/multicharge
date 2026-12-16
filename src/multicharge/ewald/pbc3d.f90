@@ -25,7 +25,7 @@ module multicharge_ewald_pbc3d
    private
 
    public :: get_rec_weights, get_amat_rec_3d, get_damat_rec_3d, get_hess_rec_3d
-   public :: get_rec_term_3d
+   public :: add_strain_hess_rec_3d, get_rec_term_3d
 
    real(wp), parameter :: unity(3, 3) = reshape([ &
       & 1.0_wp, 0.0_wp, 0.0_wp, &
@@ -175,6 +175,88 @@ pure subroutine get_hess_rec_3d(rij, trans, hess, rbox)
    end do
 
 end subroutine get_hess_rec_3d
+
+
+!> Second strain derivative of the reciprocal energy sum_ij left_i A_ij right_j.
+!> Only cos(G.r_ij) depends on the pair, hence the pair sum factorizes into
+!> structure factors and the strain tensors are evaluated once for each vector.
+subroutine add_strain_hess_rec_3d(xyz, vol, alpha, trans, left, right, elst)
+
+   !> Cartesian coordinates of all atoms
+   real(wp), intent(in) :: xyz(:, :)
+
+   !> Unit cell volume
+   real(wp), intent(in) :: vol
+
+   !> Ewald splitting parameter
+   real(wp), intent(in) :: alpha
+
+   !> Half-space reciprocal lattice vectors
+   real(wp), intent(in) :: trans(:, :)
+
+   !> Left atomic weights
+   real(wp), intent(in) :: left(:)
+
+   !> Right atomic weights
+   real(wp), intent(in) :: right(:)
+
+   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
+   real(wp), intent(inout) :: elst(:, :, :, :)
+
+   integer :: iat, itr, ia, ib, ic, id
+   real(wp) :: vec(3), g2, inv_g2, inv_alp2, afac, fac, weight, gv, cgv, sgv
+   real(wp) :: lcos, lsin, rcos, rsin, gg(3, 3), strain(3, 3), tmp, elst_local(3, 3, 3, 3)
+
+   fac = 8.0_wp * pi / vol
+   inv_alp2 = 1.0_wp / alpha**2
+   elst_local(:, :, :, :) = 0.0_wp
+
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(xyz, trans, left, right, fac, inv_alp2) &
+   !$omp private(iat, itr, ia, ib, ic, id, vec, g2, inv_g2, afac, weight, gv, cgv, &
+   !$omp& sgv, lcos, lsin, rcos, rsin, gg, strain, tmp) &
+   !$omp reduction(+:elst_local)
+   do itr = 1, size(trans, 2)
+      vec = trans(:, itr)
+      lcos = 0.0_wp
+      lsin = 0.0_wp
+      rcos = 0.0_wp
+      rsin = 0.0_wp
+      do iat = 1, size(xyz, 2)
+         gv = dot_product(vec, xyz(:, iat))
+         cgv = cos(gv)
+         sgv = sin(gv)
+         lcos = lcos + left(iat) * cgv
+         lsin = lsin + left(iat) * sgv
+         rcos = rcos + right(iat) * cgv
+         rsin = rsin + right(iat) * sgv
+      end do
+
+      g2 = dot_product(vec, vec)
+      inv_g2 = 1.0_wp / g2
+      afac = 2.0_wp * inv_g2 + 0.5_wp * inv_alp2
+      weight = fac * exp(-0.25_wp * g2 * inv_alp2) * inv_g2 &
+         & * (lcos * rcos + lsin * rsin)
+      gg = outerprod(vec, vec)
+      strain = afac * gg - unity
+      do id = 1, 3
+         do ic = 1, 3
+            do ib = 1, 3
+               do ia = 1, 3
+                  tmp = strain(ia, ib) * strain(ic, id) &
+                     & + 4.0_wp * inv_g2**2 * gg(ia, ib) * gg(ic, id) &
+                     & - afac * (unity(ia, id) * gg(ib, ic) + unity(ib, id) * gg(ia, ic))
+                  elst_local(ia, ib, ic, id) = elst_local(ia, ib, ic, id) + weight * tmp
+               end do
+            end do
+         end do
+      end do
+   end do
+   !$omp end parallel do
+
+   elst(:, :, :, :) = elst + elst_local
+
+end subroutine add_strain_hess_rec_3d
 
 
 !> Covolume-scaled maximum full-space 3D reciprocal Ewald term at norm gg.

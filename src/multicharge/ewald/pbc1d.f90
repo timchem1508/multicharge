@@ -25,7 +25,7 @@ module multicharge_ewald_pbc1d
    private
 
    public :: get_amat_rec_1d, get_damat_rec_1d, get_hess_rec_1d
-   public :: get_rec_term_1d
+   public :: get_strain_hess_rec_1d, get_rec_term_1d
 
    real(wp), parameter :: unity(3, 3) = reshape([ &
       & 1.0_wp, 0.0_wp, 0.0_wp, &
@@ -220,6 +220,115 @@ pure subroutine get_hess_rec_1d(rij, alpha, len1, u_hat, trans, rbox)
       & + 4.0_wp * alp2 * alp2 * (2.0_wp * s_k2 - f2) * rr_mat)
 
 end subroutine get_hess_rec_1d
+
+
+!> Second strain derivative of the reciprocal-space and G=0 wire terms for 1D Ewald.
+!> The potential depends on the strain only through the logarithm of the length, the
+!> phase G.r, and the squared distance from the wire. All reciprocal vectors are
+!> parallel to the wire, G is inversely proportional to the length, and the sum over
+!> them reduces to scalars.
+pure subroutine get_strain_hess_rec_1d(rij, alpha, len1, u_hat, trans, elst)
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: rij(3)
+
+   !> Ewald splitting parameter
+   real(wp), intent(in) :: alpha
+
+   !> Periodic wire length
+   real(wp), intent(in) :: len1
+
+   !> Unit vector along the periodic wire axis
+   real(wp), intent(in) :: u_hat(3)
+
+   !> Half-space reciprocal lattice vectors
+   real(wp), intent(in) :: trans(:, :)
+
+   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
+   real(wp), intent(out) :: elst(3, 3, 3, 3)
+
+   integer :: itr, ia, ib, ic, id
+   real(wp) :: r_perp(3), alp2, inv_len, x, y, g_par, gv, cos_gv, sin_gv
+   real(wp) :: k0, k1, k2, f0, f1, f2, exp_xy, kx, kxx, phi, d1(3), d2(3, 3), d2q(3)
+   real(wp) :: dq(3, 3, 3), uu(3, 3), pp(3, 3), pu(3, 3), du(3, 3, 3), dp(3, 3, 3)
+
+   r_perp = rij - dot_product(rij, u_hat) * u_hat
+   alp2 = alpha * alpha
+   inv_len = 1.0_wp / len1
+   y = alp2 * dot_product(r_perp, r_perp)
+
+   ! Derivatives w.r.t. log(length), the phase per unit of G, and y; start from G = 0
+   call fast_f012_1d(y, f0, f1, f2)
+   phi = 2.0_wp * log(alpha) - f0
+   d1(:) = [-phi, 0.0_wp, -f1]
+   d2(:, :) = 0.0_wp
+   d2(1, 1) = phi
+   d2(1, 3) = f1
+   d2(3, 3) = -f2
+   do itr = 1, size(trans, 2)
+      g_par = dot_product(trans(:, itr), u_hat)
+      x = 0.25_wp * g_par**2 / alp2
+      gv = dot_product(rij, trans(:, itr))
+      cos_gv = 2.0_wp * cos(gv)
+      sin_gv = 2.0_wp * sin(gv)
+      call fast_k012_1d(x, y, k0, k1, k2)
+
+      ! Logarithmic derivatives of k0 in x ~ length**(-2) from integration by parts
+      exp_xy = exp(-x - y)
+      kx = -(exp_xy + y * k1)
+      kxx = x * (exp_xy + y * k0)
+      d1(1) = d1(1) - cos_gv * (k0 + 2.0_wp * kx)
+      d1(2) = d1(2) - sin_gv * g_par * k0
+      d1(3) = d1(3) - cos_gv * k1
+      d2(1, 1) = d2(1, 1) + cos_gv * (k0 + 4.0_wp * (kx + kxx))
+      d2(1, 2) = d2(1, 2) + sin_gv * g_par * (k0 + 2.0_wp * kx)
+      d2(1, 3) = d2(1, 3) + cos_gv * (k1 - 2.0_wp * x * k0)
+      d2(2, 2) = d2(2, 2) - cos_gv * g_par**2 * k0
+      d2(2, 3) = d2(2, 3) + sin_gv * g_par * k1
+      d2(3, 3) = d2(3, 3) + cos_gv * k2
+   end do
+   d2(2, 1) = d2(1, 2)
+   d2(3, 1) = d2(1, 3)
+   d2(3, 2) = d2(2, 3)
+
+   ! First strain derivatives of the three variables
+   uu = outerprod(u_hat, u_hat)
+   pp = outerprod(r_perp, r_perp)
+   pu = outerprod(r_perp, u_hat) + outerprod(u_hat, r_perp)
+   dq(:, :, 1) = uu
+   dq(:, :, 2) = pu
+   dq(:, :, 3) = 2.0_wp * alp2 * pp
+
+   ! Response of the axis and of the distance vector from the wire
+   do id = 1, 3
+      do ic = 1, 3
+         do ia = 1, 3
+            du(ia, ic, id) = unity(ia, ic) * u_hat(id) - u_hat(ia) * uu(ic, id)
+            dp(ia, ic, id) = unity(ia, ic) * r_perp(id) - u_hat(ia) * pu(ic, id)
+         end do
+      end do
+   end do
+
+   do id = 1, 3
+      do ic = 1, 3
+         do ib = 1, 3
+            do ia = 1, 3
+               d2q(1) = du(ia, ic, id) * u_hat(ib) + u_hat(ia) * du(ib, ic, id)
+               ! The phase response G (p u + u p) also contains the response of G
+               d2q(2) = dp(ia, ic, id) * u_hat(ib) + u_hat(ia) * dp(ib, ic, id) &
+                  & + du(ia, ic, id) * r_perp(ib) + r_perp(ia) * du(ib, ic, id) &
+                  & - uu(ic, id) * pu(ia, ib)
+               d2q(3) = 2.0_wp * alp2 * (dp(ia, ic, id) * r_perp(ib) &
+                  & + r_perp(ia) * dp(ib, ic, id))
+               elst(ia, ib, ic, id) = inv_len * ( &
+                  & dot_product(dq(ia, ib, :), matmul(d2, dq(ic, id, :))) &
+                  & + dot_product(d1, d2q))
+            end do
+         end do
+      end do
+   end do
+
+end subroutine get_strain_hess_rec_1d
 
 
 !> Covolume-scaled maximum full-space 1D reciprocal Ewald term at norm gg.

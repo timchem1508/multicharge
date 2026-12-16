@@ -26,7 +26,7 @@ module multicharge_ewald_pbc2d
    private
 
    public :: get_amat_rec_2d, get_damat_rec_2d, get_hess_rec_2d
-   public :: get_rec_term_2d
+   public :: get_strain_hess_rec_2d, get_rec_term_2d
 
    real(wp), parameter :: sqrtpi = sqrt(pi)
    real(wp), parameter :: unity(3, 3) = reshape([ &
@@ -247,6 +247,154 @@ pure subroutine get_hess_rec_2d(rij, alpha, area, n_hat, trans, rbox)
       & - (4.0_wp * sqrtpi * alpha / area) * gauss_z * nn_mat
 
 end subroutine get_hess_rec_2d
+
+
+!> Second strain derivative of the reciprocal-space and G=0 sheet terms for 2D Ewald.
+!> The potential depends on the strain only through the logarithm of the area, the
+!> phase G.r, the norm G, and the height z over the plane. Collect the derivatives
+!> w.r.t. these four variables before applying the chain rule.
+pure subroutine get_strain_hess_rec_2d(rij, alpha, area, n_hat, trans, elst)
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: rij(3)
+
+   !> Ewald splitting parameter
+   real(wp), intent(in) :: alpha
+
+   !> Periodic surface area
+   real(wp), intent(in) :: area
+
+   !> Unit normal vector to the periodic plane
+   real(wp), intent(in) :: n_hat(3)
+
+   !> Half-space reciprocal lattice vectors
+   real(wp), intent(in) :: trans(:, :)
+
+   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
+   real(wp), intent(out) :: elst(3, 3, 3, 3)
+
+   integer :: itr, ia, ib, ic, id
+   logical :: in_plane
+   real(wp) :: z, fac, gauss_z, g_vec(3), g2, g_norm, inv_g, gv, cos_gv, sin_gv
+   real(wp) :: ep, em, fp, fm, gauss, fp_g, fp_gg, h, h_g, h_z, h_gg, h_gz, h_zz
+   real(wp) :: d1(4), d2(4, 4), dq(3, 3, 4), d2q(4), nn(3, 3), gg(3, 3)
+   real(wp) :: dn(3, 3, 3), dg(3, 3, 3)
+
+   elst(:, :, :, :) = 0.0_wp
+   z = dot_product(rij, n_hat)
+   in_plane = abs(z) < tiny(1.0_wp)
+   fac = 2.0_wp * pi / area
+   gauss_z = exp(-(alpha * z)**2)
+   nn = outerprod(n_hat, n_hat)
+
+   ! Response of the normal vector, last two indices belong to the strain
+   do id = 1, 3
+      do ic = 1, 3
+         do ia = 1, 3
+            dn(ia, ic, id) = n_hat(ia) * nn(ic, id) - unity(ia, id) * n_hat(ic)
+         end do
+      end do
+   end do
+
+   ! First strain derivatives of log(area) and z are common to all vectors
+   dq(:, :, 1) = unity - nn
+   dq(:, :, 4) = z * nn
+
+   ! The iteration past the last vector evaluates the G = 0 sheet term
+   do itr = 1, size(trans, 2) + 1
+      d1(:) = 0.0_wp
+      d2(:, :) = 0.0_wp
+      if (itr > size(trans, 2)) then
+         g_vec(:) = 0.0_wp
+         inv_g = 0.0_wp
+         h = -z * erf(alpha * z) - gauss_z / (alpha * sqrtpi)
+         h_z = -erf(alpha * z)
+         d1(4) = h_z
+         d2(1, 4) = -h_z
+         d2(4, 4) = -2.0_wp * alpha / sqrtpi * gauss_z
+         d1(1) = -h
+         d2(1, 1) = h
+      else
+         g_vec = trans(:, itr)
+         g2 = dot_product(g_vec, g_vec)
+         g_norm = sqrt(g2)
+         inv_g = 1.0_wp / g_norm
+         gv = dot_product(rij, g_vec)
+         cos_gv = cos(gv)
+         sin_gv = sin(gv)
+         if (in_plane) then
+            ep = erfc_exp_2d(g_norm, 0.0_wp, alpha)
+            em = ep
+         else
+            ep = erfc_exp_2d(g_norm, +z, alpha)
+            em = erfc_exp_2d(g_norm, -z, alpha)
+         end if
+         fp = ep + em
+         fm = ep - em
+         gauss = exp(-0.25_wp * g2 / alpha**2) * gauss_z
+         fp_g = z * fm - 2.0_wp / (alpha * sqrtpi) * gauss
+         fp_gg = z * z * fp + g_norm / (alpha**3 * sqrtpi) * gauss
+
+         ! Radial part h(G, z) = (ep + em) / G
+         h = fp * inv_g
+         h_g = (fp_g - h) * inv_g
+         h_z = fm
+         h_gg = (fp_gg - 2.0_wp * h_g) * inv_g
+         h_gz = z * fp
+         h_zz = g_norm * fp - 4.0_wp * alpha / sqrtpi * gauss
+
+         ! Derivatives w.r.t. log(area), G.r, G, and z
+         d1(:) = [-cos_gv * h, -sin_gv * h, cos_gv * h_g, cos_gv * h_z]
+         d2(1, 1) = cos_gv * h
+         d2(1, 2) = sin_gv * h
+         d2(1, 3) = -cos_gv * h_g
+         d2(1, 4) = -cos_gv * h_z
+         d2(2, 2) = -cos_gv * h
+         d2(2, 3) = -sin_gv * h_g
+         d2(2, 4) = -sin_gv * h_z
+         d2(3, 3) = cos_gv * h_gg
+         d2(3, 4) = cos_gv * h_gz
+         d2(4, 4) = cos_gv * h_zz
+      end if
+      do ia = 2, 4
+         do ib = 1, ia - 1
+            d2(ia, ib) = d2(ib, ia)
+         end do
+      end do
+
+      gg = outerprod(g_vec, g_vec)
+      dq(:, :, 2) = z * (outerprod(n_hat, g_vec) + outerprod(g_vec, n_hat))
+      dq(:, :, 3) = -inv_g * gg
+      do id = 1, 3
+         do ic = 1, 3
+            do ia = 1, 3
+               dg(ia, ic, id) = n_hat(ia) * (n_hat(id) * g_vec(ic) + n_hat(ic) * g_vec(id)) &
+                  & - unity(ia, id) * g_vec(ic)
+            end do
+         end do
+      end do
+
+      do id = 1, 3
+         do ic = 1, 3
+            do ib = 1, 3
+               do ia = 1, 3
+                  d2q(1) = -(dn(ia, ic, id) * n_hat(ib) + n_hat(ia) * dn(ib, ic, id))
+                  d2q(4) = z * (nn(ia, ib) * nn(ic, id) - d2q(1))
+                  d2q(2) = nn(ic, id) * dq(ia, ib, 2) + z * ( &
+                     & dn(ia, ic, id) * g_vec(ib) + n_hat(ia) * dg(ib, ic, id) &
+                     & + dg(ia, ic, id) * n_hat(ib) + g_vec(ia) * dn(ib, ic, id))
+                  d2q(3) = -inv_g * (dg(ia, ic, id) * g_vec(ib) &
+                     & + g_vec(ia) * dg(ib, ic, id)) - inv_g**3 * gg(ia, ib) * gg(ic, id)
+                  elst(ia, ib, ic, id) = elst(ia, ib, ic, id) + fac * ( &
+                     & dot_product(dq(ia, ib, :), matmul(d2, dq(ic, id, :))) &
+                     & + dot_product(d1, d2q))
+               end do
+            end do
+         end do
+      end do
+   end do
+
+end subroutine get_strain_hess_rec_2d
 
 
 !> Covolume-scaled maximum full-space 2D reciprocal Ewald term at norm gg.

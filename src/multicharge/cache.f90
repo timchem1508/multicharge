@@ -28,7 +28,7 @@ module multicharge_model_cache
       !> Mutable data attribute
       class(*), allocatable :: raw
       !> Optional charge-response data, refreshed by get_charges/solve.
-      real(wp), allocatable :: qvec(:), ainv(:, :), dqdr(:, :, :)
+      real(wp), allocatable :: qvec(:), ainv(:, :), dqdr(:, :, :), dqdL(:, :, :)
    end type cache_container
 
    !> Cache for the charge model

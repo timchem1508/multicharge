@@ -378,6 +378,9 @@ subroutine check_hessian(error, mol, model_id, cn_cut)
 
    if (present(cn_cut)) model%ncoord%cut = cn_cut
    call check_response(error, mol, model)
+   if (allocated(error)) return
+
+   call check_strain_response(error, mol, model)
 
 end subroutine check_hessian
 
@@ -470,6 +473,82 @@ subroutine check_response(error, mol, model)
    end if
 
 end subroutine check_response
+
+
+!> Independent reference: central differences of the weighted strain response.
+subroutine check_strain_response(error, mol, model)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Electronegativity equilibration model
+   class(mchrg_model_type), intent(in) :: model
+
+   type(cache_container) :: cache
+   type(structure_type) :: displ
+   real(wp), parameter :: step = 1.0e-4_wp
+   real(wp), parameter :: unity(3, 3) = reshape([ &
+      & 1.0_wp, 0.0_wp, 0.0_wp, &
+      & 0.0_wp, 1.0_wp, 0.0_wp, &
+      & 0.0_wp, 0.0_wp, 1.0_wp], [3, 3])
+   real(wp) :: eps(3, 3), elst(3, 3, 3, 3), numeric(3, 3, 3, 3), delta
+   real(wp), allocatable :: q(:), weights(:), hess(:, :), refhess(:, :)
+   real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
+   integer :: n, i, ic, jc, isgn
+   character(len=100) :: message
+
+   n = mol%nat
+   allocate(q(n), hess(3 * n, 3 * n), refhess(3 * n, 3 * n), source=0.0_wp)
+   allocate(dqdr(3, n, n), dqdL(3, 3, n))
+   weights = [(sin(real(2 * i, wp)), i = 1, n)]
+
+   call get_charges(model, mol, error, q, cache=cache)
+   if (allocated(error)) return
+
+   elst = 0.0_wp
+   call add_charge_hessian(model, mol, error, weights, refhess, cache)
+   if (allocated(error)) return
+
+   call add_charge_hessian(model, mol, error, weights, hess, cache, elst)
+   if (allocated(error)) return
+
+   if (maxval(abs(hess - refhess)) > 1.0e-12_wp * max(1.0_wp, maxval(abs(hess)))) then
+      call test_failed(error, "Requesting the strain Hessian changed the Hessian")
+      return
+   end if
+
+   numeric = 0.0_wp
+   do jc = 1, 3
+      do ic = 1, 3
+         do isgn = -1, 1, 2
+            eps = unity
+            eps(ic, jc) = eps(ic, jc) + real(isgn, wp) * step
+            displ = mol
+            displ%xyz = matmul(eps, mol%xyz)
+            displ%lattice = matmul(eps, mol%lattice)
+            call get_charges(model, displ, error, q, dqdr, dqdL)
+            if (allocated(error)) return
+
+            do i = 1, n
+               numeric(:, :, ic, jc) = numeric(:, :, ic, jc) &
+                  & + real(isgn, wp) * weights(i) * dqdL(:, :, i) / (2.0_wp * step)
+            end do
+         end do
+      end do
+   end do
+
+   ! The derivative w.r.t. every single strain component must agree
+   delta = maxval(abs(elst - numeric))
+   if (delta > 1.0e-6_wp * max(1.0_wp, maxval(abs(elst)))) then
+      write(message, "(a, es12.4)") &
+         & "Weighted strain Hessian differs from finite differences: ", delta
+      call test_failed(error, trim(message))
+   end if
+
+end subroutine check_strain_response
 
 
 !> Verify symmetry and translational invariance of a Cartesian charge Hessian.

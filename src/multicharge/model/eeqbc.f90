@@ -31,7 +31,8 @@ module multicharge_model_eeqbc
    use mctc_wignerseitz, only: wignerseitz_cell, new_wignerseitz_cell
    use multicharge_blas, only: gemv, gemm
    use multicharge_model_cache, only: cache_container, model_cache
-   use multicharge_model_hessian, only: coulomb_kernel, add_pair_hessian, add_chain_hessian
+   use multicharge_model_hessian, only: coulomb_kernel, add_pair_hessian, &
+      & add_chain_hessian, add_radial_strain, expand_strain
    use multicharge_model_type, only: mchrg_model_type
    implicit none
    private
@@ -493,17 +494,24 @@ end subroutine get_xvec_derivs
 !>       + (u_i q_j+u_j q_i) J_ij]. A self image uses half this weight,
 !> yielding c_ii u_i q_i (J_ii-h_i). Its position is fixed but its width
 !> depends on CN. Collect chain rules before Cartesian contraction.
-subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
+!> The strain response uses the same partial derivatives, including the explicit
+!> distance dependence of the self images.
+subroutine add_model_hessian(self, mol, error, cache, adj, hessian, elst)
    class(eeqbc_model), intent(in) :: self
    type(structure_type), intent(in) :: mol
    type(error_type), allocatable, intent(out) :: error
    type(cache_container), intent(inout) :: cache
    real(wp), intent(in) :: adj(:)
    real(wp), intent(inout) :: hessian(:, :)
+   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    type(eeqbc_cache), pointer :: ptr
    integer :: nat, iat, jat, izp, jzp, img, itr, nimg
-   logical :: periodic
+   logical :: periodic, lstrain
+   real(wp) :: virial(6), quartic(6, 6), vv(3, 3)
+   real(wp), target :: elst_local(3, 3, 3, 3)
+   real(wp), pointer :: strain(:, :)
+   real(wp), allocatable :: mixed_L(:, :, :), mixed_loc_L(:, :, :)
    real(wp) :: rij(3), vec(3), unit(3), r, gam, gi, gj, gii, gjj, gij, wsw
    real(wp) :: val, dr, drr, dg, drg, dgg, cap, dcap, ddcap, k, t, kw, th
    real(wp) :: udiff, piq, pjq, cross, term, ti, tj, li, lj, ri, rj, cij
@@ -529,6 +537,11 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
    second_loc = 0.0_wp
    mixed = 0.0_wp
    mixed_loc = 0.0_wp
+   lstrain = present(elst)
+   elst_local = 0.0_wp
+   virial = 0.0_wp
+   quartic = 0.0_wp
+   if (lstrain) allocate(mixed_L(3, 3, nat), mixed_loc_L(3, 3, nat), source=0.0_wp)
    do iat = 1, nat
       izp = mol%id(iat)
       ! Charge width w = rad exp(-kcnrad cn / avg_cn) and its CN derivatives
@@ -599,14 +612,24 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
                second(iat, jat) = second(iat, jat)+cij
                second(jat, iat) = second(jat, iat)+cij
 
-               ! Self images contribute through CN and local charge only.
-               if (iat == jat) cycle
                term = udiff*(v(iat)-v(jat))-piq*hard(iat)-pjq*hard(jat)+cross*val
+               ri = dcap*ti+cap*cross*drg*gi
+               rj = dcap*tj+cap*cross*drg*gj
+               if (lstrain) then
+                  call add_radial_strain(vec, dcap*term+cap*cross*dr, &
+                     & ddcap*term+2.0_wp*dcap*cross*dr+cap*cross*drr, virial, quartic)
+                  vv = outerprod(vec, vec)/r
+                  mixed_L(:, :, iat) = mixed_L(:, :, iat)+ri*vv
+                  mixed_L(:, :, jat) = mixed_L(:, :, jat)+rj*vv
+                  mixed_loc_L(:, :, iat) = mixed_loc_L(:, :, iat)+dcap*li*vv
+                  mixed_loc_L(:, :, jat) = mixed_loc_L(:, :, jat)+dcap*lj*vv
+               end if
+
+               ! Self images respond to displacements through CN and local charge only.
+               if (iat == jat) cycle
                call add_pair_hessian(iat, jat, vec, dcap*term+cap*cross*dr, &
                   & ddcap*term+2.0_wp*dcap*cross*dr+cap*cross*drr, hessian)
                unit = vec/r
-               ri = dcap*ti+cap*cross*drg*gi
-               rj = dcap*tj+cap*cross*drg*gj
                mixed(:, iat, iat) = mixed(:, iat, iat)+unit*ri
                mixed(:, jat, iat) = mixed(:, jat, iat)-unit*ri
                mixed(:, iat, jat) = mixed(:, iat, jat)+unit*rj
@@ -620,10 +643,21 @@ subroutine add_model_hessian(self, mol, error, cache, adj, hessian)
       end do
    end do
 
-   call self%ncoord%add_coordination_number_hessian(mol, ptr%dtrans, dEdcn, hessian)
-   call self%ncoord_en%add_coordination_number_hessian(mol, ptr%dtrans, dEdqloc, hessian)
+   call self%ncoord%add_coordination_number_hessian(mol, ptr%dtrans, dEdcn, hessian, &
+      & elst_local)
+   call self%ncoord_en%add_coordination_number_hessian(mol, ptr%dtrans, dEdqloc, hessian, &
+      & elst_local)
    call add_chain_hessian(ptr%dcndr, mixed, hessian, second)
    call add_chain_hessian(ptr%dqlocdr, mixed_loc, hessian, second_loc)
+
+   if (lstrain) then
+      ! Chain rules are identical with the nine strain components as coordinates
+      call expand_strain(virial, quartic, elst_local)
+      strain(1:9, 1:9) => elst_local
+      call add_chain_hessian(ptr%dcndL, mixed_L, strain, second)
+      call add_chain_hessian(ptr%dqlocdL, mixed_loc_L, strain, second_loc)
+      elst(:, :, :, :) = elst + elst_local
+   end if
 end subroutine add_model_hessian
 
 subroutine get_coulomb_matrix(self, mol, cache, amat)

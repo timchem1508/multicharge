@@ -90,15 +90,34 @@ end subroutine get_charges
 
 !> Add sum_i weights(i) d2q_i/dR2, holding weights and lattice fixed.
 !> The cache must come from get_charges with the same structure and model.
-subroutine add_charge_hessian(mchrg_model, mol, error, weights, hessian, cache)
+subroutine add_charge_hessian(mchrg_model, mol, error, weights, hessian, cache, &
+   & strain_hessian)
+
+   !> Multicharge model
    class(mchrg_model_type), intent(in) :: mchrg_model
+
+   !> Molecular structure data
    type(structure_type), intent(in) :: mol
+
+   !> Error handling
    type(error_type), allocatable, intent(out) :: error
+
+   !> Fixed atomic weights
    real(wp), intent(in) :: weights(:)
+
+   !> Cartesian Hessian in flattened (3*nat, 3*nat) representation
    real(wp), intent(inout) :: hessian(:, :)
+
+   !> Charge response data from get_charges
    type(cache_container), intent(inout) :: cache
 
-   call mchrg_model%add_charge_hessian(mol, error, weights, hessian, cache)
+   !> Optional second derivative w.r.t. the strain x -> (1 + eps) x of atoms and
+   !> lattice, element (a, b, c, d) is the derivative of the strain derivative
+   !> eps_ab at the strained geometry w.r.t. eps_cd
+   real(wp), intent(inout), optional :: strain_hessian(:, :, :, :)
+
+   call mchrg_model%add_charge_hessian(mol, error, weights, hessian, cache, &
+      & strain_hessian)
 end subroutine add_charge_hessian
 
 
