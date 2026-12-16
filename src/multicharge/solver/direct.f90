@@ -23,6 +23,7 @@ module multicharge_solver_direct
    use mctc_env, only : error_type, fatal_error, wp
    use multicharge_blas, only : symv
    use multicharge_lapack, only : ik, sytrf, sytri, sytrs
+   use multicharge_solver_trialprod, only : dense_trialprod, trialprod
    use multicharge_solver_type, only : mchrg_solver_input, mchrg_solver_type
    implicit none
    private
@@ -75,13 +76,13 @@ end subroutine new_direct_solver
 
 
 !> Solve a dense symmetric linear system using LAPACK
-subroutine solve(self, amat, xvec, vrhs, error, ainv)
+subroutine solve(self, tprod, xvec, vrhs, error, ainv)
 
    !> Direct solver instance
    class(direct_solver), intent(in) :: self
 
-   !> Coefficient matrix, its leading size(xvec) block is symmetric
-   real(wp), intent(in), contiguous :: amat(:, :)
+   !> Trial product operator, the dense matrix is taken from its cache
+   class(trialprod), intent(in) :: tprod
 
    !> Right-hand side vector
    real(wp), intent(in) :: xvec(:)
@@ -105,9 +106,17 @@ subroutine solve(self, amat, xvec, vrhs, error, ainv)
       write(self%unit, "(a)")
    end if
 
-   ndim = size(xvec)
+   ! Factorization requires the explicitly stored dense matrix
+   select type (tprod)
+   class is (dense_trialprod)
+      ndim = size(xvec)
+      invmat = tprod%cache%amat(:ndim, :ndim)
+   class default
+      call fatal_error(error, "Direct solver requires a dense coefficient matrix.")
+      return
+   end select
+
    allocate(ipiv(ndim))
-   invmat = amat(:ndim, :ndim)
    vrhs(:) = xvec
 
    ! Factorize the coefficient matrix

@@ -15,6 +15,7 @@
 
 program main
    use, intrinsic :: iso_fortran_env, only: output_unit, error_unit, input_unit
+   use mctc_csrlist, only: csr_list, new_csr_list
    use mctc_cutoff, only: get_lattice_points
    use mctc_env, only : error_type, fatal_error, get_argument, wp
    use mctc_io, only: structure_type, read_structure, filetype, get_filetype
@@ -37,16 +38,18 @@ program main
    type(mchrg_cache) :: cache
    class(mchrg_solver_type), allocatable :: solver
    class(mchrg_solver_input), allocatable :: solver_input
+   type(csr_list), allocatable :: list
    logical :: egrad, qgrad, json, exist
    real(wp), allocatable :: trans(:, :)
    real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
    real(wp), allocatable :: qvec(:)
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
    real(wp), allocatable :: charge
+   real(wp), allocatable :: cutoff
    integer, allocatable :: verbosity
 
    call get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
-      & json, solver_input, verbosity, error)
+      & json, solver_input, cutoff, verbosity, error)
    if (allocated(error)) then
       write(error_unit, "(a)") error%message
       error stop
@@ -126,13 +129,23 @@ program main
       dqdL(:, :, :) = 0.0_wp
    end if
 
-   call model%update(mol, error, cache, trans, qcp=qgrad)
+   ! The cutoff is only set if the neighbour list representation is requested
+   if (allocated(cutoff)) then
+      allocate(list)
+      call new_csr_list(list, mol, error, cutoff=cutoff)
+      if (allocated(error)) then
+         write(error_unit, "(a)") error%message
+         error stop
+      end if
+   end if
+
+   call model%update(mol, error, cache, trans, qcp=qgrad, list=list)
    if (allocated(error)) then
       write(error_unit, "(a)") error%message
       error stop
    end if
 
-   call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, &
+   call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list, &
       & verbosity=verbosity, unit=output_unit)
    if (allocated(error)) then
       write(error_unit, "(a)") error%message
@@ -140,7 +153,8 @@ program main
    end if
 
    if (egrad) then
-      call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma)
+      call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma, &
+         & list)
       if (allocated(error)) then
          write(error_unit, "(a)") error%message
          error stop
@@ -190,6 +204,10 @@ subroutine help(unit)
       "-it, -maxiter, --maxiter <int>", "Provide the maximal number of CG iterations", &
       "-acc, --acc <real>", &
       & "Factor scaling the CG residual tolerance of 1.0e-12 (default: 1.0)", &
+      "-nlist, --nlist", &
+      & "Use the sparse neighbour list with the cg solver (eeqbc only)", &
+      "-cutoff, --cutoff <real>", &
+      & "Neighbour list cutoff in Bohr (default: 29.0)", &
       "-g, -eg, -grad, --grad, -egrad, --egrad", &
       & "Evaluate molecular energy gradient and virial.", &
       "-qg, -qgrad, --qgrad", "Evaluate molecular charge gradient and virial.", &
@@ -215,7 +233,7 @@ subroutine version(unit)
 end subroutine version
 
 subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
-   & json, solver_input, verbosity, error)
+   & json, solver_input, cutoff, verbosity, error)
 
    !> Input file name
    character(len=:), allocatable, intent(out) :: input
@@ -241,13 +259,20 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
    !> Solver input configuration
    class(mchrg_solver_input), allocatable, intent(out) :: solver_input
 
+   !> Neighbour list cutoff, only allocated if the neighbour list is requested
+   real(wp), allocatable, intent(out) :: cutoff
+
    !> Verbosity level
    integer, allocatable, intent(out) :: verbosity
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   !> Default neighbour list cutoff
+   real(wp), parameter :: cutoff_def = 29.0_wp
+
    integer :: iarg, narg, iostat
+   logical :: use_nlist
    character(len=:), allocatable :: arg, solver_name
    integer, allocatable :: maxiter
    real(wp), allocatable :: accuracy
@@ -256,6 +281,7 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
    egrad = .false.
    qgrad = .false.
    json = .false.
+   use_nlist = .false.
    iarg = 0
    verbosity = 1
    narg = command_argument_count()
@@ -372,13 +398,39 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
             call fatal_error(error, "Invalid accuracy")
             exit
          end if
+      case("-nlist", "--nlist")
+         use_nlist = .true.
+      case("-cutoff", "--cutoff")
+         if (.not. allocated(cutoff)) allocate(cutoff)
+         iarg = iarg + 1
+         call get_argument(iarg, arg)
+         if (.not. allocated(arg)) then
+            call fatal_error(error, "Missing argument for neighbour list cutoff")
+            exit
+         end if
+         read(arg, *, iostat=iostat) cutoff
+         if (iostat /= 0 .or. .not. cutoff > 0.0_wp) then
+            call fatal_error(error, "Invalid neighbour list cutoff")
+            exit
+         end if
       end select
    end do
    if (allocated(error)) return
 
-   ! Default solver is direct
+   if (allocated(cutoff) .and. .not. use_nlist) then
+      call fatal_error(error, "Neighbour list cutoff can only be used "//&
+         & "together with the neighbour list.")
+      return
+   end if
+   if (use_nlist .and. .not. allocated(cutoff)) cutoff = cutoff_def
+
+   ! Default solver is direct, the neighbour list requires the cg solver
    if (.not. allocated(solver_input)) then
-      allocate(direct_input :: solver_input)
+      if (use_nlist) then
+         allocate(cg_input :: solver_input)
+      else
+         allocate(direct_input :: solver_input)
+      end if
    end if
 
    if (allocated(verbosity)) solver_input%verbosity = verbosity
@@ -397,6 +449,11 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, charge, &
          solver_input%accuracy = accuracy
       end if
    type is (direct_input)
+      if (use_nlist) then
+         call fatal_error(error, &
+            & "The neighbour list can only be used with the cg solver.")
+         return
+      end if
       if (allocated(maxiter) .or. allocated(accuracy)) then
          call fatal_error(error, "Maximal number of iterations and accuracy "//&
             & "can only be used with the cg solver.")

@@ -16,7 +16,8 @@
 module test_solver
    use mctc_env, only : wp
    use mctc_env_testing, only : new_unittest, unittest_type, error_type, test_failed
-   use multicharge_solver, only : new_mchrg_solver
+   use multicharge_model_cache, only : mchrg_cache
+   use multicharge_solver, only : new_mchrg_solver, trialprod, dense_trialprod
    use multicharge_solver_cg, only : cg_solver, new_cg_solver, cg_input
    use multicharge_solver_direct, only : direct_solver, new_direct_solver, &
       & direct_input
@@ -34,6 +35,21 @@ module test_solver
    !> Solver input unknown to the solver factory
    type, extends(mchrg_solver_input) :: unknown_input
    end type unknown_input
+
+   !> Matrix-free shifted 1D Laplacian, tridiagonal with 2 + shift and -1
+   type, extends(trialprod) :: laplace_trialprod
+
+      !> Diagonal shift keeping the operator positive definite
+      real(wp) :: shift = 0.5_wp
+   contains
+
+      !> Apply the shifted Laplacian to a trial vector
+      procedure :: multiply => laplace_multiply
+
+      !> Diagonal of the shifted Laplacian
+      procedure :: get_diagonal => laplace_diagonal
+
+   end type laplace_trialprod
 
 
 contains
@@ -58,6 +74,7 @@ subroutine collect_solver(testsuite)
       & new_unittest("cg-breakdown", test_cg_breakdown), &
       & new_unittest("cg-verbosity", test_cg_verbosity), &
       & new_unittest("cg-laplacian", test_cg_laplacian), &
+      & new_unittest("cg-matrix-free", test_cg_matrix_free), &
       & new_unittest("cg-preconditioner", test_cg_preconditioner), &
       & new_unittest("cg-small-rhs", test_cg_small_rhs), &
       & new_unittest("direct-inverse", test_direct_inverse), &
@@ -68,6 +85,75 @@ subroutine collect_solver(testsuite)
       & ]
 
 end subroutine collect_solver
+
+
+!> Solve a linear system given by its dense coefficient matrix
+subroutine solve_dense(solver, amat, xvec, vrhs, error, ainv)
+
+   !> Linear system solver
+   class(mchrg_solver_type), intent(in) :: solver
+
+   !> Dense coefficient matrix of the linear system
+   real(wp), intent(in) :: amat(:, :)
+
+   !> Right-hand side vector
+   real(wp), intent(in), contiguous :: xvec(:)
+
+   !> Solution vector
+   real(wp), intent(out), contiguous :: vrhs(:)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Optional inverse of the coefficient matrix
+   real(wp), intent(out), contiguous, optional :: ainv(:, :)
+
+   type(mchrg_cache), target :: cache
+   type(dense_trialprod) :: tprod
+
+   cache%amat = amat
+   tprod%cache => cache
+   call solver%solve(tprod, xvec, vrhs, error, ainv)
+
+end subroutine solve_dense
+
+
+!> Apply the shifted 1D Laplacian to a trial vector without storing a matrix
+subroutine laplace_multiply(self, x, y)
+
+   !> Matrix-free Laplacian operator
+   class(laplace_trialprod), intent(in) :: self
+
+   !> Trial vector
+   real(wp), intent(in) :: x(:)
+
+   !> Resulting vector
+   real(wp), intent(out) :: y(:)
+
+   integer :: i, n
+
+   n = size(x)
+   do i = 1, n
+      y(i) = (2.0_wp + self%shift) * x(i)
+      if (i > 1) y(i) = y(i) - x(i - 1)
+      if (i < n) y(i) = y(i) - x(i + 1)
+   end do
+
+end subroutine laplace_multiply
+
+
+!> Diagonal of the shifted 1D Laplacian
+subroutine laplace_diagonal(self, diag)
+
+   !> Matrix-free Laplacian operator
+   class(laplace_trialprod), intent(in) :: self
+
+   !> Leading diagonal elements of the matrix
+   real(wp), intent(out) :: diag(:)
+
+   diag(:) = 2.0_wp + self%shift
+
+end subroutine laplace_diagonal
 
 
 !> Check that a solution satisfies the linear system
@@ -139,7 +225,7 @@ subroutine test_cg_identity_2x2(error)
    vrhs = [0.0_wp, 0.0_wp]
 
    ! Solve iteratively
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference direct solver
@@ -153,7 +239,7 @@ subroutine test_cg_identity_2x2(error)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
    expected = [0.0_wp, 0.0_wp]
-   call solver%solve(amat=amat, xvec=xvec, vrhs=expected, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=expected, error=error)
 
    ! Check solution
    if (any(abs(vrhs - expected) > thr)) then
@@ -209,7 +295,7 @@ subroutine test_cg_diagonal_5x5(error)
    vrhs = [0.0_wp, 0.0_wp, 0.0_wp, 0.0_wp, 0.0_wp]
 
    ! Solve
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference direct solver
@@ -223,7 +309,7 @@ subroutine test_cg_diagonal_5x5(error)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
    expected = [0.0_wp, 0.0_wp, 0.0_wp, 0.0_wp, 0.0_wp]
-   call solver%solve(amat=amat, xvec=xvec, vrhs=expected, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=expected, error=error)
 
    ! Check solution
    if (any(abs(vrhs - expected) > thr)) then
@@ -276,7 +362,7 @@ subroutine test_cg_spd_small(error)
    vrhs = [0.0_wp, 0.0_wp, 0.0_wp]
 
    ! Solve
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference direct solver
@@ -290,7 +376,7 @@ subroutine test_cg_spd_small(error)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
    expected = [1.0_wp, 1.0_wp, 1.0_wp]
-   call solver%solve(amat=amat, xvec=xvec, vrhs=expected, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=expected, error=error)
 
    ! Check solution
    if (any(abs(vrhs - expected) > thr)) then
@@ -361,7 +447,7 @@ subroutine test_cg_spd_large(error)
    xvec = b
 
    ! Solve
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference direct solver
@@ -376,7 +462,7 @@ subroutine test_cg_spd_large(error)
    if (allocated(error)) return
 
    ! Reference solution
-   call solver%solve(amat=amat, xvec=xvec, vrhs=expected, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=expected, error=error)
 
    ! Check solution
    if (any(abs(vrhs - expected) / max(1.0_wp, abs(expected)) > thr_rel)) then
@@ -438,7 +524,7 @@ subroutine test_cg_ill_conditioned(error)
    xvec = b
 
    ! Solve
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference direct solver
@@ -453,7 +539,7 @@ subroutine test_cg_ill_conditioned(error)
    if (allocated(error)) return
 
    ! Reference solution
-   call solver%solve(amat=amat, xvec=xvec, vrhs=expected, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=expected, error=error)
 
    ! Check solution
    if (any(abs(vrhs - expected) / max(1.0_wp, abs(expected)) > thr_rel)) then
@@ -510,7 +596,7 @@ subroutine test_cg_zero_rhs(error)
    expected = 0.0_wp
 
    ! Solve
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference direct solver
@@ -525,7 +611,7 @@ subroutine test_cg_zero_rhs(error)
    if (allocated(error)) return
 
    ! Reference solution
-   call solver%solve(amat=amat, xvec=xvec, vrhs=expected, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=expected, error=error)
 
    ! Check solution
    if (any(abs(vrhs - expected) / max(1.0_wp, abs(expected)) > thr_rel)) then
@@ -624,7 +710,7 @@ subroutine test_cg_random_spd(error)
    xvec = b
 
    ! Solve
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference direct solver
@@ -639,7 +725,7 @@ subroutine test_cg_random_spd(error)
    if (allocated(error)) return
 
    ! Reference solution
-   call solver%solve(amat=amat, xvec=xvec, vrhs=expected, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=expected, error=error)
 
    ! Check solution
    if (any(abs(vrhs - expected) / max(1.0_wp, abs(expected)) > thr_rel)) then
@@ -696,7 +782,7 @@ subroutine test_cg_invalid_input(error)
    deallocate(input%accuracy)
    call new_cg_solver(solver, input, error)
    if (allocated(error)) return
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, &
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, &
       & error=solve_error)
    if (.not. allocated(solve_error)) then
       call test_failed(error, "CG returned an inverse matrix")
@@ -727,7 +813,7 @@ subroutine test_cg_not_converged(error)
    call new_cg_solver(solver, input, error)
    if (allocated(error)) return
    vrhs = 0.0_wp
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
    if (.not. allocated(solve_error)) then
       call test_failed(error, "CG did not report a missing convergence")
    end if
@@ -755,7 +841,7 @@ subroutine test_cg_breakdown(error)
       & 1.0_wp, 1.0_wp], [n, n])
    xvec = [1.0_wp, -1.0_wp]
    vrhs = 0.0_wp
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
    if (.not. allocated(solve_error)) then
       call test_failed(error, &
          & "CG did not report a breakdown for a singular matrix")
@@ -766,7 +852,7 @@ subroutine test_cg_breakdown(error)
    amat = reshape([1.0_wp, 2.0_wp, &
       & 2.0_wp, 1.0_wp], [n, n])
    xvec = [1.0_wp, -1.0_wp]
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
    if (.not. allocated(solve_error)) then
       call test_failed(error, &
          & "CG did not report a breakdown for an indefinite matrix")
@@ -798,7 +884,7 @@ subroutine test_cg_verbosity(error)
       input%unit = unit
       call new_cg_solver(solver, input, error)
       if (allocated(error)) exit
-      call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+      call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
       if (allocated(error)) exit
       call check_residual(error, amat, xvec, vrhs, &
          & "CG solution does not satisfy the linear system")
@@ -836,12 +922,12 @@ subroutine test_cg_laplacian(error)
    input%cgtol = 1.0e-15_wp
    call new_cg_solver(cg, input, error)
    if (allocated(error)) return
-   call cg%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(cg, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    ! Reference from the direct solver
    call new_direct_solver(direct, direct_input())
-   call direct%solve(amat=amat, xvec=xvec, vrhs=vref, error=error)
+   call solve_dense(direct, amat=amat, xvec=xvec, vrhs=vref, error=error)
    if (allocated(error)) return
 
    call check_residual(error, amat, xvec, vrhs, &
@@ -855,6 +941,65 @@ subroutine test_cg_laplacian(error)
    end if
 
 end subroutine test_cg_laplacian
+
+
+!> Test: CG solves a matrix-free system given only by its trial product
+subroutine test_cg_matrix_free(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   integer, parameter :: n = 50
+   real(wp), parameter :: shift = 0.5_wp
+   real(wp) :: amat(n, n), xvec(n), vrhs(n), vref(n)
+   integer :: i
+   type(cg_input) :: input
+   type(cg_solver) :: cg
+   type(direct_solver) :: direct
+   type(laplace_trialprod) :: tprod
+   type(error_type), allocatable :: solve_error
+
+   tprod%shift = shift
+   do i = 1, n
+      xvec(i) = sin(real(i, wp))
+   end do
+
+   input%cgtol = 1.0e-15_wp
+   call new_cg_solver(cg, input, error)
+   if (allocated(error)) return
+   call cg%solve(tprod=tprod, xvec=xvec, vrhs=vrhs, error=error)
+   if (allocated(error)) return
+
+   ! Reference from the direct solver on the equivalent dense matrix
+   amat = 0.0_wp
+   do i = 1, n
+      amat(i, i) = 2.0_wp + shift
+      if (i > 1) amat(i, i - 1) = -1.0_wp
+      if (i < n) amat(i, i + 1) = -1.0_wp
+   end do
+   call new_direct_solver(direct, direct_input())
+   call solve_dense(direct, amat=amat, xvec=xvec, vrhs=vref, error=error)
+   if (allocated(error)) return
+
+   call check_residual(error, amat, xvec, vrhs, &
+      & "Matrix-free CG solution does not satisfy the linear system")
+   if (allocated(error)) return
+
+   if (any(abs(vrhs - vref) > thr1)) then
+      call test_failed(error, "Matrix-free CG differs from the direct solution")
+      print"(a)", "Difference:"
+      print"(5es21.14)", vrhs - vref
+      return
+   end if
+
+   ! The direct solver needs an explicitly stored matrix
+   call direct%solve(tprod=tprod, xvec=xvec, vrhs=vref, error=solve_error)
+   if (.not. allocated(solve_error)) then
+      call test_failed(error, &
+         & "Direct solver accepted an operator without a dense matrix")
+   end if
+
+end subroutine test_cg_matrix_free
 
 
 !> Test: The Jacobi preconditioner makes a badly scaled system solvable
@@ -889,7 +1034,7 @@ subroutine test_cg_preconditioner(error)
 
    ! Reference from the direct solver
    call new_direct_solver(direct, direct_input())
-   call direct%solve(amat=amat, xvec=xvec, vrhs=vref, error=error)
+   call solve_dense(direct, amat=amat, xvec=xvec, vrhs=vref, error=error)
    if (allocated(error)) return
 
    input%cgmiter = maxiter
@@ -897,7 +1042,7 @@ subroutine test_cg_preconditioner(error)
    call new_cg_solver(cg, input, error)
    if (allocated(error)) return
 
-   call cg%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(cg, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    if (norm2(vrhs - vref) > thr_rel * norm2(vref)) then
@@ -936,7 +1081,7 @@ subroutine test_cg_small_rhs(error)
    call new_cg_solver(solver, input, error)
    if (allocated(error)) return
 
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
    if (allocated(error)) return
 
    rel_res = norm2(matmul(amat, vrhs) - xvec) / norm2(xvec)
@@ -956,7 +1101,7 @@ subroutine test_cg_small_rhs(error)
       return
    end if
 
-   call solver%solve(amat=amat, xvec=xvec_small, vrhs=vrhs_small, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec_small, vrhs=vrhs_small, error=error)
    if (allocated(error)) return
 
    rel_res_small = norm2(matmul(amat, vrhs_small) - xvec_small) &
@@ -1011,9 +1156,9 @@ subroutine test_direct_inverse(error)
    xvec = [1.0_wp, -2.0_wp, 0.5_wp, 0.0_wp]
 
    call new_direct_solver(solver, input)
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vref, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vref, error=error)
    if (allocated(error)) return
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, error=error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, error=error)
    if (allocated(error)) return
 
    unity = matmul(amat, ainv)
@@ -1056,14 +1201,14 @@ subroutine test_direct_singular(error)
 
    call new_direct_solver(solver, input)
    vrhs = 0.0_wp
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=solve_error)
    if (.not. allocated(solve_error)) then
       call test_failed(error, "Direct solver accepted a singular matrix")
       return
    end if
 
    vrhs = 0.0_wp
-   call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, &
+   call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, &
       & error=solve_error)
    if (.not. allocated(solve_error)) then
       call test_failed(error, "Direct solver inverted a singular matrix")
@@ -1096,13 +1241,13 @@ subroutine test_direct_verbosity(error)
       input%verbosity = verbosity
       input%unit = unit
       call new_direct_solver(solver, input)
-      call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, error=error)
+      call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, error=error)
       if (allocated(error)) exit
       call check_residual(error, amat, xvec, vrhs, &
          & "Direct solution does not satisfy the linear system")
       if (allocated(error)) exit
 
-      call solver%solve(amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, error=error)
+      call solve_dense(solver, amat=amat, xvec=xvec, vrhs=vrhs, ainv=ainv, error=error)
       if (allocated(error)) exit
       call check_residual(error, amat, xvec, vrhs, &
          & "Direct solution with inverse does not satisfy the linear system")

@@ -34,6 +34,12 @@ Provide the maximal number of CG iterations
 *-acc, --acc* _real_::
 Factor scaling the CG residual tolerance of 1.0e-12 (default: 1.0)
 
+*-nlist, --nlist*::
+Use the sparse neighbour list with the cg solver (eeqbc only, not compatible with the charge gradient)
+
+*-cutoff, --cutoff* _real_::
+Neighbour list cutoff in Bohr (default: 29.0)
+
 *-g, -eg, -grad, --grad, -egrad, --egrad*::
 Evaluate molecular energy gradient and virial.
 

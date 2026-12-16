@@ -19,6 +19,7 @@
 !> Cache for charge models
 module multicharge_model_cache
    use mctc_env, only : wp
+   use mctc_wignerseitz, only : wignerseitz_cell
    use multicharge_ewald, only : ewald_data
    implicit none
    private
@@ -38,6 +39,10 @@ module multicharge_model_cache
       !> Geometry and lattice translations for periodic Ewald summation (EEQ)
       type(ewald_data) :: ewald
 
+      !> Wigner-Seitz cell of a CSR neighbour list generated together with it,
+      !> set by the caller before the cache is updated
+      type(wignerseitz_cell) :: wsc
+
       !> Lattice translations within the bond capacitance cutoff (EEQ-BC)
       real(wp), allocatable :: dtrans(:, :)
 
@@ -47,11 +52,17 @@ module multicharge_model_cache
       !> Full Maxwell capacitance matrix
       real(wp), allocatable :: cmat(:, :)
 
+      !> Maxwell capacitance matrix in the sparsity pattern of the CSR list
+      real(wp), allocatable :: clist(:)
+
       !> Store tmp array from xvec calculation for reuse
       real(wp), allocatable :: xtmp(:)
 
       !> Coulomb matrix
       real(wp), allocatable :: amat(:, :)
+
+      !> Coulomb matrix in the sparsity pattern of the CSR list
+      real(wp), allocatable :: alist(:)
 
       !> Inverse of amat
       real(wp), allocatable :: ainv(:, :)
@@ -98,11 +109,14 @@ subroutine wipe_cache(cache)
    if (allocated(cache%cn)) deallocate(cache%cn)
    if (allocated(cache%cntrans)) deallocate(cache%cntrans)
    cache%ewald = ewald_data()
+   cache%wsc = wignerseitz_cell()
    if (allocated(cache%dtrans)) deallocate(cache%dtrans)
    if (allocated(cache%qloc)) deallocate(cache%qloc)
    if (allocated(cache%cmat)) deallocate(cache%cmat)
+   if (allocated(cache%clist)) deallocate(cache%clist)
    if (allocated(cache%xtmp)) deallocate(cache%xtmp)
    if (allocated(cache%amat)) deallocate(cache%amat)
+   if (allocated(cache%alist)) deallocate(cache%alist)
    if (allocated(cache%ainv)) deallocate(cache%ainv)
    if (allocated(cache%vrhs)) deallocate(cache%vrhs)
    if (allocated(cache%uvec)) deallocate(cache%uvec)

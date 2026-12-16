@@ -19,6 +19,7 @@
 !> Base types for the linear system solvers
 module multicharge_solver_type
    use mctc_env, only : error_type, wp
+   use multicharge_solver_trialprod, only : trialprod
    implicit none
    private
 
@@ -41,14 +42,14 @@ module multicharge_solver_type
 
    abstract interface
       !> Solve the linear system of equations
-      subroutine solve(self, amat, xvec, vrhs, error, ainv)
-         import :: mchrg_solver_type, error_type, wp
+      subroutine solve(self, tprod, xvec, vrhs, error, ainv)
+         import :: mchrg_solver_type, trialprod, error_type, wp
 
          !> Solver instance
          class(mchrg_solver_type), intent(in) :: self
 
-         !> Coefficient matrix, its leading size(xvec) block is solved
-         real(wp), intent(in), contiguous :: amat(:, :)
+         !> Trial product operator, the leading size(xvec) block of its matrix is solved
+         class(trialprod), intent(in) :: tprod
 
          !> Right-hand side vector
          real(wp), intent(in) :: xvec(:)

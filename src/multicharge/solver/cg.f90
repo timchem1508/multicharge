@@ -21,7 +21,8 @@
 module multicharge_solver_cg
    use, intrinsic :: iso_fortran_env, only : output_unit
    use mctc_env, only : error_type, fatal_error, wp
-   use multicharge_blas, only : axpy, dot, scal, symv
+   use multicharge_blas, only : axpy, dot, scal
+   use multicharge_solver_trialprod, only : trialprod
    use multicharge_solver_type, only : mchrg_solver_input, mchrg_solver_type
    implicit none
    private
@@ -118,13 +119,13 @@ end subroutine new_cg_solver
 
 
 !> Solve a linear system with the Jacobi-preconditioned CG method
-subroutine solve(self, amat, xvec, vrhs, error, ainv)
+subroutine solve(self, tprod, xvec, vrhs, error, ainv)
 
    !> Conjugate gradient solver instance
    class(cg_solver), intent(in) :: self
 
-   !> Coefficient matrix, its leading size(xvec) block is SPD
-   real(wp), intent(in), contiguous :: amat(:, :)
+   !> Trial product operator, the leading size(xvec) block of its matrix is SPD
+   class(trialprod), intent(in) :: tprod
 
    !> Right-hand side vector
    real(wp), intent(in) :: xvec(:)
@@ -138,7 +139,7 @@ subroutine solve(self, amat, xvec, vrhs, error, ainv)
    !> Inverse matrix, not available for the iterative solver
    real(wp), intent(out), optional :: ainv(:, :)
 
-   integer :: it, ic, ndim
+   integer :: it, ndim
    logical :: converged
    real(wp) :: xvecnorm, resnorm, rel_resnorm
    real(wp) :: denom, step, updfact, resdot_old, resdot_new
@@ -154,15 +155,14 @@ subroutine solve(self, amat, xvec, vrhs, error, ainv)
    allocate(prec(ndim), res(ndim), dir(ndim), precres(ndim), adir(ndim))
 
    ! Jacobi preconditioner
-   do ic = 1, ndim
-      prec(ic) = 1.0_wp / max(amat(ic, ic), prec_min)
-   end do
+   call tprod%get_diagonal(prec)
+   prec(:) = 1.0_wp / max(prec, prec_min)
 
    ! Jacobi initial guess
    vrhs(:) = prec * xvec
 
    ! Initial residual and preconditioned residual
-   call symv(amat, vrhs, adir, n=ndim)
+   call tprod%multiply(vrhs, adir)
    res(:) = xvec - adir
    precres(:) = prec * res
    dir(:) = precres
@@ -200,7 +200,7 @@ subroutine solve(self, amat, xvec, vrhs, error, ainv)
          return
       end if
 
-      call symv(amat, dir, adir, n=ndim)
+      call tprod%multiply(dir, adir)
 
       ! Non-positive curvature breaks down the iteration
       denom = dot(dir, adir)

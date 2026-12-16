@@ -22,6 +22,7 @@
 !> and S. Grimme, *J. Chem. Phys.*, **2019**, 150, 154122.
 !> DOI: [10.1063/1.5090222](https://dx.doi.org/10.1063/1.5090222)
 module multicharge_model_eeq
+   use mctc_csrlist, only: csr_list
    use mctc_cutoff, only: get_lattice_points
    use mctc_env, only: error_type, fatal_error, wp
    use mctc_io, only: structure_type
@@ -137,7 +138,7 @@ end subroutine new_eeq_model
 
 
 !> Store the coordination numbers and set up the periodic environment
-subroutine update(self, mol, error, cache, trans, qcp)
+subroutine update(self, mol, error, cache, trans, qcp, list)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -157,7 +158,16 @@ subroutine update(self, mol, error, cache, trans, qcp)
    !> Prepare the charge response with the CN derivatives
    logical, intent(in), optional :: qcp
 
+   !> Optional CSR neighbour list, not supported by this model
+   type(csr_list), intent(in), optional :: list
+
    logical :: deriv
+
+   if (present(list)) then
+      call fatal_error(error, "The neighbour list representation is not "//&
+         & "supported by the EEQ model")
+      return
+   end if
 
    deriv = .false.
    if (present(qcp)) deriv = qcp
@@ -194,7 +204,7 @@ end subroutine update
 
 
 !> Evaluate the right-hand side (electronegativity vector)
-subroutine get_xvec(self, mol, cache, xvec)
+subroutine get_xvec(self, mol, cache, xvec, list)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -207,6 +217,9 @@ subroutine get_xvec(self, mol, cache, xvec)
 
    !> Electronegativity vector, total charge in the last entry
    real(wp), intent(out) :: xvec(:)
+
+   !> Optional CSR neighbour list, not supported by this model
+   type(csr_list), intent(in), optional :: list
 
    integer :: iat, izp
    real(wp) :: tmp
@@ -261,7 +274,7 @@ end subroutine get_xvec_derivs
 
 
 !> Evaluate the Coulomb matrix
-subroutine get_coulomb_matrix(self, mol, cache)
+subroutine get_coulomb_matrix(self, mol, cache, list)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -271,6 +284,9 @@ subroutine get_coulomb_matrix(self, mol, cache)
 
    !> Cache for the charge model
    type(mchrg_cache), intent(inout) :: cache
+
+   !> Optional CSR neighbour list, not supported by this model
+   type(csr_list), intent(in), optional :: list
 
    ! Bordered by the total charge constraint
    if (.not. allocated(cache%amat)) then
@@ -677,7 +693,8 @@ end subroutine get_damat_dir
 
 
 !> Add alpha p^T (dA/dR q) + beta p^T dx/dR at the cached charges q
-subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta)
+subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta, &
+   & list)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -706,8 +723,17 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta)
    !> Scaling factor of the electronegativity derivatives
    real(wp), intent(in) :: beta
 
+   !> Optional CSR neighbour list, not supported by this model
+   type(csr_list), intent(in), optional :: list
+
    integer :: iat, izp
    real(wp), allocatable :: cnacc(:), gtmp(:, :), stmp(:, :)
+
+   if (present(list)) then
+      call fatal_error(error, "The neighbour list representation is not "//&
+         & "supported by the EEQ model")
+      return
+   end if
 
    ! Coulomb matrix derivatives
    if (any(mol%periodic)) then
