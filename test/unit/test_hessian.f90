@@ -29,6 +29,8 @@ module test_hessian
 
    public :: collect_hessian
 
+   real(wp), parameter :: thr1 = 1.0e5_wp * epsilon(1.0_wp)
+
    integer, parameter :: num_atom(1) = [8]
    real(wp), parameter :: xyz_atom(3, 1) = reshape([0.0_wp, 0.0_wp, 0.0_wp], [3, 1])
 
@@ -131,7 +133,7 @@ subroutine test_eeq_molecule(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "MB16-43", "01")
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*10)
 
 end subroutine test_eeq_molecule
 
@@ -145,7 +147,7 @@ subroutine test_eeqbc_molecule(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "MB16-43", "01")
-   call check_hessian(error, mol, mchrg_model%eeqbc2025)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, thr_in=thr1*10)
 
 end subroutine test_eeqbc_molecule
 
@@ -159,7 +161,7 @@ subroutine test_eeq_efield(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "MB16-43", "01")
-   call check_hessian(error, mol, mchrg_model%eeq2019, efield=efield)
+   call check_hessian(error, mol, mchrg_model%eeq2019, efield=efield, thr_in=thr1*10)
 
 end subroutine test_eeq_efield
 
@@ -173,7 +175,7 @@ subroutine test_eeqbc_efield(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "MB16-43", "01")
-   call check_hessian(error, mol, mchrg_model%eeqbc2025, efield=efield)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, efield=efield, thr_in=thr1*10)
 
 end subroutine test_eeqbc_efield
 
@@ -187,7 +189,7 @@ subroutine test_eeq_cn_cap(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "MB16-43", "01")
-   call check_hessian(error, mol, mchrg_model%eeq2019, cn_cut=2.5_wp)
+   call check_hessian(error, mol, mchrg_model%eeq2019, cn_cut=2.5_wp, thr_in=thr1*10)
 
 end subroutine test_eeq_cn_cap
 
@@ -201,7 +203,7 @@ subroutine test_eeqbc_cn_cap(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "MB16-43", "01")
-   call check_hessian(error, mol, mchrg_model%eeqbc2025, cn_cut=2.5_wp)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, cn_cut=2.5_wp, thr_in=thr1*10)
 
 end subroutine test_eeqbc_cn_cap
 
@@ -215,7 +217,7 @@ subroutine test_eeq_charged(error)
    type(structure_type) :: mol
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp)
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*10)
 
 end subroutine test_eeq_charged
 
@@ -229,7 +231,7 @@ subroutine test_eeqbc_charged(error)
    type(structure_type) :: mol
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp)
-   call check_hessian(error, mol, mchrg_model%eeqbc2025)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, thr_in=thr1*10)
 
 end subroutine test_eeqbc_charged
 
@@ -272,7 +274,7 @@ subroutine test_eeq_1d(error)
 
    call new(mol, num_tri, xyz_wire, lattice=lat_wire, &
       & periodic=[.false., .true., .false.])
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*10)
 
 end subroutine test_eeq_1d
 
@@ -287,7 +289,7 @@ subroutine test_eeq_1d_halfcell(error)
 
    call new(mol, num_di, xyz_half, lattice=lat_orth, &
       & periodic=[.true., .false., .false.])
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*100)
 
 end subroutine test_eeq_1d_halfcell
 
@@ -302,7 +304,7 @@ subroutine test_eeqbc_1d(error)
 
    call new(mol, num_tri, xyz_wire, charge=1.0_wp, lattice=lat_wire, &
       & periodic=[.false., .true., .false.])
-   call check_hessian(error, mol, mchrg_model%eeqbc2025)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, thr_in=thr1*10)
 
 end subroutine test_eeqbc_1d
 
@@ -317,7 +319,7 @@ subroutine test_eeq_2d(error)
 
    call new(mol, num_tri, xyz_slab, lattice=lat_slab, &
       & periodic=[.true., .false., .true.])
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*10)
 
 end subroutine test_eeq_2d
 
@@ -332,7 +334,7 @@ subroutine test_eeq_2d_halfcell(error)
 
    call new(mol, num_di, xyz_half, lattice=lat_orth, &
       & periodic=[.true., .true., .false.])
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*100)
 
 end subroutine test_eeq_2d_halfcell
 
@@ -347,7 +349,7 @@ subroutine test_eeqbc_2d(error)
 
    call new(mol, num_tri, xyz_slab, charge=-1.0_wp, lattice=lat_slab, &
       & periodic=[.true., .false., .true.])
-   call check_hessian(error, mol, mchrg_model%eeqbc2025)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, thr_in=thr1*10)
 
 end subroutine test_eeqbc_2d
 
@@ -362,7 +364,7 @@ subroutine test_eeq_3d(error)
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
       & periodic=[.true., .true., .true.])
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*10)
 
 end subroutine test_eeq_3d
 
@@ -377,7 +379,7 @@ subroutine test_eeqbc_3d(error)
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
       & periodic=[.true., .true., .true.])
-   call check_hessian(error, mol, mchrg_model%eeqbc2025)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, thr_in=thr1*10)
 
 end subroutine test_eeqbc_3d
 
@@ -392,7 +394,7 @@ subroutine test_eeq_3d_efield(error)
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
       & periodic=[.true., .true., .true.])
-   call check_hessian(error, mol, mchrg_model%eeq2019, efield=efield)
+   call check_hessian(error, mol, mchrg_model%eeq2019, efield=efield, thr_in=thr1*10)
 
 end subroutine test_eeq_3d_efield
 
@@ -407,7 +409,7 @@ subroutine test_eeqbc_3d_efield(error)
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
       & periodic=[.true., .true., .true.])
-   call check_hessian(error, mol, mchrg_model%eeqbc2025, efield=efield)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, efield=efield, thr_in=thr1*10)
 
 end subroutine test_eeqbc_3d_efield
 
@@ -422,7 +424,7 @@ subroutine test_eeq_3d_cn_cap(error)
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
       & periodic=[.true., .true., .true.])
-   call check_hessian(error, mol, mchrg_model%eeq2019, cn_cut=2.5_wp)
+   call check_hessian(error, mol, mchrg_model%eeq2019, cn_cut=2.5_wp, thr_in=thr1*10)
 
 end subroutine test_eeq_3d_cn_cap
 
@@ -437,7 +439,7 @@ subroutine test_eeqbc_3d_cn_cap(error)
 
    call new(mol, num_tri, xyz_tri, charge=1.0_wp, lattice=lat_3d, &
       & periodic=[.true., .true., .true.])
-   call check_hessian(error, mol, mchrg_model%eeqbc2025, cn_cut=2.5_wp)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, cn_cut=2.5_wp, thr_in=thr1*10)
 
 end subroutine test_eeqbc_3d_cn_cap
 
@@ -451,7 +453,7 @@ subroutine test_eeq_3d_urea(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "X23", "urea")
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*10)
 
 end subroutine test_eeq_3d_urea
 
@@ -465,7 +467,7 @@ subroutine test_eeqbc_3d_urea(error)
    type(structure_type) :: mol
 
    call get_structure(mol, "X23", "urea")
-   call check_hessian(error, mol, mchrg_model%eeqbc2025)
+   call check_hessian(error, mol, mchrg_model%eeqbc2025, thr_in=thr1*10)
 
 end subroutine test_eeqbc_3d_urea
 
@@ -510,7 +512,7 @@ subroutine test_eeq_3d_halfcell(error)
 
    call new(mol, num_di, xyz_half, lattice=lat_orth, &
       & periodic=[.true., .true., .true.])
-   call check_hessian(error, mol, mchrg_model%eeq2019)
+   call check_hessian(error, mol, mchrg_model%eeq2019, thr_in=thr1*100)
 
 end subroutine test_eeq_3d_halfcell
 
@@ -531,7 +533,7 @@ end subroutine test_eeqbc_3d_halfcell
 
 
 !> Instantiate the requested charge model and verify its second response.
-subroutine check_hessian(error, mol, model_id, cn_cut, efield)
+subroutine check_hessian(error, mol, model_id, cn_cut, efield, thr_in)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -548,6 +550,9 @@ subroutine check_hessian(error, mol, model_id, cn_cut, efield)
    !> Optional external electric field
    real(wp), intent(in), optional :: efield(:)
 
+   !> Comparison threshold, defaults to thr1
+   real(wp), intent(in), optional :: thr_in
+
    class(mchrg_model_type), allocatable :: model
 
    select case (model_id)
@@ -562,13 +567,13 @@ subroutine check_hessian(error, mol, model_id, cn_cut, efield)
    if (allocated(error)) return
 
    if (present(cn_cut)) model%ncoord%cut = cn_cut
-   call check_response(error, mol, model, efield)
+   call check_response(error, mol, model, efield, thr_in=thr_in)
 
 end subroutine check_hessian
 
 
 !> Independent reference: central differences of the weighted first response.
-subroutine check_response(error, mol, model, efield)
+subroutine check_response(error, mol, model, efield, thr_in)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -582,13 +587,20 @@ subroutine check_response(error, mol, model, efield)
    !> Optional external electric field
    real(wp), intent(in), optional :: efield(:)
 
+   !> Comparison threshold, defaults to thr1
+   real(wp), intent(in), optional :: thr_in
+
    type(mchrg_cache) :: cache
-   real(wp), parameter :: step = 1.0e-4_wp
+   real(wp), parameter :: step = 5.0e-6_wp
    real(wp) :: xyz, delta, scale
    real(wp), allocatable :: q(:), weights(:), hess(:, :), numeric(:, :), again(:, :)
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :), plus(:)
    integer :: n, i, j, a, col
    character(len=100) :: message
+   real(wp) :: thr_
+
+   thr_ = thr1
+   if (present(thr_in)) thr_ = thr_in
 
    n = mol%nat
    allocate(q(n), weights(n), hess(3 * n, 3 * n), numeric(3 * n, 3 * n), &
@@ -623,7 +635,7 @@ subroutine check_response(error, mol, model, efield)
    end do
 
    delta = maxval(abs(hess - numeric))
-   if (delta > 1.0e-6_wp) then
+   if (delta > thr_) then
       write(message, "(a, es12.4)") &
          & "Weighted charge Hessian differs from finite differences: ", delta
       call test_failed(error, trim(message))
