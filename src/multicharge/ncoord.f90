@@ -21,20 +21,89 @@ module multicharge_ncoord
    use mctc_env, only : wp, i8
    use mctc_io, only : structure_type
    use mctc_ncoord, only : ncoord_type
-   use mctc_csrlist, only : csr_list, find_lower_start
+   use mctc_csrlist, only : csr_list, find_lower_start, reduce_list, &
+      & screening_type, sort_neighborlist
+   use multicharge_linal, only : get_transposed_positions
    use multicharge_model_cache, only : mchrg_cache
    implicit none
    private
 
-   public :: local_charge, update_ncoord_list, get_cn_entries_list
+   public :: cn_screening, cn_mirror, local_charge, update_ncoord_list
+
+
+   !> Screening by the counting functions of the CN and the local charges. A pair
+   !> is kept if the derivative of one of them w.r.t. the distance exceeds the
+   !> threshold within the cutoff of its coordination number.
+   type, extends(screening_type) :: cn_screening
+
+      !> Coordination number
+      class(ncoord_type), allocatable :: ncoord
+
+      !> Electronegativity weighted CN for local charge, only screened if allocated
+      class(ncoord_type), allocatable :: ncoord_en
+   contains
+
+      !> Check if a pair of atoms has CN or local charge derivatives
+      procedure :: check_pair => check_pair_cn
+
+   end type cn_screening
 
 
    !> Threshold of the CN and local charge derivatives on the neighborlist below
    !> which their products in the partial derivatives and the Hessian are skipped
    real(wp), parameter :: cnthr = epsilon(1.0_wp)**2
 
+   !> Sign of a mirrored CN derivative, dCN_i/dR_j = -dCN_j/dR_i for the
+   !> symmetric erf count without CN cap. The EN-weighted count of the local
+   !> charges is antisymmetric, its mirrored derivative keeps the sign.
+   real(wp), parameter :: cn_mirror = -1.0_wp
+
 
 contains
+
+
+!> Include a pair of atoms if the derivative of its contribution to the CN or to
+!> the local charge exceeds the screening threshold
+subroutine check_pair_cn(self, mol, iatom, jatom, r2, include)
+
+   !> Counting function screening instance
+   class(cn_screening), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Index of the first atom
+   integer, intent(in) :: iatom
+
+   !> Index of the second atom
+   integer, intent(in) :: jatom
+
+   !> Squared distance between the two atoms
+   real(wp), intent(in) :: r2
+
+   !> Return true if the pair should be included
+   logical, intent(out) :: include
+
+   integer :: izp, jzp
+   real(wp) :: r1
+
+   izp = mol%id(iatom)
+   jzp = mol%id(jatom)
+   r1 = sqrt(r2)
+
+   include = .false.
+   if (r2 <= self%ncoord%cutoff**2) then
+      include = abs(self%ncoord%get_en_factor(izp, jzp) &
+         & * self%ncoord%ncoord_dcount(izp, jzp, r1)) > self%thresh
+   end if
+   if (include .or. .not. allocated(self%ncoord_en)) return
+
+   if (r2 <= self%ncoord_en%cutoff**2) then
+      include = abs(self%ncoord_en%get_en_factor(izp, jzp) &
+         & * self%ncoord_en%ncoord_dcount(izp, jzp, r1)) > self%thresh
+   end if
+
+end subroutine check_pair_cn
 
 
 !> Local charges from the electronegativity weighted CN
@@ -111,26 +180,34 @@ subroutine update_ncoord_list(ncoord, ncoord_en, mol, cache, trans, deriv, list)
    !> Sorted neighborlist, half or complete, holds the pair arrays of the cache
    type(csr_list), intent(in) :: list
 
+   type(cn_screening) :: screen
    integer(i8) :: nnz
 
    ! Derivatives of a previous update may belong to another list, the transposed
-   ! positions and CN entries on the complete list are formed on first use
+   ! positions on the complete list are formed on first use
    if (allocated(cache%dcndrlist)) deallocate(cache%dcndrlist)
    if (allocated(cache%dqlocdrlist)) deallocate(cache%dqlocdrlist)
-   if (allocated(cache%cnmap)) deallocate(cache%cnmap)
+   if (allocated(cache%cnlist)) deallocate(cache%cnlist)
    if (allocated(cache%tpos)) deallocate(cache%tpos)
-   if (allocated(cache%cninl)) deallocate(cache%cninl)
-   if (allocated(cache%cnpos)) deallocate(cache%cnpos)
    cache%hinl = list%inl
 
    if (deriv) then
-      nnz = size(list%nlat, kind=i8)
+      ! The derivatives decay much faster than the pair distances of the list
+      screen%thresh = cnthr
+      allocate(screen%ncoord, source=ncoord)
+      if (allocated(ncoord_en)) allocate(screen%ncoord_en, source=ncoord_en)
+      allocate(cache%cnlist)
+      call reduce_list(list, screen, mol, cache%cnlist)
+      call sort_neighborlist(cache%cnlist)
+
+      nnz = size(cache%cnlist%nlat, kind=i8)
       allocate(cache%dcndrlist(3, nnz), cache%dqlocdrlist(3, nnz))
       call ncoord%get_coordination_number(mol, trans, cache%cn, &
-         & dcndL=cache%dcndL, list=list, dcndrlist=cache%dcndrlist)
+         & dcndL=cache%dcndL, list=cache%cnlist, dcndrlist=cache%dcndrlist)
       call local_charge(ncoord_en, mol, trans, cache%qloc, dqlocdL=cache%dqlocdL, &
-         & list=list, dqlocdrlist=cache%dqlocdrlist)
-      call compress_cn_derivs(cache%dcndrlist, cache%dqlocdrlist, cache%cnmap)
+         & list=cache%cnlist, dqlocdrlist=cache%dqlocdrlist)
+      if (.not. list%complete) call mirror_cn_derivs(cache%cnlist, &
+         & cache%dcndrlist, cache%dqlocdrlist)
    else
       call ncoord%get_coordination_number(mol, trans, cache%cn, list=list)
       call local_charge(ncoord_en, mol, trans, cache%qloc, list=list)
@@ -139,141 +216,53 @@ subroutine update_ncoord_list(ncoord, ncoord_en, mol, cache, trans, deriv, list)
 end subroutine update_ncoord_list
 
 
-!> Compress the CN and local charge derivatives on a list to the entries above
-!> cnthr, the derivatives decay much faster than the pair distances of the list
-subroutine compress_cn_derivs(dcndrlist, dqlocdrlist, cnmap)
+!> Complete the rows of the CN and local charge derivatives on a half list
+subroutine mirror_cn_derivs(list, dcndrlist, dqlocdrlist)
 
-   !> CN derivatives on the list, replaced by the compressed columns
+   !> Sorted half neighborlist, replaced by its complete pattern without images
+   type(csr_list), intent(inout) :: list
+
+   !> CN derivatives on the list
    real(wp), allocatable, intent(inout) :: dcndrlist(:, :)
 
-   !> Local charge derivatives on the list, replaced by the compressed columns
+   !> Local charge derivatives on the list
    real(wp), allocatable, intent(inout) :: dqlocdrlist(:, :)
 
-   !> Column of each entry of the list, 0 for the zero column
-   integer, allocatable, intent(out) :: cnmap(:)
-
-   integer(i8) :: kat, nnz, ncn
+   type(csr_list) :: full
+   integer :: iat
+   integer(i8) :: kat, hat, tat
+   integer(i8), allocatable :: tpos(:)
    real(wp), allocatable :: dcn(:, :), dqloc(:, :)
 
-   nnz = size(dcndrlist, 2, kind=i8)
-   allocate(cnmap(nnz))
-   !$omp parallel do default(none) schedule(static) &
-   !$omp shared(nnz, dcndrlist, dqlocdrlist, cnmap) private(kat)
-   do kat = 1, nnz
-      cnmap(kat) = merge(1, 0, any(abs(dcndrlist(:, kat)) > cnthr) &
-         & .or. any(abs(dqlocdrlist(:, kat)) > cnthr))
+   call list%get_complete_pattern(full)
+   call get_transposed_positions(full, tpos)
+   allocate(dcn(3, size(full%nlat, kind=i8)), dqloc(3, size(full%nlat, kind=i8)))
+
+   ! The upper triangle of each row holds the entries of the half list
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(list, full, tpos, dcndrlist, dqlocdrlist, dcn, dqloc) &
+   !$omp private(iat, kat, hat, tat)
+   do iat = 1, size(full%inl) - 1
+      kat = full%inl(iat)
+      hat = list%inl(iat)
+      dcn(:, kat) = dcndrlist(:, hat)
+      dqloc(:, kat) = dqlocdrlist(:, hat)
+      do kat = full%inl(iat) + 1, find_lower_start(full, iat) - 1
+         hat = kat - full%inl(iat) + list%inl(iat)
+         tat = tpos(kat)
+         dcn(:, kat) = dcndrlist(:, hat)
+         dcn(:, tat) = cn_mirror * dcndrlist(:, hat)
+         dqloc(:, kat) = dqlocdrlist(:, hat)
+         dqloc(:, tat) = dqlocdrlist(:, hat)
+      end do
    end do
    !$omp end parallel do
 
-   ncn = 0
-   do kat = 1, nnz
-      if (cnmap(kat) > 0) then
-         ncn = ncn + 1
-         if (ncn > huge(cnmap)) &
-            & error stop "Too many CN derivative entries for the int32 cnmap"
-         cnmap(kat) = int(ncn)
-      end if
-   end do
-
-   allocate(dcn(3, 0:ncn), dqloc(3, 0:ncn))
-   dcn(:, 0) = 0.0_wp
-   dqloc(:, 0) = 0.0_wp
-   !$omp parallel do default(none) schedule(static) &
-   !$omp shared(nnz, dcndrlist, dqlocdrlist, cnmap, dcn, dqloc) private(kat)
-   do kat = 1, nnz
-      if (cnmap(kat) > 0) then
-         dcn(:, cnmap(kat)) = dcndrlist(:, kat)
-         dqloc(:, cnmap(kat)) = dqlocdrlist(:, kat)
-      end if
-   end do
-   !$omp end parallel do
    call move_alloc(dcn, dcndrlist)
    call move_alloc(dqloc, dqlocdrlist)
+   list = full
 
-end subroutine compress_cn_derivs
-
-
-!> Entries of a sorted complete neighborlist with CN or local charge
-subroutine get_cn_entries_list(mol, list, cache, tpos, cninl, cnpos)
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Sorted complete neighborlist
-   type(csr_list), intent(in) :: list
-
-   !> Cache with the CN and local charge derivatives on the list of the update
-   type(mchrg_cache), intent(in) :: cache
-
-   !> Position of the atom in the row of the neighbor for each entry
-   integer(i8), intent(in) :: tpos(:)
-
-   !> Offsets of the rows of the entries
-   integer(i8), allocatable, intent(out) :: cninl(:)
-
-   !> Positions of the entries in the sorted complete list
-   integer(i8), allocatable, intent(out) :: cnpos(:)
-
-   integer :: iat
-   integer(i8) :: kat, tat, hat, hoff, nfin, cnt
-   logical :: half
-   logical, allocatable :: keep(:)
-
-   ! On a half list both entries of a pair share the position of the upper one
-   half = cache%hinl(mol%nat + 1) /= list%inl(mol%nat + 1)
-
-   allocate(cninl(mol%nat + 1))
-   allocate(keep(size(list%nlat, kind=i8)))
-   cninl(1) = 1
-
-   !$omp parallel default(none) &
-   !$omp shared(mol, list, cache, tpos, keep, cninl, half) &
-   !$omp private(iat, kat, tat, hat, hoff, nfin, cnt)
-   !$omp do schedule(runtime)
-   do iat = 1, mol%nat
-      nfin = find_lower_start(list, iat) - 1
-      hoff = list%inl(iat) - cache%hinl(iat)
-      do kat = list%inl(iat) + 1, nfin
-         tat = tpos(kat)
-         hat = kat - hoff
-         keep(kat) = cache%cnmap(hat) > 0 .or. cache%cnmap(merge(hat, tat, half)) > 0
-         keep(tat) = keep(kat)
-      end do
-   end do
-   !$omp end do
-
-   !$omp do schedule(runtime)
-   do iat = 1, mol%nat
-      cnt = 1
-      do kat = list%inl(iat) + 1, list%inl(iat + 1) - 1
-         if (keep(kat)) cnt = cnt + 1
-      end do
-      cninl(iat + 1) = cnt
-   end do
-   !$omp end do
-   !$omp end parallel
-
-   do iat = 1, mol%nat
-      cninl(iat + 1) = cninl(iat) + cninl(iat + 1)
-   end do
-
-   allocate(cnpos(cninl(mol%nat + 1) - 1))
-   !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(mol, list, keep, cninl, cnpos) private(iat, kat, cnt)
-   do iat = 1, mol%nat
-      cnt = cninl(iat)
-      cnpos(cnt) = list%inl(iat)
-      do kat = list%inl(iat) + 1, list%inl(iat + 1) - 1
-         if (keep(kat)) then
-            cnt = cnt + 1
-            cnpos(cnt) = kat
-         end if
-      end do
-   end do
-   !$omp end parallel do
-   deallocate(keep)
-
-end subroutine get_cn_entries_list
+end subroutine mirror_cn_derivs
 
 
 end module multicharge_ncoord

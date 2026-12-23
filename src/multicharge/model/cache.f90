@@ -19,6 +19,7 @@
 
 !> Cache for charge models
 module multicharge_model_cache
+   use mctc_csrlist, only : csr_list
    use mctc_env, only : wp, i8
    use multicharge_ewald, only : ewald_data
    implicit none
@@ -39,12 +40,12 @@ module multicharge_model_cache
       !> Coordination number derivatives w.r.t. lattice vectors
       real(wp), allocatable :: dcndL(:, :, :)
 
-      !> Coordination number derivatives
-      real(wp), allocatable :: dcndrlist(:, :)
+      !> Sorted complete list of the pairs with CN or local charge derivatives,
+      !> reduced from the list of the update
+      type(csr_list), allocatable :: cnlist
 
-      !> Column of each entry of the list of the update in dcndrlist and
-      !> dqlocdrlist, 0 for entries without CN or local charge derivatives
-      integer, allocatable :: cnmap(:)
+      !> Coordination number derivatives on cnlist
+      real(wp), allocatable :: dcndrlist(:, :)
 
       !> Lattice translations of the coordination number and the bond capacitances,
       !> the ones of the neighbour list if the update used a list
@@ -62,23 +63,16 @@ module multicharge_model_cache
       !> Local charge derivatives w.r.t. lattice vectors
       real(wp), allocatable :: dqlocdL(:, :, :)
 
-      !> Local charge derivatives on the list
+      !> Local charge derivatives on cnlist
       real(wp), allocatable :: dqlocdrlist(:, :)
 
       !> Row offsets of the list of the update, which holds the pair arrays clist,
-      !> alist, ainvlist, dcndrlist and dqlocdrlist. Row i of a sorted half list is
-      !> the upper triangle of row i of the sorted complete list.
+      !> alist and ainvlist. Row i of a sorted half list is the upper triangle of
+      !> row i of the sorted complete list.
       integer(i8), allocatable :: hinl(:)
 
       !> Transposed positions of the entries of the sorted complete neighborlist
       integer(i8), allocatable :: tpos(:)
-
-      !> Offsets of the rows of the CN and local-charge derivative entries on the list
-      integer(i8), allocatable :: cninl(:)
-
-      !> Positions of the CN and local-charge derivative entries in the sorted
-      !> complete list
-      integer(i8), allocatable :: cnpos(:)
 
       !> Full Maxwell capacitance matrix
       real(wp), allocatable :: cmat(:, :)
@@ -182,13 +176,11 @@ subroutine clear_cache_derivs(cache)
    if (allocated(cache%dcndr)) deallocate(cache%dcndr)
    if (allocated(cache%dcndL)) deallocate(cache%dcndL)
    if (allocated(cache%dcndrlist)) deallocate(cache%dcndrlist)
-   if (allocated(cache%cnmap)) deallocate(cache%cnmap)
+   if (allocated(cache%cnlist)) deallocate(cache%cnlist)
    if (allocated(cache%dqlocdr)) deallocate(cache%dqlocdr)
    if (allocated(cache%dqlocdL)) deallocate(cache%dqlocdL)
    if (allocated(cache%dqlocdrlist)) deallocate(cache%dqlocdrlist)
    if (allocated(cache%tpos)) deallocate(cache%tpos)
-   if (allocated(cache%cninl)) deallocate(cache%cninl)
-   if (allocated(cache%cnpos)) deallocate(cache%cnpos)
 
 end subroutine clear_cache_derivs
 

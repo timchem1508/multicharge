@@ -31,6 +31,7 @@ module test_csrlist
    use multicharge_model_eeqbc, only : eeqbc_model
    use multicharge_model_type, only : mchrg_hessian, mchrg_model_type, &
       & get_dqdr_row, new_partial_derivs, new_trialprod
+   use multicharge_ncoord, only : local_charge
    use multicharge_param, only : new_eeq2019_model, new_eeqbc2025_model
    use multicharge_solver, only : new_mchrg_solver, trialprod
    use multicharge_solver_cg, only : cg_solver, new_cg_solver, cg_input
@@ -101,6 +102,8 @@ subroutine collect_csrlist(testsuite)
       & should_fail=.true.), &
       & new_unittest("sorted-list-upu23", test_sorted_list_upu23), &
       & new_unittest("sorted-list-ice", test_sorted_list_ice), &
+      & new_unittest("cn-screening-upu23", test_cn_screening_upu23), &
+      & new_unittest("cn-screening-ice", test_cn_screening_ice), &
       & new_unittest("eeqbc-gradient-ice-supercell", test_eeqbc_g_ice222), &
       & new_unittest("eeqbc-gradient-mb05-complete", test_eeqbc_g_mb05_complete), &
       & new_unittest("eeqbc-gradient-co2-complete", test_eeqbc_g_co2_complete), &
@@ -1063,6 +1066,122 @@ subroutine test_sorted_list_ice(error)
 end subroutine test_sorted_list_ice
 
 
+!> Check the CN and local charge derivatives on the reduced list of the cache
+!> against the ones on the full list
+subroutine test_cn_screening(error, mol, complete)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Update the model on a complete list, false for a half list
+   logical, intent(in) :: complete
+
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: cache
+   type(csr_list) :: list, full
+   integer :: iat, pos
+   integer(i8) :: kat, cat
+   real(wp), allocatable :: trans(:, :), cn(:), qloc(:)
+   real(wp), allocatable :: dcndr(:, :), dqlocdr(:, :), dcndL(:, :, :), dqlocdL(:, :, :)
+
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call build_list(error, mol, list, complete=complete)
+   if (allocated(error)) return
+
+   call build_list(error, mol, full, complete=.true.)
+   if (allocated(error)) return
+
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
+   if (allocated(error)) return
+
+   call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+   if (allocated(error)) return
+
+   allocate(cn(mol%nat), qloc(mol%nat), dcndL(3, 3, mol%nat), dqlocdL(3, 3, mol%nat))
+   allocate(dcndr(3, size(full%nlat)), dqlocdr(3, size(full%nlat)))
+   call model%ncoord%get_coordination_number(mol, trans, cn, dcndL=dcndL, &
+      & list=full, dcndrlist=dcndr)
+   call local_charge(model%ncoord_en, mol, trans, qloc, dqlocdL=dqlocdL, &
+      & list=full, dqlocdrlist=dqlocdr)
+
+   if (size(cache%cnlist%nlat) >= size(full%nlat)) then
+      call test_failed(error, "No pair of the list was screened")
+      return
+   end if
+
+   if (any(abs(cache%cn - cn) > thr0) .or. any(abs(cache%qloc - qloc) > thr0) &
+      & .or. any(abs(cache%dcndL - dcndL) > thr0) &
+      & .or. any(abs(cache%dqlocdL - dqlocdL) > thr0)) then
+      call test_failed(error, "Screening changes the CN or their strain derivatives")
+      return
+   end if
+
+   do iat = 1, mol%nat
+      do kat = full%inl(iat), full%inl(iat + 1) - 1
+         pos = findloc(cache%cnlist%nlat(cache%cnlist%inl(iat): &
+            & cache%cnlist%inl(iat + 1) - 1), full%nlat(kat), dim=1)
+         if (pos == 0) then
+            if (any(abs(dcndr(:, kat)) > epsilon(1.0_wp)**2) &
+               & .or. any(abs(dqlocdr(:, kat)) > epsilon(1.0_wp)**2)) then
+               call test_failed(error, "Screening removes significant CN derivatives")
+               print "(3es21.14)", dcndr(:, kat), dqlocdr(:, kat)
+               return
+            end if
+            cycle
+         end if
+
+         cat = cache%cnlist%inl(iat) + pos - 1
+         if (any(abs(cache%dcndrlist(:, cat) - dcndr(:, kat)) > thr0) &
+            & .or. any(abs(cache%dqlocdrlist(:, cat) - dqlocdr(:, kat)) > thr0)) then
+            call test_failed(error, "Screened CN derivatives do not match the full ones")
+            print "(3es21.14)", cache%dcndrlist(:, cat) - dcndr(:, kat), &
+               & cache%dqlocdrlist(:, cat) - dqlocdr(:, kat)
+            return
+         end if
+      end do
+   end do
+
+end subroutine test_cn_screening
+
+
+subroutine test_cn_screening_upu23(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "UPU23", "0a")
+   call test_cn_screening(error, mol, complete=.false.)
+   if (allocated(error)) return
+
+   call test_cn_screening(error, mol, complete=.true.)
+
+end subroutine test_cn_screening_upu23
+
+
+subroutine test_cn_screening_ice(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "ICE10", "vi")
+   call make_supercell(mol, [2, 2, 2])
+   call test_cn_screening(error, mol, complete=.false.)
+   if (allocated(error)) return
+
+   call test_cn_screening(error, mol, complete=.true.)
+
+end subroutine test_cn_screening_ice
+
+
 !> Expand partial derivatives on a sorted complete neighbour list
 subroutine expand_partial_derivs(mol, list, dlist, dabdr)
 
@@ -1842,11 +1961,10 @@ subroutine test_hessian(error, mol, model)
    type(mchrg_cache), allocatable :: cache, hcache
    type(csr_list), allocatable :: list, half
    type(mchrg_hessian), allocatable :: sphess, hlhess
-   integer :: ndim, iat, jat, pos
-   integer(i8) :: kat, hat
+   integer :: ndim
    real(wp), allocatable :: trans(:, :)
    real(wp), allocatable :: hessian(:, :), refhess(:, :), hhessian(:, :)
-   real(wp), allocatable :: qvec(:), hqvec(:), dcn(:, :), dqloc(:, :)
+   real(wp), allocatable :: qvec(:), hqvec(:)
    real(wp), allocatable :: refgrad(:, :), grad(:, :), hgrad(:, :)
    real(wp), allocatable :: dsigmadL_ref(:, :, :, :), dsigmadL(:, :, :, :)
    real(wp), allocatable :: dsigmadL_half(:, :, :, :)
@@ -1957,27 +2075,14 @@ subroutine test_hessian(error, mol, model)
       return
    end if
 
-   ! Each entry of the complete list is held once or as the mirrored entry,
-   ! dCN_j/dR_i = -dCN_i/dR_j and dqloc_j/dR_i = dqloc_i/dR_j
-   allocate(dcn(3, size(list%nlat)), dqloc(3, size(list%nlat)))
-   do iat = 1, mol%nat
-      do kat = list%inl(iat), list%inl(iat + 1) - 1
-         jat = list%nlat(kat)
-         if (jat >= iat) then
-            hat = kat - list%inl(iat) + hcache%hinl(iat)
-            dcn(:, kat) = hcache%dcndrlist(:, hcache%cnmap(hat))
-            dqloc(:, kat) = hcache%dqlocdrlist(:, hcache%cnmap(hat))
-         else
-            pos = findloc(hlhess%list%nlat(hlhess%list%inl(jat): &
-               & hlhess%list%inl(jat + 1) - 1), iat, dim=1)
-            hat = hlhess%list%inl(jat) + pos - 1
-            dcn(:, kat) = -hcache%dcndrlist(:, hcache%cnmap(hat))
-            dqloc(:, kat) = hcache%dqlocdrlist(:, hcache%cnmap(hat))
-         end if
-      end do
-   end do
-   if (any(abs(dcn - cache%dcndrlist(:, cache%cnmap)) > thr0) &
-      & .or. any(abs(dqloc - cache%dqlocdrlist(:, cache%cnmap)) > thr0)) then
+   ! The rows of the half list are completed with the mirrored derivatives
+   if (size(hcache%cnlist%nlat) /= size(cache%cnlist%nlat)) then
+      call test_failed(error, "CN lists of the half and the complete list differ")
+      return
+   end if
+   if (any(hcache%cnlist%nlat /= cache%cnlist%nlat) &
+      & .or. any(abs(hcache%dcndrlist - cache%dcndrlist) > thr0) &
+      & .or. any(abs(hcache%dqlocdrlist - cache%dqlocdrlist) > thr0)) then
       call test_failed(error, "CN derivatives on the half list do not mirror "// &
          & "the complete list")
       return

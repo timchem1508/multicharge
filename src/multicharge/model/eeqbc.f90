@@ -40,7 +40,7 @@ module multicharge_model_eeqbc
       & add_strain_block, add_strain_virial
    use multicharge_model_cache, only : mchrg_cache, clear_cache_derivs
    use multicharge_model_type, only : mchrg_model_type
-   use multicharge_ncoord, only : update_ncoord_list, get_cn_entries_list
+   use multicharge_ncoord, only : cn_mirror, update_ncoord_list
    implicit none
    private
 
@@ -104,11 +104,6 @@ module multicharge_model_eeqbc
 
    !> Origin, the displacement of an atom from its own periodic images
    real(wp), parameter :: zero(3) = 0.0_wp
-
-   !> Sign of a mirrored CN derivative, dCN_i/dR_j = -dCN_j/dR_i for the
-   !> symmetric erf count without CN cap. The EN-weighted count of the local
-   !> charges is antisymmetric, its mirrored derivative keeps the sign.
-   real(wp), parameter :: cn_mirror = -1.0_wp
 
    !> Default exponent of error function in bond capacitance
    real(wp), parameter :: default_kbc = 0.65_wp
@@ -588,7 +583,7 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
    real(wp), intent(in) :: beta
 
    integer :: iat, izp, jat, jzp, xat, nrow, xent, kmax, itr, fintrl
-   integer(i8) :: ist, kat, cat, cent, hat
+   integer(i8) :: ist, kat, cent, hat
    logical :: periodic
    real(wp) :: vec(3), r1, rvdw, rmax, cij, cself, cpair, dxtmp, dGc(3), dSc(3, 3)
    real(wp) :: dcn(3), dgtmp(3), dstmp(3, 3)
@@ -596,8 +591,6 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
    integer, allocatable :: pos(:)
 
    if (.not. allocated(cache%tpos)) call get_transposed_positions(list, cache%tpos)
-   if (.not. allocated(cache%cninl)) call get_cn_entries_list(mol, list, cache, &
-      & cache%tpos, cache%cninl, cache%cnpos)
    allocate(dtmpdL(3, 3, mol%nat))
    !$omp parallel do default(none) schedule(runtime) &
    !$omp shared(self, mol, cache, dtmpdL) private(iat, izp)
@@ -619,7 +612,7 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
    !$omp parallel default(none) &
    !$omp shared(cache, mol, list, self, beta, dtmpdL, kmax, periodic) &
    !$omp private(cent, hat, dcn, itr, fintrl, r1, rvdw, rmax, cself, cpair, dxtmp) &
-   !$omp private(iat, izp, jat, jzp, xat, nrow, xent, ist, kat, cat, vec) &
+   !$omp private(iat, izp, jat, jzp, xat, nrow, xent, ist, kat, vec) &
    !$omp private(cij, dGc, dSc, dgtmp, dstmp, pos, drow)
    allocate(pos(mol%nat), source=0)
    allocate(drow(3, kmax))
@@ -659,21 +652,15 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
          end if
          cij = cache%clist(hat)
          if (jat == iat) cij = cij - cself
-         do cent = cache%cninl(jat), cache%cninl(jat + 1) - 1
-            cat = cache%cnpos(cent)
-            xat = list%nlat(cat)
+         do cent = cache%cnlist%inl(jat), cache%cnlist%inl(jat + 1) - 1
+            xat = cache%cnlist%nlat(cent)
             xent = pos(xat)
             if (xent == 0) cycle
-            ! dCN_j/dR_x in the row of x, or mirrored from the row of j
-            if (jat >= xat) then
-               hat = cache%tpos(cat) - list%inl(xat) + cache%hinl(xat)
-               dcn = cache%dcndrlist(:, cache%cnmap(hat))
-            else
-               hat = cat - list%inl(jat) + cache%hinl(jat)
-               dcn = cn_mirror * cache%dcndrlist(:, cache%cnmap(hat))
-            end if
+            ! dCN_j/dR_x mirrored from dCN_x/dR_j in the row of j
+            dcn = cache%dcndrlist(:, cent)
+            if (xat /= jat) dcn = cn_mirror * dcn
             drow(:, xent) = drow(:, xent) + beta * cij * (self%kcnchi(jzp) * dcn &
-               & + self%kqchi(jzp) * cache%dqlocdrlist(:, cache%cnmap(hat)))
+               & + self%kqchi(jzp) * cache%dqlocdrlist(:, cent))
          end do
          cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) &
             & + beta * cij * dtmpdL(:, :, jat)
@@ -1000,8 +987,6 @@ subroutine get_coulomb_derivs(self, mol, cache, alpha, p, list, dadr, &
 
    if (sparse) then
       if (.not. allocated(cache%tpos)) call get_transposed_positions(list, cache%tpos)
-      if (.not. allocated(cache%cninl)) call get_cn_entries_list(mol, list, cache, &
-         & cache%tpos, cache%cninl, cache%cnpos)
       call get_damat_list(self, mol, list, cache, alpha, p, dadrlist, dadL)
    else if (present(dadr)) then
       call get_damat(self, mol, cache, alpha, p, dadr, dadL)
@@ -1218,10 +1203,10 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
    real(wp), intent(inout) :: dadL(:, :, :)
 
    integer :: iat, izp, jat, jzp, xat, nrow, xent, kmax, itr, fintrl
-   integer(i8) :: ist, kat, cat, cent, hat
+   integer(i8) :: ist, kat, cent, hat
    logical :: periodic
    real(wp) :: vec(3), r1, gam, dtmp, norm_cn, hardi, wgam, wcni, cpair, dgam
-   real(wp) :: dcn(3), rvdw, rmax, capi, capj
+   real(wp) :: rvdw, rmax, capi, capj
    real(wp) :: radi, radj, dradi, dradj, dG(3), dS(3, 3), dGc(3), dSc(3, 3)
    real(wp), allocatable :: rad(:), drad(:), drow(:, :)
    integer, allocatable :: pos(:)
@@ -1234,8 +1219,8 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
    ! cache%hinl of the list of the update, the half list or this list
    !$omp parallel default(none) &
    !$omp shared(cache, mol, list, self, alpha, p, dlist, dadL, rad, drad, kmax) &
-   !$omp shared(periodic) private(cent, hat, dcn, itr, fintrl, r1, rmax) &
-   !$omp private(iat, izp, jat, jzp, xat, nrow, xent, ist, kat, cat, gam) &
+   !$omp shared(periodic) private(cent, hat, itr, fintrl, r1, rmax) &
+   !$omp private(iat, izp, jat, jzp, xat, nrow, xent, ist, kat, gam) &
    !$omp private(vec, dtmp, norm_cn, hardi, wgam, wcni, cpair, dgam, radi, rvdw) &
    !$omp private(radj, dradi, dradj, capi, capj, dG, dS, dGc, dSc, pos, drow)
    !$omp do schedule(static)
@@ -1316,21 +1301,13 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
          wcni = wcni + wgam * radi * dradi
          dtmp = wgam * radj * dradj
          drow(:, kat - ist + 1) = drow(:, kat - ist + 1) &
-            & + dtmp * cache%dcndrlist(:, cache%cnmap(cache%hinl(jat)))
-         do cent = cache%cninl(jat) + 1, cache%cninl(jat + 1) - 1
-            cat = cache%cnpos(cent)
-            xat = list%nlat(cat)
+            & + dtmp * cache%dcndrlist(:, cache%cnlist%inl(jat))
+         do cent = cache%cnlist%inl(jat) + 1, cache%cnlist%inl(jat + 1) - 1
+            xat = cache%cnlist%nlat(cent)
             xent = pos(xat)
             if (xent == 0) cycle
-            ! dCN_j/dR_x in the row of x, or mirrored from the row of j
-            if (jat >= xat) then
-               hat = cache%tpos(cat) - list%inl(xat) + cache%hinl(xat)
-               dcn = cache%dcndrlist(:, cache%cnmap(hat))
-            else
-               hat = cat - list%inl(jat) + cache%hinl(jat)
-               dcn = cn_mirror * cache%dcndrlist(:, cache%cnmap(hat))
-            end if
-            drow(:, xent) = drow(:, xent) + dtmp * dcn
+            ! dCN_j/dR_x mirrored from dCN_x/dR_j in the row of j
+            drow(:, xent) = drow(:, xent) + dtmp * cn_mirror * cache%dcndrlist(:, cent)
          end do
          dadL(:, :, iat) = dadL(:, :, iat) + dtmp * cache%dcndL(:, :, jat)
       end do
@@ -1358,36 +1335,23 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
       dadL(:, :, iat) = dadL(:, :, iat) + alpha * p(iat) * (dS + hardi * dSc)
       wcni = wcni - alpha * dgam * p(iat) * 2.0_wp * radi * dradi * gam**3
 
-      ! Hardness derivative, dqloc_i/dR_j in the row of j or mirrored from the row of i
+      ! Hardness derivative, dqloc_i/dR_j equals dqloc_j/dR_i in the row of i
       dtmp = alpha * self%kqeta_pre * self%kqeta(izp) &
          & / cosh(self%kqeta(izp) * cache%qloc(iat))**2 * p(iat) &
          & * cache%clist(cache%hinl(iat))
-      do kat = list%inl(iat), list%inl(iat + 1) - 1
-         jat = list%nlat(kat)
-         if (iat >= jat) then
-            hat = cache%tpos(kat) - list%inl(jat) + cache%hinl(jat)
-         else
-            hat = kat - ist + cache%hinl(iat)
-         end if
-         drow(:, kat - ist + 1) = drow(:, kat - ist + 1) &
-            & + dtmp * cache%dqlocdrlist(:, cache%cnmap(hat))
+      do cent = cache%cnlist%inl(iat), cache%cnlist%inl(iat + 1) - 1
+         xent = pos(cache%cnlist%nlat(cent))
+         drow(:, xent) = drow(:, xent) + dtmp * cache%dqlocdrlist(:, cent)
       end do
       dadL(:, :, iat) = dadL(:, :, iat) + dtmp * cache%dqlocdL(:, :, iat)
 
-      ! Effective charge width derivative, dCN_i/dR_j in the row of j or mirrored
+      ! Effective charge width derivative, dCN_i/dR_j mirrored from dCN_j/dR_i
       dtmp = -alpha * sqrt2pi * dradi / (radi**2) * p(iat) &
          & * cache%clist(cache%hinl(iat)) + wcni
-      drow(:, 1) = drow(:, 1) + dtmp * cache%dcndrlist(:, cache%cnmap(cache%hinl(iat)))
-      do kat = list%inl(iat) + 1, list%inl(iat + 1) - 1
-         jat = list%nlat(kat)
-         if (iat >= jat) then
-            dcn = cache%dcndrlist(:, cache%cnmap(cache%tpos(kat) - list%inl(jat) &
-               & + cache%hinl(jat)))
-         else
-            dcn = cn_mirror &
-               & * cache%dcndrlist(:, cache%cnmap(kat - ist + cache%hinl(iat)))
-         end if
-         drow(:, kat - ist + 1) = drow(:, kat - ist + 1) + dtmp * dcn
+      drow(:, 1) = drow(:, 1) + dtmp * cache%dcndrlist(:, cache%cnlist%inl(iat))
+      do cent = cache%cnlist%inl(iat) + 1, cache%cnlist%inl(iat + 1) - 1
+         xent = pos(cache%cnlist%nlat(cent))
+         drow(:, xent) = drow(:, xent) + dtmp * cn_mirror * cache%dcndrlist(:, cent)
       end do
       dadL(:, :, iat) = dadL(:, :, iat) + dtmp * cache%dcndL(:, :, iat)
 
@@ -2462,58 +2426,6 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, &
 end subroutine get_explicit_hessian_dense
 
 
-!> Explicit part of the molecular nuclear Hessian on a neighborlist
-subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, &
-   & dsigmadL, error, list, alpha, beta)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Cache for the charge model
-   type(mchrg_cache), intent(inout) :: cache
-
-   !> Charge-like contraction vector
-   real(wp), intent(in) :: p(:)
-
-   !> Molecular nuclear Hessian in compressed storage with allocated blocks
-   type(mchrg_hessian), intent(inout) :: hessian
-
-   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
-   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Sorted complete CSR neighbour list
-   type(csr_list), intent(in) :: list
-
-   !> Optional Coulomb matrix prefactor
-   real(wp), intent(in), optional :: alpha
-
-   !> Optional electronegativity prefactor
-   real(wp), intent(in), optional :: beta
-
-   integer(i8), allocatable :: tpos(:)
-
-   if (.not. allocated(cache%cninl)) then
-      if (allocated(cache%tpos)) then
-         call get_cn_entries_list(mol, list, cache, cache%tpos, cache%cninl, &
-            & cache%cnpos)
-      else
-         call get_transposed_positions(list, tpos)
-         call get_cn_entries_list(mol, list, cache, tpos, cache%cninl, cache%cnpos)
-      end if
-   end if
-
-   call add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
-      & dsigmadL, error, alphain=alpha, betain=beta)
-
-end subroutine get_explicit_hessian_list
-
-
 !> Strain counterpart of the field block for lattice sums of the capacitance
 pure subroutine add_field_strain(dsc, sfield, dsigmadL)
 
@@ -2664,8 +2576,8 @@ end subroutine get_hessian_pair
 
 
 !> Explicit part of the molecular nuclear Hessian on a neighborlist
-subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
-   & dsigmadL, error, alphain, betain)
+subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, &
+   & dsigmadL, error, list, alpha, beta)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -2673,11 +2585,8 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Sorted complete CSR neighbour list
-   type(csr_list), intent(in) :: list
-
-   !> Cache for intermediate quantities on the list
-   type(mchrg_cache), intent(in) :: cache
+   !> Cache for the charge model
+   type(mchrg_cache), intent(inout) :: cache
 
    !> Charge-like contraction vector
    real(wp), intent(in) :: p(:)
@@ -2692,15 +2601,18 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   !> Alpha parameter
-   real(wp), intent(in), optional :: alphain
+   !> Sorted complete CSR neighbour list
+   type(csr_list), intent(in) :: list
 
-   !> Beta parameter
-   real(wp), intent(in), optional :: betain
+   !> Optional Coulomb matrix prefactor
+   real(wp), intent(in), optional :: alpha
 
-   real(wp) :: alpha, beta
+   !> Optional electronegativity prefactor
+   real(wp), intent(in), optional :: beta
+
+   real(wp) :: alp, bet
    integer :: iat, jat, kkat, xat, izp, jzp, ic, it, itr, ntouch, fintrl
-   integer(i8) :: kat, tat, hat, cat, cent, nfin, hoff, pat
+   integer(i8) :: kat, tat, hat, cent, nfin, hoff
    logical :: periodic
    real(wp) :: vec(3), rij(3), r1, norm_cn_i, radi, dradi, d2radi, capi, capj
    real(wp) :: rvdw, rmax, cpair
@@ -2724,10 +2636,10 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
    real(wp), allocatable :: mlcn(:, :, :), mlq(:, :, :), mlcn_local(:, :, :)
    real(wp), allocatable :: mlq_local(:, :, :), wcapa(:), wcna(:), wqa(:)
 
-   alpha = 1.0_wp
-   if (present(alphain)) alpha = alphain
-   beta = 1.0_wp
-   if (present(betain)) beta = betain
+   alp = 1.0_wp
+   if (present(alpha)) alp = alpha
+   bet = 1.0_wp
+   if (present(beta)) bet = beta
 
    allocate(v(mol%nat))
    call spsymv_csr(mol%nat, cache%clist, hessian%list%inl, hessian%list%nlat, p, v, &
@@ -2749,7 +2661,7 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
 
    ! Precompute atomic radii, hardness derivatives, and diagonal weights
    !$omp parallel do default(none) schedule(static) &
-   !$omp shared(cache, mol, self, p, v, alpha, beta, cnacc, qlocacc, d2cndiag) &
+   !$omp shared(cache, mol, self, p, v, alp, bet, cnacc, qlocacc, d2cndiag) &
    !$omp shared(d2qlocacc, rdrad, wcn, wqloc, radius, drdrad, wcap, list) &
    !$omp shared(wcapa, wcna, wqa, periodic) &
    !$omp private(iat, izp, norm_cn_i, radi, dradi, d2radi, tqeta, hardi, dhdcni) &
@@ -2789,29 +2701,29 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
       v(iat) = v(iat) - ctmp * p(iat)
 
       W_ii = p(iat) * cache%vrhs(iat)
-      wcapa(iat) = alpha * W_ii * hardi
-      wcna(iat) = alpha * W_ii * dhdcni
-      wqa(iat) = alpha * W_ii * detai
+      wcapa(iat) = alp * W_ii * hardi
+      wcna(iat) = alp * W_ii * dhdcni
+      wqa(iat) = alp * W_ii * detai
 
       radius(iat) = radi
       rdrad(iat) = radi * dradi
       drdrad(iat) = dradi**2 + radi * d2radi
-      wcap(iat) = alpha * W_ii * hardi + beta * p(iat) * cache%xtmp(iat)
-      wcn(iat) = alpha * W_ii * dhdcni + beta * p(iat) * self%kcnchi(izp)
-      wqloc(iat) = alpha * W_ii * detai + beta * p(iat) * self%kqchi(izp)
+      wcap(iat) = alp * W_ii * hardi + bet * p(iat) * cache%xtmp(iat)
+      wcn(iat) = alp * W_ii * dhdcni + bet * p(iat) * self%kcnchi(izp)
+      wqloc(iat) = alp * W_ii * detai + bet * p(iat) * self%kqchi(izp)
 
       cij = cache%clist(cache%hinl(iat))
-      cnacc(iat) = alpha * W_ii * cij * dhdcni + beta * self%kcnchi(izp) * v(iat)
-      qlocacc(iat) = alpha * W_ii * cij * detai + beta * self%kqchi(izp) * v(iat)
-      d2cndiag(iat) = alpha * W_ii * cij * d2hdcni2
-      d2qlocacc(iat) = alpha * W_ii * cij * d2etai
+      cnacc(iat) = alp * W_ii * cij * dhdcni + bet * self%kcnchi(izp) * v(iat)
+      qlocacc(iat) = alp * W_ii * cij * detai + bet * self%kqchi(izp) * v(iat)
+      d2cndiag(iat) = alp * W_ii * cij * d2hdcni2
+      d2qlocacc(iat) = alp * W_ii * cij * d2etai
    end do
    !$omp end parallel do
 
    ! Pairwise contributions from the upper triangle of the neighborlist, the
    ! blocks and the pair arrays of the cache share the rows cache%hinl
    !$omp parallel default(none) &
-   !$omp shared(cache, mol, self, list, p, alpha, beta, hessian, rdrad, wcn) &
+   !$omp shared(cache, mol, self, list, p, alp, bet, hessian, rdrad, wcn) &
    !$omp shared(wqloc, radius, drdrad, wcap, wpair, tpos, wcapa, wcna, wqa) &
    !$omp shared(v, d2qlocacc, periodic) &
    !$omp private(iat, jat, izp, jzp, kat, tat, nfin, hoff, vec, rij, capi, capj) &
@@ -2845,18 +2757,18 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
          rvdw = self%rvdw(izp, jzp)
          rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
 
-         aWij = alpha * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
+         aWij = alp * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
          wcap_sum = wcap(iat) + wcap(jat) &
-            & - beta * (p(iat) * cache%xtmp(jat) + p(jat) * cache%xtmp(iat))
-         wcni = wcn(iat) - beta * self%kcnchi(izp) * p(jat)
-         wcnj = wcn(jat) - beta * self%kcnchi(jzp) * p(iat)
-         wqloci = wqloc(iat) - beta * self%kqchi(izp) * p(jat)
-         wqlocj = wqloc(jat) - beta * self%kqchi(jzp) * p(iat)
+            & - bet * (p(iat) * cache%xtmp(jat) + p(jat) * cache%xtmp(iat))
+         wcni = wcn(iat) - bet * self%kcnchi(izp) * p(jat)
+         wcnj = wcn(jat) - bet * self%kcnchi(jzp) * p(iat)
+         wqloci = wqloc(iat) - bet * self%kqchi(izp) * p(jat)
+         wqlocj = wqloc(jat) - bet * self%kqchi(jzp) * p(iat)
          ! A single image keeps the element of the capacitance matrix
          cpair = -cache%clist(kat - hoff)
          tat = tpos(kat)
          if (allocated(cache%efield)) then
-            field(:) = beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield
+            field(:) = bet * self%efield_scale * (p(jat) - p(iat)) * cache%efield
          end if
 
          fintrl = 1
@@ -2934,7 +2846,7 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
          call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
          call get_hessian_pair(vec, self%kbc, rvdw, capi, capi, &
             & radius(iat), radius(iat), rdrad(iat), rdrad(iat), &
-            & drdrad(iat), drdrad(iat), -cpair, alpha * W_ii, wcapa(iat), &
+            & drdrad(iat), drdrad(iat), -cpair, alp * W_ii, wcapa(iat), &
             & wcna(iat), 0.0_wp, wqa(iat), 0.0_wp, &
             & d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
             & dsigmadL_local, sigma_local)
@@ -2955,13 +2867,13 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
 
       ! External electric field acting on the position of the atom
       if (allocated(cache%efield)) then
-         sigma_local(:, :) = sigma_local + beta * self%efield_scale * v(iat) &
+         sigma_local(:, :) = sigma_local + bet * self%efield_scale * v(iat) &
             & * outerprod(cache%efield, mol%xyz(:, iat))
       end if
    end do
    !$omp end do
 
-   !$omp critical (add_explicit_hessian_list_)
+   !$omp critical (get_explicit_hessian_list_)
    diagonal(:, :, :) = diagonal + diagonal_local
    dcndiag(:, :) = dcndiag + dcndiag_local
    dqlocdiag(:, :) = dqlocdiag + dqlocdiag_local
@@ -2971,7 +2883,7 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
    sigma(:, :) = sigma + sigma_local
    mlcn(:, :, :) = mlcn + mlcn_local
    mlq(:, :, :) = mlq + mlq_local
-   !$omp end critical (add_explicit_hessian_list_)
+   !$omp end critical (get_explicit_hessian_list_)
    deallocate(diagonal_local, dcndiag_local, dqlocdiag_local, cnacc_local, &
       & d2cndiag_local, mlcn_local, mlq_local)
    !$omp end parallel
@@ -2991,8 +2903,8 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
    !$omp parallel default(none) &
    !$omp shared(mol, list, cache, hessian, dcndiag, dqlocdiag) &
    !$omp shared(d2cndiag, d2qlocacc, wpair, tpos) &
-   !$omp private(iat, jat, kkat, xat, ic, it, ntouch, nfin, kat, tat, hat, cat, cent) &
-   !$omp private(hoff, pat) &
+   !$omp private(iat, jat, kkat, xat, ic, it, ntouch, nfin, kat, tat, hat, cent) &
+   !$omp private(hoff) &
    !$omp private(dcn, dqloc, gcn, gqloc, mark, touch, hmap)
    allocate(gcn(3, mol%nat), gqloc(3, mol%nat), source=0.0_wp)
    allocate(mark(mol%nat), source=.false.)
@@ -3010,18 +2922,11 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
       ! 1. Accumulate CN-CN second-derivative couplings into gcn(:, kkat) and
       !    contract the transpose chain-rule terms (U * D^T) into hesslist
       ntouch = 0
-      do cent = cache%cninl(jat), cache%cninl(jat + 1) - 1
-         cat = cache%cnpos(cent)
-         iat = list%nlat(cat)
-         ! dCN_i/dR_j in the row of j, or mirrored from the row of i
-         if (iat >= jat) then
-            pat = cat - hoff
-            dcn = cache%dcndrlist(:, cache%cnmap(pat))
-         else
-            pat = tpos(cat) - list%inl(iat) + cache%hinl(iat)
-            dcn = cn_mirror * cache%dcndrlist(:, cache%cnmap(pat))
-         end if
-         dqloc = cache%dqlocdrlist(:, cache%cnmap(pat))
+      do cent = cache%cnlist%inl(jat), cache%cnlist%inl(jat + 1) - 1
+         iat = cache%cnlist%nlat(cent)
+         ! dCN_i/dR_j and dqloc_i/dR_j in the row of j
+         dcn = cache%dcndrlist(:, cent)
+         dqloc = cache%dqlocdrlist(:, cent)
          if (.not. mark(iat)) then
             mark(iat) = .true.
             ntouch = ntouch + 1
@@ -3058,40 +2963,30 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
 
       ! 2. Add mixed position-CN/qloc weights to gcn and gqloc for neighbors of jat
       gcn(:, jat) = gcn(:, jat) + dcndiag(:, jat)
-      gqloc(:, jat) = dqlocdiag(:, jat) &
-         & + d2qlocacc(jat) * cache%dqlocdrlist(:, cache%cnmap(cache%hinl(jat)))
+      gqloc(:, jat) = dqlocdiag(:, jat)
       do kat = list%inl(jat) + 1, list%inl(jat + 1) - 1
          kkat = list%nlat(kat)
          tat = tpos(kat)
          gcn(:, kkat) = gcn(:, kkat) + wpair(1:3, tat)
-         ! dqloc_k/dR_j in the row of j, or mirrored from the row of k
-         if (kkat >= jat) then
-            pat = kat - hoff
-         else
-            pat = tat - list%inl(kkat) + cache%hinl(kkat)
-         end if
-         gqloc(:, kkat) = wpair(4:6, tat) &
-            & + d2qlocacc(kkat) * cache%dqlocdrlist(:, cache%cnmap(pat))
+         gqloc(:, kkat) = wpair(4:6, tat)
+      end do
+      do cent = cache%cnlist%inl(jat), cache%cnlist%inl(jat + 1) - 1
+         kkat = cache%cnlist%nlat(cent)
+         gqloc(:, kkat) = gqloc(:, kkat) + d2qlocacc(kkat) * cache%dqlocdrlist(:, cent)
       end do
 
       ! 3. Contract D * G^T into hesslist and reset touched workspace entries
       do it = 1, ntouch
          kkat = touch(it)
-         do cent = cache%cninl(kkat), cache%cninl(kkat + 1) - 1
-            cat = cache%cnpos(cent)
-            xat = list%nlat(cat)
-            if (cent > cache%cninl(kkat) .and. xat < jat) exit
+         do cent = cache%cnlist%inl(kkat), cache%cnlist%inl(kkat + 1) - 1
+            xat = cache%cnlist%nlat(cent)
+            if (xat /= kkat .and. xat < jat) exit
             hat = hmap(xat)
             if (hat == 0) cycle
-            ! dCN_k/dR_x in the row of x, or mirrored from the row of k
-            if (kkat >= xat) then
-               pat = tpos(cat) - list%inl(xat) + cache%hinl(xat)
-               dcn = cache%dcndrlist(:, cache%cnmap(pat))
-            else
-               pat = cat - list%inl(kkat) + cache%hinl(kkat)
-               dcn = cn_mirror * cache%dcndrlist(:, cache%cnmap(pat))
-            end if
-            dqloc = cache%dqlocdrlist(:, cache%cnmap(pat))
+            ! dCN_k/dR_x mirrored from dCN_x/dR_k in the row of k
+            dcn = cache%dcndrlist(:, cent)
+            if (xat /= kkat) dcn = cn_mirror * dcn
+            dqloc = cache%dqlocdrlist(:, cent)
             do ic = 1, 3
                hessian%hesslist(:, ic, hat) = hessian%hesslist(:, ic, hat) &
                   & + dcn * gcn(ic, kkat) + dqloc * gqloc(ic, kkat)
@@ -3131,7 +3026,7 @@ subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
 
    deallocate(cnacc, qlocacc, v)
 
-end subroutine add_explicit_hessian_list
+end subroutine get_explicit_hessian_list
 
 
 end module multicharge_model_eeqbc
