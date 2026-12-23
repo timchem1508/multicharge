@@ -113,15 +113,6 @@ module multicharge_model_cache
       !> External electric field of the last solve
       real(wp), allocatable :: efield(:)
 
-      !> Derivative of Maxwell capacitance matrix w.r.t positions
-      real(wp), allocatable :: dcdr(:, :, :)
-
-      !> Derivative of Maxwell capacitance matrix w.r.t positions in compressed format
-      real(wp), allocatable :: dcdrdiag(:, :)
-
-      !> Derivative of Maxwell capacitance matrix w.r.t lattice vectors
-      real(wp), allocatable :: dcdL(:, :, :)
-
       !> Partial derivatives alpha * dA/dR*q + beta * dX/dR
       real(wp), allocatable :: dabdr(:, :, :)
 
@@ -202,9 +193,6 @@ subroutine clear_cache_derivs(cache)
    if (allocated(cache%tpos)) deallocate(cache%tpos)
    if (allocated(cache%cninl)) deallocate(cache%cninl)
    if (allocated(cache%cnpos)) deallocate(cache%cnpos)
-   if (allocated(cache%dcdr)) deallocate(cache%dcdr)
-   if (allocated(cache%dcdrdiag)) deallocate(cache%dcdrdiag)
-   if (allocated(cache%dcdL)) deallocate(cache%dcdL)
 
 end subroutine clear_cache_derivs
 
