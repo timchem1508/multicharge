@@ -410,7 +410,7 @@ subroutine get_amat_pbc(self, mol, ewald, amat)
    !> Coulomb matrix, bordered by the charge constraint
    real(wp), intent(out) :: amat(:, :)
 
-   integer :: iat, jat, izp, jzp, ipair, npair
+   integer :: iat, jat, izp, jzp
    real(wp) :: rij(3), gam, dtmp, rtmp, rself, tmp
    real(wp), allocatable :: self_diag(:)
    type(ewald_work) :: work
@@ -427,28 +427,22 @@ subroutine get_amat_pbc(self, mol, ewald, amat)
    end do
 
    ! Every matrix element belongs to one pair; no thread-local matrix is needed.
-   npair = mol%nat * (mol%nat + 1) / 2
-   !$omp parallel do default(none) schedule(guided) &
-   !$omp shared(amat, mol, self, ewald, work, self_diag, npair) &
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(amat, mol, self, ewald, work, self_diag) &
    !$omp private(iat, jat, izp, jzp, gam, rij, dtmp, rtmp, tmp)
-   do ipair = 1, npair
-      iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
-      if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
-      jat = ipair - iat * (iat - 1) / 2
+   do iat = 1, mol%nat
       izp = mol%id(iat)
-      jzp = mol%id(jat)
-
-      if (iat == jat) then
-         tmp = self_diag(izp)
-      else
+      do jat = 1, iat - 1
+         jzp = mol%id(jat)
          gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          call get_amat_dir(rij, gam, ewald%alpha, ewald%dtrans, dtmp)
          call get_amat_rec(ewald, work, rij, rtmp)
          tmp = dtmp + rtmp
-      end if
-      amat(jat, iat) = tmp
-      amat(iat, jat) = tmp
+         amat(jat, iat) = tmp
+         amat(iat, jat) = tmp
+      end do
+      amat(iat, iat) = self_diag(izp)
    end do
    !$omp end parallel do
 
@@ -615,7 +609,7 @@ subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
    !> Derivative of the Coulomb matrix w.r.t. lattice strain
    real(wp), intent(inout) :: dadL(:, :, :)
 
-   integer :: iat, jat, izp, jzp, ipair, npair
+   integer :: iat, jat, izp, jzp
    real(wp) :: gam, rij(3), ds_self(3, 3)
    real(wp) :: dg(3), ds(3, 3), dgd(3), dsd(3, 3), dgr(3), dsr(3, 3)
    real(wp), allocatable :: self_strain(:, :, :), dadL_local(:, :, :)
@@ -632,26 +626,19 @@ subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
       self_strain(:, :, izp) = dsd + ds_self
    end do
 
-   npair = mol%nat * (mol%nat + 1) / 2
    ! Pair blocks have unique owners; atom-wise sums go to thread-local buffers
    !$omp parallel default(none) &
-   !$omp shared(dadr, dadL, mol, self, ewald, work, self_strain, qvec, npair) &
-   !$omp private(iat, jat, izp, jzp, ipair, gam, rij, &
+   !$omp shared(dadr, dadL, mol, self, ewald, work, self_strain, qvec) &
+   !$omp private(iat, jat, izp, jzp, gam, rij, &
    !$omp& dg, ds, dgd, dsd, dgr, dsr) &
    !$omp private(dadL_local, diag_local)
    allocate(dadL_local(3, 3, mol%nat), source=0.0_wp)
    allocate(diag_local(3, mol%nat), source=0.0_wp)
-   !$omp do schedule(guided)
-   do ipair = 1, npair
-      iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
-      if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
-      jat = ipair - iat * (iat - 1) / 2
+   !$omp do schedule(runtime)
+   do iat = 1, mol%nat
       izp = mol%id(iat)
-      jzp = mol%id(jat)
-
-      if (iat == jat) then
-         dadL_local(:, :, iat) = dadL_local(:, :, iat) + self_strain(:, :, izp) * qvec(iat)
-      else
+      do jat = 1, iat - 1
+         jzp = mol%id(jat)
          gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          call get_damat_dir(rij, gam, ewald%alpha, ewald%dtrans, dgd, dsd)
@@ -664,7 +651,9 @@ subroutine get_damat_pbc(self, mol, ewald, qvec, dadr, dadL)
          diag_local(:, iat) = diag_local(:, iat) - dg * qvec(jat)
          dadL_local(:, :, jat) = dadL_local(:, :, jat) + ds * qvec(iat)
          dadL_local(:, :, iat) = dadL_local(:, :, iat) + ds * qvec(jat)
-      end if
+      end do
+      dadL_local(:, :, iat) = dadL_local(:, :, iat) &
+         & + self_strain(:, :, izp) * qvec(iat)
    end do
    !$omp end do nowait
    !$omp critical (eeq_get_damat_pbc_)
@@ -896,7 +885,7 @@ subroutine get_grad_pbc(self, mol, ewald, qvec, pvec, alpha, gradient, sigma)
    !> Strain derivative, the contraction is added to it
    real(wp), intent(inout) :: sigma(:, :)
 
-   integer :: iat, jat, izp, jzp, ipair, npair
+   integer :: iat, jat, izp, jzp
    real(wp) :: gam, wij, rij(3), ds_self(3, 3)
    real(wp) :: dg(3), ds(3, 3), dgd(3), dsd(3, 3), dgr(3), dsr(3, 3)
    real(wp), allocatable :: self_strain(:, :, :), gradient_local(:, :), sigma_local(:, :)
@@ -912,27 +901,19 @@ subroutine get_grad_pbc(self, mol, ewald, qvec, pvec, alpha, gradient, sigma)
       self_strain(:, :, izp) = dsd + ds_self
    end do
 
-   npair = mol%nat * (mol%nat + 1) / 2
    !$omp parallel default(none) &
-   !$omp shared(mol, self, ewald, work, self_strain, qvec, pvec, alpha, npair) &
+   !$omp shared(mol, self, ewald, work, self_strain, qvec, pvec, alpha) &
    !$omp shared(gradient, sigma) &
-   !$omp private(iat, jat, izp, jzp, ipair, gam, wij, rij, &
+   !$omp private(iat, jat, izp, jzp, gam, wij, rij, &
    !$omp& dg, ds, dgd, dsd, dgr, dsr) &
    !$omp private(gradient_local, sigma_local)
    allocate(gradient_local(3, mol%nat), source=0.0_wp)
    allocate(sigma_local(3, 3), source=0.0_wp)
-   !$omp do schedule(guided)
-   do ipair = 1, npair
-      iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
-      if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
-      jat = ipair - iat * (iat - 1) / 2
+   !$omp do schedule(runtime)
+   do iat = 1, mol%nat
       izp = mol%id(iat)
-      jzp = mol%id(jat)
-
-      if (iat == jat) then
-         sigma_local(:, :) = sigma_local + self_strain(:, :, izp) &
-            & * alpha * pvec(iat) * qvec(iat)
-      else
+      do jat = 1, iat - 1
+         jzp = mol%id(jat)
          gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          call get_damat_dir(rij, gam, ewald%alpha, ewald%dtrans, dgd, dsd)
@@ -943,7 +924,9 @@ subroutine get_grad_pbc(self, mol, ewald, qvec, pvec, alpha, gradient, sigma)
          gradient_local(:, iat) = gradient_local(:, iat) - dg
          gradient_local(:, jat) = gradient_local(:, jat) + dg
          sigma_local(:, :) = sigma_local + ds
-      end if
+      end do
+      sigma_local(:, :) = sigma_local + self_strain(:, :, izp) &
+         & * alpha * pvec(iat) * qvec(iat)
    end do
    !$omp end do
    !$omp critical (eeq_get_grad_pbc_)
@@ -1128,17 +1111,22 @@ subroutine add_coulomb_hessian_0d(self, mol, qvec, adj, hessian, diagonal, elst)
 
    integer :: iat, jat, izp, jzp
    real(wp) :: vec(3), r, gam, val, dr, drr, weight, virial(6), quartic(6, 6)
+   real(wp), allocatable :: diagonal_local(:, :, :), virial_local(:), quartic_local(:, :)
    logical :: lstrain
 
    lstrain = present(elst)
    virial(:) = 0.0_wp
    quartic(:, :) = 0.0_wp
 
-   ! Pairs own their off-diagonal blocks, so only the diagonal is reduced
-   !$omp parallel do default(none) schedule(runtime) &
+   ! Pairs own their off-diagonal blocks, so only the diagonal is thread-local
+   !$omp parallel default(none) &
    !$omp shared(self, mol, qvec, adj, hessian, lstrain) &
    !$omp private(iat, jat, izp, jzp, vec, r, gam, val, dr, drr, weight) &
-   !$omp reduction(+:diagonal, virial, quartic)
+   !$omp shared(diagonal, virial, quartic) &
+   !$omp private(diagonal_local, virial_local, quartic_local)
+   allocate(diagonal_local(3, 3, mol%nat), source=0.0_wp)
+   allocate(virial_local(6), quartic_local(6, 6), source=0.0_wp)
+   !$omp do schedule(runtime)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       do jat = 1, iat - 1
@@ -1149,13 +1137,21 @@ subroutine add_coulomb_hessian_0d(self, mol, qvec, adj, hessian, diagonal, elst)
          call coulomb_kernel(r, gam, val, dr, drr)
          weight = adj(iat) * qvec(jat) + adj(jat) * qvec(iat)
          call add_pair_hessian(iat, jat, vec, weight * dr, weight * drr, hessian, &
-            & diagonal)
+            & diagonal_local)
          if (lstrain) then
-            call add_radial_strain(vec, weight * dr, weight * drr, virial, quartic)
+            call add_radial_strain(vec, weight * dr, weight * drr, &
+               & virial_local, quartic_local)
          end if
       end do
    end do
-   !$omp end parallel do
+   !$omp end do
+   !$omp critical (eeq_add_coulomb_hessian_0d_)
+   diagonal(:, :, :) = diagonal + diagonal_local
+   virial(:) = virial + virial_local
+   quartic(:, :) = quartic + quartic_local
+   !$omp end critical (eeq_add_coulomb_hessian_0d_)
+   deallocate(diagonal_local, virial_local, quartic_local)
+   !$omp end parallel
    if (lstrain) call expand_strain(virial, quartic, elst)
 
 end subroutine add_coulomb_hessian_0d
@@ -1189,9 +1185,10 @@ subroutine add_coulomb_hessian_pbc(self, mol, ewald, qvec, adj, hessian, &
    !> Optional second strain derivative
    real(wp), intent(inout), optional :: elst(:, :, :, :)
 
-   integer :: iat, jat, izp, jzp, ipair, npair
+   integer :: iat, jat, izp, jzp
    real(wp) :: rij(3), dbox(3, 3), rbox(3, 3)
    real(wp) :: gam, weight, virial(6), quartic(6, 6)
+   real(wp), allocatable :: diagonal_local(:, :, :), virial_local(:), quartic_local(:, :)
    logical :: lstrain
    type(ewald_work) :: work
 
@@ -1200,38 +1197,46 @@ subroutine add_coulomb_hessian_pbc(self, mol, ewald, qvec, adj, hessian, &
    quartic(:, :) = 0.0_wp
    call prepare_hess_rec(ewald, work)
 
-   ! Pairs own their off-diagonal blocks, so only the diagonal is reduced
-   npair = mol%nat * (mol%nat + 1) / 2
-   !$omp parallel do default(none) schedule(guided) &
-   !$omp shared(self, mol, ewald, work, qvec, adj, hessian, npair, lstrain) &
+   ! Pairs own their off-diagonal blocks, so only the diagonal is thread-local
+   !$omp parallel default(none) &
+   !$omp shared(self, mol, ewald, work, qvec, adj, hessian, lstrain) &
    !$omp private(iat, jat, izp, jzp, rij, dbox, rbox, gam, weight) &
-   !$omp reduction(+:diagonal, virial, quartic)
-   do ipair = 1, npair
-      iat = int(0.5_wp * (sqrt(8.0_wp * real(ipair, wp) + 1.0_wp) - 1.0_wp))
-      if (iat * (iat + 1) / 2 < ipair) iat = iat + 1
-      jat = ipair - iat * (iat - 1) / 2
+   !$omp shared(diagonal, virial, quartic) &
+   !$omp private(diagonal_local, virial_local, quartic_local)
+   allocate(diagonal_local(3, 3, mol%nat), source=0.0_wp)
+   allocate(virial_local(6), quartic_local(6, 6), source=0.0_wp)
+   !$omp do schedule(runtime)
+   do iat = 1, mol%nat
       izp = mol%id(iat)
-      jzp = mol%id(jat)
-      gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
-      if (iat == jat) then
-         ! Self-images move rigidly with the atom, but respond to the strain
+      do jat = 1, iat - 1
+         jzp = mol%id(jat)
+         gam = 1.0_wp / sqrt(self%rad(izp)**2 + self%rad(jzp)**2)
+         weight = adj(iat) * qvec(jat) + adj(jat) * qvec(iat)
+         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
+         call get_hess_dir(rij, gam, ewald%alpha, ewald%dtrans, dbox)
+         call get_hess_rec(ewald, work, rij, rbox)
+         call add_pair_block(iat, jat, weight * (dbox + rbox), hessian, &
+            & diagonal_local)
          if (lstrain) then
-            call add_strain_dir(zero, gam, ewald%alpha, ewald%dtrans, &
-               & adj(iat) * qvec(iat), virial, quartic)
+            call add_strain_dir(rij, gam, ewald%alpha, ewald%dtrans, weight, &
+               & virial_local, quartic_local)
          end if
-         cycle
-      end if
-      weight = adj(iat) * qvec(jat) + adj(jat) * qvec(iat)
-      rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-      call get_hess_dir(rij, gam, ewald%alpha, ewald%dtrans, dbox)
-      call get_hess_rec(ewald, work, rij, rbox)
-      call add_pair_block(iat, jat, weight * (dbox + rbox), hessian, diagonal)
+      end do
+      ! Self-images move rigidly with the atom, but respond to the strain
       if (lstrain) then
-         call add_strain_dir(rij, gam, ewald%alpha, ewald%dtrans, weight, virial, &
-            & quartic)
+         gam = 1.0_wp / (sqrt(2.0_wp) * self%rad(izp))
+         call add_strain_dir(zero, gam, ewald%alpha, ewald%dtrans, &
+            & adj(iat) * qvec(iat), virial_local, quartic_local)
       end if
    end do
-   !$omp end parallel do
+   !$omp end do
+   !$omp critical (eeq_add_coulomb_hessian_pbc_)
+   diagonal(:, :, :) = diagonal + diagonal_local
+   virial(:) = virial + virial_local
+   quartic(:, :) = quartic + quartic_local
+   !$omp end critical (eeq_add_coulomb_hessian_pbc_)
+   deallocate(diagonal_local, virial_local, quartic_local)
+   !$omp end parallel
 
    if (lstrain) then
       call expand_strain(virial, quartic, elst)
