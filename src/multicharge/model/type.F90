@@ -816,7 +816,7 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, &
    if (present(unit)) print_unit = unit
 
    if (present(list)) then
-      call check_list(self, mol, cache, list, error)
+      call check_list(self, mol, list, error)
       if (allocated(error)) return
 
       if (.not. solver%need_uncons) then
@@ -1539,7 +1539,7 @@ subroutine get_external_gradient(self, mol, solver, cache, error, &
       return
    end if
    if (present(list)) then
-      call check_list(self, mol, cache, list, error)
+      call check_list(self, mol, list, error)
       if (allocated(error)) return
    end if
 
@@ -1693,16 +1693,13 @@ end function supports_list
 
 
 !> Check that a CSR neighbour list can be used with the model and the structure
-subroutine check_list(self, mol, cache, list, error)
+subroutine check_list(self, mol, list, error)
 
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: self
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
-
-   !> Multicharge cache, holds the Wigner-Seitz cell of the list if there is one
-   type(mchrg_cache), intent(in) :: cache
 
    !> CSR neighbour list
    type(csr_list), intent(in) :: list
@@ -1730,19 +1727,11 @@ subroutine check_list(self, mol, cache, list, error)
    end if
    if (.not. any(mol%periodic)) return
 
-   ! The images of each pair are either stored in the list itself or in the
-   ! Wigner-Seitz cell generated together with the list
-   if (allocated(list%inltr) .and. allocated(list%nltr)) return
-
-   if (.not. allocated(cache%wsc%itr_list)) then
+   ! The lattice sums run over the images of each pair stored in the list
+   if (.not. allocated(list%inltr) .or. .not. allocated(list%nltr)) then
       call fatal_error(error, "Periodic neighbour list has to provide the "//&
-         & "lattice translations of its pairs or has to be generated together "//&
-         & "with the Wigner-Seitz cell of the cache")
-      return
-   end if
-   if (size(cache%wsc%itr_list) /= size(list%nlat) + 1) then
-      call fatal_error(error, "Wigner-Seitz cell of the cache does not match "//&
-         & "the neighbour list")
+         & "lattice translations of its pairs, generate it without a "//&
+         & "Wigner-Seitz cell")
       return
    end if
 

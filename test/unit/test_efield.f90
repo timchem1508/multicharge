@@ -331,17 +331,10 @@ subroutine check_list(error, mol)
       & efield=efield)
    if (allocated(error)) return
 
-   if (any(mol%periodic)) then
-      call new_csr_list(list, screen, mol, error, cache%wsc, cutoff, complete=.true.)
-      if (allocated(error)) return
+   call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=.true.)
+   if (allocated(error)) return
 
-      call sort_neighborlist(list, cache%wsc)
-   else
-      call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=.true.)
-      if (allocated(error)) return
-
-      call sort_neighborlist(list)
-   end if
+   call sort_neighborlist(list)
 
    call get_electrostatic_gradient(model, mol, error, gradient, sigma, &
       & energy=energy, qvec=qvec, list=list, efield=efield, cache=cache)

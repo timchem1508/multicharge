@@ -90,16 +90,8 @@ subroutine collect_csrlist(testsuite)
       & new_unittest("eeqbc-gradient-ice", test_eeqbc_g_ice), &
       & new_unittest("eeqbc-external-gradient-mb07", test_eeqbc_eg_mb07), &
       & new_unittest("eeqbc-external-gradient-co2", test_eeqbc_eg_co2), &
-      & new_unittest("eeqbc-components-co2-wsc", test_eeqbc_components_co2_wsc), &
-      & new_unittest("eeqbc-energy-ice-wsc", test_eeqbc_e_ice_wsc), &
-      & new_unittest("eeqbc-gradient-co2-wsc", test_eeqbc_g_co2_wsc), &
-      & new_unittest("eeqbc-gradient-ice-wsc", test_eeqbc_g_ice_wsc), &
-      & new_unittest("eeqbc-external-gradient-co2-wsc", &
-      & test_eeqbc_ext_co2_wsc), &
       & new_unittest("eeqbc-components-single-atom", test_eeqbc_components_atom), &
-      & new_unittest("eeqbc-components-single-atom-wsc", &
-      & test_eeqbc_components_atom_wsc), &
-      & new_unittest("eeqbc-gradient-single-atom-wsc", test_eeqbc_g_atom_wsc), &
+      & new_unittest("eeqbc-gradient-single-atom", test_eeqbc_g_atom), &
       & new_unittest("eeqbc-api-mb01", test_eeqbc_api_mb01), &
       & new_unittest("eeqbc-api-actinides", test_eeqbc_api_actinides), &
       & new_unittest("eeqbc-api-co2", test_eeqbc_api_co2), &
@@ -110,7 +102,7 @@ subroutine collect_csrlist(testsuite)
       & should_fail=.true.), &
       & new_unittest("complete-list-unsupported", test_complete_list_error, &
       & should_fail=.true.), &
-      & new_unittest("periodic-list-without-wsc", test_periodic_wsc_error, &
+      & new_unittest("periodic-list-without-images", test_periodic_images_error, &
       & should_fail=.true.), &
       & new_unittest("api-list-charge-derivatives", test_api_dqdr_error, &
       & should_fail=.true.), &
@@ -119,11 +111,8 @@ subroutine collect_csrlist(testsuite)
       & new_unittest("eeqbc-gradient-ice-supercell", test_eeqbc_g_ice222), &
       & new_unittest("eeqbc-gradient-mb05-complete", test_eeqbc_g_mb05_complete), &
       & new_unittest("eeqbc-gradient-co2-complete", test_eeqbc_g_co2_complete), &
-      & new_unittest("eeqbc-gradient-co2-wsc-complete", &
-      & test_eeqbc_g_co2_wsc_complete), &
       & new_unittest("eeqbc-external-gradient-co2-complete", &
       & test_eeqbc_eg_co2_complete), &
-      & new_unittest("partial-derivs-co2-images", test_partial_derivs_co2_images), &
       & new_unittest("partial-derivs-half-list", &
       & test_partial_derivs_half_list, should_fail=.true.), &
       & new_unittest("partial-derivs-mb01", test_partial_derivs_mb01), &
@@ -186,8 +175,8 @@ subroutine make_supercell(mol, rep)
 end subroutine make_supercell
 
 
-!> Build the neighbour list with its own images or with a Wigner-Seitz cell
-subroutine build_list(error, mol, cache, list, use_wsc, list_cutoff, complete)
+!> Build the neighbour list, periodic lists store the images of their pairs
+subroutine build_list(error, mol, list, list_cutoff, complete)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -195,14 +184,8 @@ subroutine build_list(error, mol, cache, list, use_wsc, list_cutoff, complete)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Cache receiving the Wigner-Seitz cell of the neighbour list
-   type(mchrg_cache), intent(inout) :: cache
-
    !> CSR neighbour list, upper triangular by default
    type(csr_list), intent(out) :: list
-
-   !> Generate the neighbour list together with a Wigner-Seitz cell
-   logical, intent(in), optional :: use_wsc
 
    !> Cutoff of the neighbour list
    real(wp), intent(in), optional :: list_cutoff
@@ -210,29 +193,16 @@ subroutine build_list(error, mol, cache, list, use_wsc, list_cutoff, complete)
    !> Generate a sorted complete instead of an upper triangular neighbour list
    logical, intent(in), optional :: complete
 
-   logical :: lwsc
    real(wp) :: rcut
 
-   lwsc = .false.
-   if (present(use_wsc)) lwsc = use_wsc
    rcut = cutoff
-   if (any(mol%periodic) .and. .not. lwsc) rcut = cutoff_images
+   if (any(mol%periodic)) rcut = cutoff_images
    if (present(list_cutoff)) rcut = list_cutoff
 
-   if (lwsc) then
-      call new_csr_list(list, screen, mol, error, cache%wsc, cutoff=rcut, &
-         & complete=complete)
-   else
-      call new_csr_list(list, screen, mol, error, cutoff=rcut, complete=complete)
-   end if
+   call new_csr_list(list, screen, mol, error, cutoff=rcut, complete=complete)
    if (allocated(error)) return
 
-   if (.not. list%complete) return
-   if (lwsc) then
-      call sort_neighborlist(list, cache%wsc)
-   else
-      call sort_neighborlist(list)
-   end if
+   if (list%complete) call sort_neighborlist(list)
 
 end subroutine build_list
 
@@ -348,16 +318,13 @@ end subroutine expand_list
 
 
 !> Compare the capacitance matrix, Coulomb matrix and right-hand side
-subroutine gen_test_components(error, mol, use_wsc, list_cutoff)
+subroutine gen_test_components(error, mol, list_cutoff)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
-
-   !> Generate the neighbour list together with a Wigner-Seitz cell
-   logical, intent(in), optional :: use_wsc
 
    !> Cutoff of the neighbour list
    real(wp), intent(in), optional :: list_cutoff
@@ -373,7 +340,7 @@ subroutine gen_test_components(error, mol, use_wsc, list_cutoff)
    call solve_model(error, mol, model, dense)
    if (allocated(error)) return
 
-   call build_list(error, mol, sparse, list, use_wsc, list_cutoff)
+   call build_list(error, mol, list, list_cutoff)
    if (allocated(error)) return
    call solve_model(error, mol, model, sparse, list=list)
    if (allocated(error)) return
@@ -395,16 +362,13 @@ end subroutine gen_test_components
 
 
 !> Compare partial charges and energies
-subroutine gen_test_energy(error, mol, use_wsc)
+subroutine gen_test_energy(error, mol)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
-
-   !> Generate the neighbour list together with a Wigner-Seitz cell
-   logical, intent(in), optional :: use_wsc
 
    class(mchrg_model_type), allocatable :: model
    type(mchrg_cache) :: dense, sparse
@@ -420,7 +384,7 @@ subroutine gen_test_energy(error, mol, use_wsc)
    call solve_model(error, mol, model, dense, energy=eref, qvec=qref)
    if (allocated(error)) return
 
-   call build_list(error, mol, sparse, list, use_wsc)
+   call build_list(error, mol, list)
    if (allocated(error)) return
    call solve_model(error, mol, model, sparse, energy=energy, qvec=qvec, list=list)
    if (allocated(error)) return
@@ -432,16 +396,13 @@ end subroutine gen_test_energy
 
 
 !> Compare the energy gradient and strain derivative
-subroutine gen_test_gradient(error, mol, use_wsc, complete)
+subroutine gen_test_gradient(error, mol, complete)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
-
-   !> Generate the neighbour list together with a Wigner-Seitz cell
-   logical, intent(in), optional :: use_wsc
 
    !> Generate a sorted complete instead of an upper triangular neighbour list
    logical, intent(in), optional :: complete
@@ -462,7 +423,7 @@ subroutine gen_test_gradient(error, mol, use_wsc, complete)
    call solve_model(error, mol, model, dense, energy=energy, gradient=gref, sigma=sref)
    if (allocated(error)) return
 
-   call build_list(error, mol, sparse, list, use_wsc, complete=complete)
+   call build_list(error, mol, list, complete=complete)
    if (allocated(error)) return
    call solve_model(error, mol, model, sparse, energy=energy, gradient=gradient, &
       & sigma=sigma, list=list)
@@ -477,16 +438,13 @@ end subroutine gen_test_gradient
 
 
 !> Compare the adjoint gradient of an external function of the charges
-subroutine gen_test_external_gradient(error, mol, use_wsc, complete)
+subroutine gen_test_external_gradient(error, mol, complete)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
-
-   !> Generate the neighbour list together with a Wigner-Seitz cell
-   logical, intent(in), optional :: use_wsc
 
    !> Generate a sorted complete instead of an upper triangular neighbour list
    logical, intent(in), optional :: complete
@@ -516,7 +474,7 @@ subroutine gen_test_external_gradient(error, mol, use_wsc, complete)
    call model%get_external_gradient(mol, solver, dense, error, dfdq, gref, sref)
    if (allocated(error)) return
 
-   call build_list(error, mol, sparse, list, use_wsc, complete=complete)
+   call build_list(error, mol, list, complete=complete)
    if (allocated(error)) return
    call solve_model(error, mol, model, sparse, qvec=qvec, list=list)
    if (allocated(error)) return
@@ -767,71 +725,6 @@ subroutine get_single_atom_cell(mol)
 end subroutine get_single_atom_cell
 
 
-subroutine test_eeqbc_components_co2_wsc(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_structure(mol, "X23", "CO2")
-   call gen_test_components(error, mol, use_wsc=.true.)
-
-end subroutine test_eeqbc_components_co2_wsc
-
-
-subroutine test_eeqbc_e_ice_wsc(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_structure(mol, "ICE10", "vi")
-   call gen_test_energy(error, mol, use_wsc=.true.)
-
-end subroutine test_eeqbc_e_ice_wsc
-
-
-subroutine test_eeqbc_g_co2_wsc(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_structure(mol, "X23", "CO2")
-   call gen_test_gradient(error, mol, use_wsc=.true.)
-
-end subroutine test_eeqbc_g_co2_wsc
-
-
-subroutine test_eeqbc_g_ice_wsc(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_structure(mol, "ICE10", "vi")
-   call gen_test_gradient(error, mol, use_wsc=.true.)
-
-end subroutine test_eeqbc_g_ice_wsc
-
-
-subroutine test_eeqbc_ext_co2_wsc(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_structure(mol, "X23", "CO2")
-   call gen_test_external_gradient(error, mol, use_wsc=.true.)
-
-end subroutine test_eeqbc_ext_co2_wsc
-
-
 subroutine test_eeqbc_components_atom(error)
 
    !> Error handling
@@ -846,7 +739,7 @@ subroutine test_eeqbc_components_atom(error)
 end subroutine test_eeqbc_components_atom
 
 
-subroutine test_eeqbc_components_atom_wsc(error)
+subroutine test_eeqbc_g_atom(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -854,22 +747,9 @@ subroutine test_eeqbc_components_atom_wsc(error)
    type(structure_type) :: mol
 
    call get_single_atom_cell(mol)
-   call gen_test_components(error, mol, use_wsc=.true.)
+   call gen_test_gradient(error, mol)
 
-end subroutine test_eeqbc_components_atom_wsc
-
-
-subroutine test_eeqbc_g_atom_wsc(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_single_atom_cell(mol)
-   call gen_test_gradient(error, mol, use_wsc=.true.)
-
-end subroutine test_eeqbc_g_atom_wsc
+end subroutine test_eeqbc_g_atom
 
 
 subroutine test_eeqbc_api_mb01(error)
@@ -960,7 +840,7 @@ subroutine test_eeqbc_cache_new_list(error)
    if (allocated(error)) return
 
    ! Short list, dense representation and full list in the same cache
-   call build_list(error, mol, cache, list, list_cutoff=5.0_wp)
+   call build_list(error, mol, list, list_cutoff=5.0_wp)
    if (allocated(error)) return
    call solve_model(error, mol, model, cache, qvec=qvec, list=list)
    if (allocated(error)) return
@@ -969,7 +849,7 @@ subroutine test_eeqbc_cache_new_list(error)
    call check_array(error, "Partial charges", qvec, qref, thr1)
    if (allocated(error)) return
 
-   call build_list(error, mol, cache, list)
+   call build_list(error, mol, list)
    if (allocated(error)) return
    call solve_model(error, mol, model, cache, qvec=qvec, gradient=gradient, &
       & sigma=sigma, list=list)
@@ -1040,8 +920,8 @@ subroutine test_complete_list_error(error)
 end subroutine test_complete_list_error
 
 
-!> The cache has to hold the Wigner-Seitz cell of the neighbour list
-subroutine test_periodic_wsc_error(error)
+!> A periodic neighbour list generated with a Wigner-Seitz cell has no images
+subroutine test_periodic_images_error(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -1062,7 +942,7 @@ subroutine test_periodic_wsc_error(error)
    if (allocated(error)) return
    call solve_model(error, mol, model, cache, qvec=qvec, list=list)
 
-end subroutine test_periodic_wsc_error
+end subroutine test_periodic_images_error
 
 
 !> Charge derivatives are not available from the neighbour list interface
@@ -1086,7 +966,7 @@ end subroutine test_api_dqdr_error
 
 
 !> Sorted complete neighbour list
-subroutine get_sorted_list(list, mol, error, lcutoff, wsc, complete)
+subroutine get_sorted_list(list, mol, error, lcutoff, complete)
 
    !> Sorted neighbour list, complete by default
    type(csr_list), intent(out) :: list
@@ -1100,9 +980,6 @@ subroutine get_sorted_list(list, mol, error, lcutoff, wsc, complete)
    !> Cutoff of the neighbour list
    real(wp), intent(in) :: lcutoff
 
-   !> Wigner-Seitz cell, receives the images of the entries of a periodic list
-   type(wignerseitz_cell), intent(inout), optional :: wsc
-
    !> Keep both entries of each pair, false for a half list
    logical, intent(in), optional :: complete
 
@@ -1111,9 +988,9 @@ subroutine get_sorted_list(list, mol, error, lcutoff, wsc, complete)
 
    lcomplete = .true.
    if (present(complete)) lcomplete = complete
-   call new_csr_list(list, screen, mol, error, wsc, lcutoff, complete=lcomplete)
+   call new_csr_list(list, screen, mol, error, cutoff=lcutoff, complete=lcomplete)
    if (allocated(error)) return
-   call sort_neighborlist(list, wsc)
+   call sort_neighborlist(list)
 
 end subroutine get_sorted_list
 
@@ -1132,7 +1009,6 @@ subroutine test_sorted_list(error, mol, lcutoff)
 
    type(csr_list) :: ref, list
    type(distance_screening) :: screen
-   type(wignerseitz_cell) :: wscref, wsc
    integer :: iat, jat, nimg, nlow
    integer(i8) :: kat, lat, nfin, nhalf
    logical :: periodic
@@ -1140,19 +1016,14 @@ subroutine test_sorted_list(error, mol, lcutoff)
    real(wp), allocatable :: xmat(:, :), ymat(:, :)
 
    periodic = any(mol%periodic)
-   if (periodic) then
-      call new_csr_list(ref, screen, mol, error, wscref, lcutoff, complete=.true.)
-   else
-      call new_csr_list(ref, screen, mol, error, cutoff=lcutoff, complete=.true.)
-   end if
+   call new_csr_list(ref, screen, mol, error, cutoff=lcutoff, complete=.true.)
    if (allocated(error)) return
    if (size(ref%nlat) >= mol%nat**2) then
       call test_failed(error, "Neighbour list of the test holds all pairs")
       return
    end if
    list = ref
-   wsc = wscref
-   call sort_neighborlist(list, wsc)
+   call sort_neighborlist(list)
 
    ! Rows of the sorted list with the same neighbors and images
    do iat = 1, mol%nat
@@ -1174,28 +1045,18 @@ subroutine test_sorted_list(error, mol, lcutoff)
          end if
          lat = lat + ref%inl(iat) - 1
          if (.not. periodic) cycle
-         nimg = wsc%nimg_list(kat)
-         if (nimg /= wscref%nimg_list(lat)) then
+         nimg = int(list%inltr(kat + 1) - list%inltr(kat))
+         if (nimg /= ref%inltr(lat + 1) - ref%inltr(lat)) then
             call test_failed(error, "Number of images of an entry changed")
             return
          end if
-         if (any(wsc%tridx_list(wsc%itr_list(kat):wsc%itr_list(kat) + nimg - 1) &
-            & /= wscref%tridx_list(wscref%itr_list(lat):wscref%itr_list(lat) &
-            & + nimg - 1))) then
+         if (any(list%nltr(list%inltr(kat):list%inltr(kat) + nimg - 1) &
+            & /= ref%nltr(ref%inltr(lat):ref%inltr(lat) + nimg - 1))) then
             call test_failed(error, "Images of an entry changed")
             return
          end if
       end do
    end do
-   if (periodic) then
-      do kat = 1, size(list%nlat, kind=i8)
-         if (wsc%itr_list(kat + 1) - wsc%itr_list(kat) /= wsc%nimg_list(kat)) then
-            call test_failed(error, "Images of the entries are not contiguous")
-            return
-         end if
-      end do
-   end if
-
    ! Upper triangles of the rows, which hold each pair once
    nhalf = 0_i8
    do iat = 1, mol%nat
@@ -1296,7 +1157,7 @@ end subroutine expand_partial_derivs
 
 
 !> Compare partial and charge derivatives on a list with the dense ones
-subroutine test_partial_derivs(error, mol, model, images)
+subroutine test_partial_derivs(error, mol, model)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -1307,15 +1168,11 @@ subroutine test_partial_derivs(error, mol, model, images)
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: model
 
-   !> Store the images in the list instead of a Wigner-Seitz cell
-   logical, intent(in), optional :: images
-
    class(mchrg_solver_type), allocatable :: solver, direct
    class(mchrg_solver_input), allocatable :: solver_input, direct_in
    type(mchrg_cache), allocatable :: cache1, cache2, cache3, cache4
    type(csr_list), allocatable :: list
    integer :: ndim, iscale, jat
-   logical :: use_wsc
    real(wp), parameter :: scales(2, 3) = reshape([1.0_wp, 0.0_wp, 0.0_wp, 1.0_wp, &
       & -1.0_wp, 1.0_wp], [2, 3])
    real(wp), allocatable :: trans(:, :), dabdr(:, :, :), pvec(:)
@@ -1374,16 +1231,9 @@ subroutine test_partial_derivs(error, mol, model, images)
    if (allocated(error)) return
 
    ! Sorted complete neighbour list, inverse on the pattern of the list
-   use_wsc = any(mol%periodic)
-   if (present(images)) use_wsc = use_wsc .and. .not. images
    allocate(cache2, list)
-   if (use_wsc) then
-      call get_sorted_list(list, mol, error, cutoff, cache2%wsc)
-   else if (any(mol%periodic)) then
-      call get_sorted_list(list, mol, error, cutoff_images)
-   else
-      call get_sorted_list(list, mol, error, cutoff)
-   end if
+   call get_sorted_list(list, mol, error, &
+      & merge(cutoff_images, cutoff, any(mol%periodic)))
    if (allocated(error)) return
    call model%update(mol, error, cache2, trans, list=list)
    if (allocated(error)) return
@@ -1409,7 +1259,6 @@ subroutine test_partial_derivs(error, mol, model, images)
    end if
 
    allocate(cache4)
-   cache4%wsc = cache2%wsc
    call move_alloc(cache4, cache2)
    call model%update(mol, error, cache2, trans, list=list)
    if (allocated(error)) return
@@ -2939,7 +2788,7 @@ subroutine test_eeqbc_g_ice222(error)
 
    call get_structure(mol, "ICE10", "vi")
    call make_supercell(mol, [2, 2, 2])
-   call gen_test_gradient(error, mol, use_wsc=.true.)
+   call gen_test_gradient(error, mol)
 
 end subroutine test_eeqbc_g_ice222
 
@@ -2970,20 +2819,6 @@ subroutine test_eeqbc_g_co2_complete(error)
 end subroutine test_eeqbc_g_co2_complete
 
 
-subroutine test_eeqbc_g_co2_wsc_complete(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-
-   call get_structure(mol, "X23", "CO2")
-   call gen_test_gradient(error, mol, use_wsc=.true., &
-      & complete=.true.)
-
-end subroutine test_eeqbc_g_co2_wsc_complete
-
-
 subroutine test_eeqbc_eg_co2_complete(error)
 
    !> Error handling
@@ -2996,21 +2831,5 @@ subroutine test_eeqbc_eg_co2_complete(error)
 
 end subroutine test_eeqbc_eg_co2_complete
 
-
-subroutine test_partial_derivs_co2_images(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "X23", "CO2")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-
-   call test_partial_derivs(error, mol, model, images=.true.)
-
-end subroutine test_partial_derivs_co2_images
 
 end module test_csrlist

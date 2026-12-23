@@ -20,7 +20,6 @@
 !> Cache for charge models
 module multicharge_model_cache
    use mctc_env, only : wp, i8
-   use mctc_wignerseitz, only : wignerseitz_cell
    use multicharge_ewald, only : ewald_data
    implicit none
    private
@@ -53,11 +52,8 @@ module multicharge_model_cache
       !> Geometry and lattice translations for periodic Ewald summation (EEQ)
       type(ewald_data) :: ewald
 
-      !> Wigner-Seitz cell of a CSR neighbour list generated together with it,
-      !> set by the caller before the cache is updated
-      type(wignerseitz_cell) :: wsc
-
-      !> Lattice translations within the bond capacitance cutoff (EEQ-BC)
+      !> Lattice translations within the bond capacitance cutoff (EEQ-BC), not
+      !> used with a neighbour list, which stores the images of its pairs
       real(wp), allocatable :: dtrans(:, :)
 
       !> Local charges
@@ -171,7 +167,6 @@ subroutine wipe_cache(cache)
    call clear_cache_derivs(cache)
 
    cache%ewald = ewald_data()
-   cache%wsc = wignerseitz_cell()
    if (allocated(cache%cn)) deallocate(cache%cn)
    if (allocated(cache%cntrans)) deallocate(cache%cntrans)
    if (allocated(cache%dtrans)) deallocate(cache%dtrans)

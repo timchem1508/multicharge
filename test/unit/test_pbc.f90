@@ -89,7 +89,7 @@ subroutine collect_pbc(testsuite)
       & new_unittest("eeq-dadr-co2", test_eeq_dadr_co2), &
       & new_unittest("eeq-dadL-co2", test_eeq_dadL_co2), &
       & new_unittest("eeq-gradient-co2", test_eeq_g_co2), &
-      & new_unittest("eeq-sigma-ice", test_eeq_s_ice), &
+      & new_unittest("eeq-sigma-co2", test_eeq_s_co2), &
       & new_unittest("eeq-dqdr-urea", test_eeq_dqdr_urea), &
       & new_unittest("eeq-dqdL-oxacb", test_eeq_dqdL_oxacb), &
       & new_unittest("eeqbc-dbdr-co2", test_eeqbc_dbdr_co2), &
@@ -98,7 +98,7 @@ subroutine collect_pbc(testsuite)
       & new_unittest("eeqbc-response-znoh", test_eeqbc_response_znoh), &
       & new_unittest("eeqbc-dadL-co2", test_eeqbc_dadL_co2), &
       & new_unittest("eeqbc-gradient-co2", test_eeqbc_g_co2), &
-      & new_unittest("eeqbc-sigma-ice", test_eeqbc_s_ice), &
+      & new_unittest("eeqbc-sigma-co2", test_eeqbc_s_co2), &
       & new_unittest("eeqbc-dqdr-urea", test_eeqbc_dqdr_urea), &
       & new_unittest("eeqbc-dqdL-oxacb", test_eeqbc_dqdL_oxacb), &
       & new_unittest("eeq-dfdr-urea", test_eeq_dfdr_urea), &
@@ -117,11 +117,15 @@ subroutine collect_pbc(testsuite)
       & new_unittest("eeq-charge-numgrad-3d", test_eeq_charge_numgrad_3d), &
       & new_unittest("eeqbc-charge-numgrad-unwrapped", test_eeqbc_charge_numgrad_unwrapped), &
       & new_unittest("eeq-adjoint-singular-1d", test_eeq_adjoint_singular_1d), &
-      & new_unittest("eeq-dadr-ice", test_eeq_dadr_ice), &
-      & new_unittest("eeq-dadL-ice", test_eeq_dadL_ice), &
+      & new_unittest("eeq-dadr-displaced-co2", &
+      & test_eeq_dadr_displaced_co2), &
+      & new_unittest("eeq-dadL-displaced-co2", &
+      & test_eeq_dadL_displaced_co2), &
       & new_unittest("eeq-hess-co2", test_eeq_hess_co2), &
-      & new_unittest("eeqbc-dadr-ice", test_eeqbc_dadr_ice), &
-      & new_unittest("eeqbc-dadL-ice", test_eeqbc_dadL_ice), &
+      & new_unittest("eeqbc-dadr-displaced-co2", &
+      & test_eeqbc_dadr_displaced_co2), &
+      & new_unittest("eeqbc-dadL-displaced-co2", &
+      & test_eeqbc_dadL_displaced_co2), &
       & new_unittest("eeqbc-hess-expl-co2", test_eeqbc_hexpl_co2), &
       & new_unittest("eeqbc-hess-co2", test_eeqbc_hess_co2), &
       & new_unittest("eeq-hess-cho", test_eeq_hess_cho), &
@@ -1181,7 +1185,7 @@ subroutine test_eeq_g_co2(error)
 
 end subroutine test_eeq_g_co2
 
-subroutine test_eeq_s_ice(error)
+subroutine test_eeq_s_co2(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -1189,12 +1193,12 @@ subroutine test_eeq_s_ice(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
 
-   call get_structure(mol, "ICE10", "vi")
+   call get_structure(mol, "X23", "CO2")
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
    call test_numsigma(error, mol, model, thr_in=thr1*100)
 
-end subroutine test_eeq_s_ice
+end subroutine test_eeq_s_co2
 
 subroutine test_eeq_dqdr_urea(error)
 
@@ -1327,7 +1331,7 @@ subroutine test_eeqbc_g_co2(error)
 
 end subroutine test_eeqbc_g_co2
 
-subroutine test_eeqbc_s_ice(error)
+subroutine test_eeqbc_s_co2(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -1335,12 +1339,12 @@ subroutine test_eeqbc_s_ice(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
 
-   call get_structure(mol, "ICE10", "vi")
+   call get_structure(mol, "X23", "CO2")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
    call test_numsigma(error, mol, model, thr_in=thr2)
 
-end subroutine test_eeqbc_s_ice
+end subroutine test_eeqbc_s_co2
 
 subroutine test_eeqbc_dqdr_urea(error)
 
@@ -3020,7 +3024,7 @@ subroutine get_small_cell(mol)
 end subroutine get_small_cell
 
 
-subroutine test_eeq_dadr_ice(error)
+subroutine test_eeq_dadr_displaced_co2(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -3028,15 +3032,15 @@ subroutine test_eeq_dadr_ice(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
 
-   call get_structure(mol, "ICE10", "vi")
+   call get_displaced_co2(mol)
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
    call test_dadr(error, mol, model, thr_in=thr2)
 
-end subroutine test_eeq_dadr_ice
+end subroutine test_eeq_dadr_displaced_co2
 
 
-subroutine test_eeq_dadL_ice(error)
+subroutine test_eeq_dadL_displaced_co2(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -3044,15 +3048,15 @@ subroutine test_eeq_dadL_ice(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
 
-   call get_structure(mol, "ICE10", "vi")
+   call get_displaced_co2(mol)
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
    call test_dadL(error, mol, model, thr_in=thr2)
 
-end subroutine test_eeq_dadL_ice
+end subroutine test_eeq_dadL_displaced_co2
 
 
-subroutine test_eeqbc_dadr_ice(error)
+subroutine test_eeqbc_dadr_displaced_co2(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -3060,15 +3064,15 @@ subroutine test_eeqbc_dadr_ice(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
 
-   call get_structure(mol, "ICE10", "vi")
+   call get_displaced_co2(mol)
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
    call test_dadr(error, mol, model, thr_in=thr2)
 
-end subroutine test_eeqbc_dadr_ice
+end subroutine test_eeqbc_dadr_displaced_co2
 
 
-subroutine test_eeqbc_dadL_ice(error)
+subroutine test_eeqbc_dadL_displaced_co2(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -3076,12 +3080,12 @@ subroutine test_eeqbc_dadL_ice(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
 
-   call get_structure(mol, "ICE10", "vi")
+   call get_displaced_co2(mol)
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
    call test_dadL(error, mol, model, thr_in=thr2)
 
-end subroutine test_eeqbc_dadL_ice
+end subroutine test_eeqbc_dadL_displaced_co2
 
 
 subroutine test_eeq_hess_co2(error)

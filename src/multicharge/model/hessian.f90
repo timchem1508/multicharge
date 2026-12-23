@@ -1287,19 +1287,11 @@ subroutine get_displaced_gradient(self, mol, solver, error, gradient, sigma, &
 
    if (present(list)) then
       allocate(list_work)
-      if (any(mol%periodic) .and. .not. allocated(list%nltr)) then
-         call new_csr_list(list_work, screen, mol, error, cache%wsc, list%cutoff, &
-            & complete=list%complete)
-         if (allocated(error)) return
+      call new_csr_list(list_work, screen, mol, error, cutoff=list%cutoff, &
+         & complete=list%complete)
+      if (allocated(error)) return
 
-         if (list%complete) call sort_neighborlist(list_work, cache%wsc)
-      else
-         call new_csr_list(list_work, screen, mol, error, cutoff=list%cutoff, &
-            & complete=list%complete)
-         if (allocated(error)) return
-
-         if (list%complete) call sort_neighborlist(list_work)
-      end if
+      if (list%complete) call sort_neighborlist(list_work)
    end if
 
    call self%update(mol, error, cache, trans, list=list_work)

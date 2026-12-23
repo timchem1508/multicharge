@@ -105,18 +105,11 @@ program main
    if (allocated(cutoff)) then
       call timer%push("nlist")
       allocate(list)
-      ! The charge derivatives need the complete rows of the neighbour list, the
-      ! Wigner-Seitz cell keeps the images of a pair beyond the cutoff
-      if (any(mol%periodic)) then
-         call new_csr_list(list, screen, mol, error, cache%wsc, cutoff, &
-            & complete=qgrad)
-         call check_error(error)
-         call sort_neighborlist(list, cache%wsc)
-      else
-         call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=qgrad)
-         call check_error(error)
-         call sort_neighborlist(list)
-      end if
+      ! The charge derivatives need the complete rows of the neighbour list, all
+      ! periodic images of a pair within the cutoff are stored in the list
+      call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=qgrad)
+      call check_error(error)
+      call sort_neighborlist(list)
       ! The analytical Hessian keeps its pair arrays on the half list and
       ! walks the complete rows of a second, sorted complete list
       if (analytic_hessian .and. .not. qgrad) then

@@ -34,7 +34,6 @@ module multicharge_model_eeqbc
    use mctc_io_constants, only : pi
    use mctc_io_math, only : outerprod
    use mctc_ncoord, only : new_ncoord, cn_count
-   use mctc_wignerseitz, only : wignerseitz_cell
    use multicharge_blas, only : gemm, gemv, symv
    use multicharge_hessian, only : mchrg_hessian
    use multicharge_lattice, only : get_cutoff_trans, get_pair_extent
@@ -396,7 +395,7 @@ subroutine update_list(self, mol, error, cache, trans, qcp, list)
    !> CSR neighbour list, half or sorted complete, diagonal first in each row
    type(csr_list), intent(in) :: list
 
-   call check_list(self, mol, cache, list, error)
+   call check_list(self, mol, list, error)
    if (allocated(error)) return
 
    if (qcp) then
@@ -410,16 +409,7 @@ subroutine update_list(self, mol, error, cache, trans, qcp, list)
    allocate(cache%clist(size(list%nlat)))
 
    if (any(mol%periodic)) then
-      if (allocated(list%nltr)) then
-         ! All images are stored in the list, no separate lattice sum is needed
-         if (allocated(cache%dtrans)) deallocate(cache%dtrans)
-         allocate(cache%dtrans(3, 0))
-      else
-         call get_capacitance_trans(self, mol, cache%dtrans, error)
-         if (allocated(error)) return
-      end if
-
-      call get_cmat_3d_list(self, mol, list, cache%wsc, cache%dtrans, cache%clist)
+      call get_cmat_3d_list(self, mol, list, cache%clist)
    else
       call get_cmat_0d_list(self, mol, list, cache%clist)
    end if
@@ -431,45 +421,18 @@ end subroutine update_list
 
 
 !> Lattice translations of all images of a neighbour list entry
-pure function get_list_trans(list, wsc, dtrans, iat, kat) result(trans)
+pure function get_list_trans(list, kat) result(trans)
 
-   !> CSR neighbour list of a periodic system
+   !> CSR neighbour list of a periodic system with the images of its pairs
    type(csr_list), intent(in) :: list
-
-   !> Wigner-Seitz cell, used if the list does not store the translations
-   type(wignerseitz_cell), intent(in) :: wsc
-
-   !> Lattice translations summed around the Wigner-Seitz image of the pair
-   real(wp), intent(in) :: dtrans(:, :)
-
-   !> Row of the neighbour list
-   integer, intent(in) :: iat
 
    !> Position in the neighbour list
    integer(i8), intent(in) :: kat
 
-   !> Translations of the neighbour
+   !> Translations of the neighbour within the cutoff of the list
    real(wp), allocatable :: trans(:, :)
 
-   integer :: itr
-   real(wp) :: shift(3)
-
-   if (allocated(list%nltr)) then
-      trans = list%trans(:, list%nltr(list%inltr(kat):list%inltr(kat + 1) - 1))
-      return
-   end if
-
-   ! The lattice sum is the same around each of the equally close Wigner-Seitz
-   ! images, their average reduces to the sum around the first one. The images
-   ! of the atom itself are summed around its own position.
-   shift(:) = 0.0_wp
-   if (list%nlat(kat) /= iat .and. wsc%itr_list(kat + 1) > wsc%itr_list(kat)) then
-      shift(:) = wsc%trans(:, wsc%tridx_list(wsc%itr_list(kat)))
-   end if
-   allocate(trans(3, size(dtrans, 2)))
-   do itr = 1, size(dtrans, 2)
-      trans(:, itr) = dtrans(:, itr) + shift
-   end do
+   trans = list%trans(:, list%nltr(list%inltr(kat):list%inltr(kat + 1) - 1))
 
 end function get_list_trans
 
@@ -532,7 +495,7 @@ subroutine get_xvec(self, mol, cache, xvec, list)
             izp = mol%id(iat)
             capi = self%cap(izp)
             rvdw = self%rvdw(izp, izp)
-            trans = get_list_trans(list, cache%wsc, cache%dtrans, iat, list%inl(iat))
+            trans = get_list_trans(list, list%inl(iat))
             call get_cpair_dir(self%kbc, zero, trans, rvdw, capi, capi, ctmp)
             xvec(iat) = xvec(iat) - ctmp * cache%xtmp(iat)
          end do
@@ -970,7 +933,7 @@ subroutine get_xvec_derivs_3d_list(self, mol, list, cache, beta)
          jzp = mol%id(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
-         trans = get_list_trans(list, cache%wsc, cache%dtrans, iat, kat)
+         trans = get_list_trans(list, kat)
 
          vec = mol%xyz(:, jat) - mol%xyz(:, iat)
 
@@ -987,7 +950,7 @@ subroutine get_xvec_derivs_3d_list(self, mol, list, cache, beta)
 
       ! Self-images, i = j and T != 0
       rvdw = self%rvdw(izp, izp)
-      trans = get_list_trans(list, cache%wsc, cache%dtrans, iat, ist)
+      trans = get_list_trans(list, ist)
       cself = 0.0_wp
       vec = zero
 
@@ -1051,8 +1014,8 @@ subroutine get_coulomb_matrix(self, mol, cache, list)
       if (allocated(cache%alist)) deallocate(cache%alist)
       allocate(cache%alist(size(list%nlat)))
       if (any(mol%periodic)) then
-         call get_amat_3d_list(self, mol, list, cache%wsc, cache%dtrans, &
-            & cache%cn, cache%qloc, cache%clist, cache%alist)
+         call get_amat_3d_list(self, mol, list, cache%cn, cache%qloc, cache%clist, &
+            & cache%alist)
       else
          call get_amat_0d_list(self, mol, list, cache%cn, cache%qloc, cache%clist, &
             & cache%alist)
@@ -1267,7 +1230,7 @@ end subroutine get_amat_0d_list
 
 
 !> Coulomb matrix of a periodic system in the sparsity pattern of the CSR list
-subroutine get_amat_3d_list(self, mol, list, wsc, dtrans, cn, qloc, clist, alist)
+subroutine get_amat_3d_list(self, mol, list, cn, qloc, clist, alist)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -1277,12 +1240,6 @@ subroutine get_amat_3d_list(self, mol, list, wsc, dtrans, cn, qloc, clist, alist
 
    !> CSR neighbour list, half or sorted complete, diagonal first in each row
    type(csr_list), intent(in) :: list
-
-   !> Wigner-Seitz cell generated together with the neighbour list
-   type(wignerseitz_cell), intent(in) :: wsc
-
-   !> Lattice translations for a list without its own images
-   real(wp), intent(in) :: dtrans(:, :)
 
    !> Coordination numbers
    real(wp), intent(in) :: cn(:)
@@ -1305,7 +1262,7 @@ subroutine get_amat_3d_list(self, mol, list, wsc, dtrans, cn, qloc, clist, alist
    ! The lower triangle of a complete list is not used
    alist(:) = 0.0_wp
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(alist, clist, mol, cn, qloc, self, list, wsc, dtrans) &
+   !$omp shared(alist, clist, mol, cn, qloc, self, list) &
    !$omp private(iat, izp, jat, jzp, kat, kself, gam, rij, dtmp, atmp) &
    !$omp private(norm_cn, radi, radj, capi, capj, rvdw, trans)
    do iat = 1, mol%nat
@@ -1325,7 +1282,7 @@ subroutine get_amat_3d_list(self, mol, list, wsc, dtrans, cn, qloc, clist, alist
          capj = self%cap(jzp)
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
-         trans = get_list_trans(list, wsc, dtrans, iat, kat)
+         trans = get_list_trans(list, kat)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          call get_amat_dir_3d(rij, gam, trans, self%kbc, rvdw, capi, capj, alist(kat))
       end do
@@ -1334,7 +1291,7 @@ subroutine get_amat_3d_list(self, mol, list, wsc, dtrans, cn, qloc, clist, alist
       kself = list%inl(iat)
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      trans = get_list_trans(list, wsc, dtrans, iat, kself)
+      trans = get_list_trans(list, kself)
       call get_amat_dir_3d(zero, gam, trans, self%kbc, rvdw, capi, capi, atmp)
 
       ! Effective hardness
@@ -1989,7 +1946,7 @@ subroutine get_damat_3d_list(self, mol, list, cache, alpha, p, dlist, dadL)
          jzp = mol%id(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
-         trans = get_list_trans(list, cache%wsc, cache%dtrans, iat, kat)
+         trans = get_list_trans(list, kat)
          ! Effective charge width of j
          radj = rad(jat)
          dradj = drad(jat)
@@ -2042,7 +1999,7 @@ subroutine get_damat_3d_list(self, mol, list, cache, alpha, p, dlist, dadL)
       ! Self-images, i = j and T != 0
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      trans = get_list_trans(list, cache%wsc, cache%dtrans, iat, ist)
+      trans = get_list_trans(list, ist)
       vec = zero
 
       ! Explicit derivative
@@ -2374,7 +2331,7 @@ end subroutine get_cmat_0d_list
 
 
 !> Capacitance matrix of a periodic system in the sparsity pattern of the CSR list
-subroutine get_cmat_3d_list(self, mol, list, wsc, dtrans, clist)
+subroutine get_cmat_3d_list(self, mol, list, clist)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -2384,12 +2341,6 @@ subroutine get_cmat_3d_list(self, mol, list, wsc, dtrans, clist)
 
    !> CSR neighbour list, half or sorted complete, diagonal first in each row
    type(csr_list), intent(in) :: list
-
-   !> Wigner-Seitz cell generated together with the neighbour list
-   type(wignerseitz_cell), intent(in) :: wsc
-
-   !> Lattice translations for a list without its own images
-   real(wp), intent(in) :: dtrans(:, :)
 
    !> Capacitance matrix in the CSR list layout
    real(wp), intent(out) :: clist(:)
@@ -2407,7 +2358,7 @@ subroutine get_cmat_3d_list(self, mol, list, wsc, dtrans, clist)
    allocate(diag(mol%nat), source=0.0_wp)
 
    !$omp parallel default(none) &
-   !$omp shared(clist, mol, self, list, wsc, dtrans) &
+   !$omp shared(clist, mol, self, list) &
    !$omp private(iat, izp, jat, jzp, kat, kself) &
    !$omp private(rij, rvdw, tmp, capi, capj, trans) &
    !$omp shared(diag) &
@@ -2422,7 +2373,7 @@ subroutine get_cmat_3d_list(self, mol, list, wsc, dtrans, clist)
          jzp = mol%id(jat)
          rvdw = self%rvdw(izp, jzp)
          capj = self%cap(jzp)
-         trans = get_list_trans(list, wsc, dtrans, iat, kat)
+         trans = get_list_trans(list, kat)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          call get_cpair_dir(self%kbc, rij, trans, rvdw, capi, capj, tmp)
 
@@ -2436,7 +2387,7 @@ subroutine get_cmat_3d_list(self, mol, list, wsc, dtrans, clist)
       ! diagonal capacitance (interaction with images)
       kself = list%inl(iat)
       rvdw = self%rvdw(izp, izp)
-      trans = get_list_trans(list, wsc, dtrans, iat, kself)
+      trans = get_list_trans(list, kself)
       call get_cpair_dir(self%kbc, zero, trans, rvdw, capi, capi, tmp)
       diag_local(iat) = diag_local(iat) + tmp
    end do
@@ -2585,8 +2536,7 @@ subroutine get_capacitance_derivs(self, mol, cache, list)
    if (present(list)) then
       if (.not. allocated(cache%dcdrdiag)) allocate(cache%dcdrdiag(3, mol%nat))
       if (any(mol%periodic)) then
-         call get_dcmat_3d_list(self, mol, list, cache%wsc, cache%dtrans, &
-            & cache%dcdrdiag, cache%dcdL)
+         call get_dcmat_3d_list(self, mol, list, cache%dcdrdiag, cache%dcdL)
       else
          call get_dcmat_0d_list(self, mol, list, cache%dcdrdiag, cache%dcdL)
       end if
@@ -2821,7 +2771,7 @@ end subroutine get_dcmat_0d_list
 
 !> Capacitance matrix derivatives of a periodic system using the CSR list.
 !> Only the diagonal d(C_ii)/d(r_i) and the strain derivatives are stored.
-subroutine get_dcmat_3d_list(self, mol, list, wsc, dtrans, dcdiag, dcdL)
+subroutine get_dcmat_3d_list(self, mol, list, dcdiag, dcdL)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -2831,12 +2781,6 @@ subroutine get_dcmat_3d_list(self, mol, list, wsc, dtrans, dcdiag, dcdL)
 
    !> CSR neighbour list, half or sorted complete, diagonal first in each row
    type(csr_list), intent(in) :: list
-
-   !> Wigner-Seitz cell generated together with the neighbour list
-   type(wignerseitz_cell), intent(in) :: wsc
-
-   !> Lattice translations for a list without its own images
-   real(wp), intent(in) :: dtrans(:, :)
 
    !> Diagonal of the capacitance derivative w.r.t. positions
    real(wp), intent(out) :: dcdiag(:, :)
@@ -2856,7 +2800,7 @@ subroutine get_dcmat_3d_list(self, mol, list, wsc, dtrans, dcdiag, dcdL)
    dcdL(:, :, :) = 0.0_wp
 
    !$omp parallel default(none) &
-   !$omp shared(mol, self, list, wsc, dtrans) &
+   !$omp shared(mol, self, list) &
    !$omp private(iat, izp, jat, jzp, kat, kself, rij, rvdw) &
    !$omp private(dG, dS, capi, capj, trans) &
    !$omp shared(dcdiag, dcdL) &
@@ -2874,7 +2818,7 @@ subroutine get_dcmat_3d_list(self, mol, list, wsc, dtrans, dcdiag, dcdL)
          jzp = mol%id(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
-         trans = get_list_trans(list, wsc, dtrans, iat, kat)
+         trans = get_list_trans(list, kat)
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          call get_dcpair_dir(self%kbc, rij, trans, rvdw, capi, capj, dG, dS)
 
@@ -2887,7 +2831,7 @@ subroutine get_dcmat_3d_list(self, mol, list, wsc, dtrans, dcdiag, dcdL)
 
       kself = list%inl(iat)
       rvdw = self%rvdw(izp, izp)
-      trans = get_list_trans(list, wsc, dtrans, iat, kself)
+      trans = get_list_trans(list, kself)
       call get_dcpair_dir(self%kbc, zero, trans, rvdw, capi, capi, dG, dS)
 
       ! Positive diagonal elements
@@ -3002,7 +2946,7 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta,
    allocate(dcdiag(3, mol%nat), dcdL(3, 3, mol%nat))
    if (present(list)) then
       if (any(mol%periodic)) then
-         call get_dcmat_3d_list(self, mol, list, cache%wsc, cache%dtrans, dcdiag, dcdL)
+         call get_dcmat_3d_list(self, mol, list, dcdiag, dcdL)
          call get_grad_3d_list(self, mol, list, cache, dcdiag, dcdL, pvec, gradient, &
             & sigma, alpha, beta)
       else
@@ -3666,7 +3610,7 @@ subroutine get_grad_3d_list(self, mol, list, cache, dcdiag, dcdL, p, gradient, &
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
 
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         trans = get_list_trans(list, cache%wsc, cache%dtrans, iat, kat)
+         trans = get_list_trans(list, kat)
 
          ! 1. A-matrix explicit kernel derivative
          call get_damat_dir(rij, trans, capi, capj, rvdw, self%kbc, gam, &
@@ -3718,7 +3662,7 @@ subroutine get_grad_3d_list(self, mol, list, cache, dcdiag, dcdL, p, gradient, &
 
       ! Diagonal corrections & Self-images
       kself = list%inl(iat)
-      trans = get_list_trans(list, cache%wsc, cache%dtrans, iat, kself)
+      trans = get_list_trans(list, kself)
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
 
