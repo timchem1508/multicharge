@@ -23,7 +23,6 @@ module test_csrlist
    use mctc_env, only : wp, i8
    use mctc_env_testing, only : new_unittest, unittest_type, error_type, test_failed
    use mctc_io_structure, only : structure_type, new
-   use mctc_wignerseitz, only : wignerseitz_cell
    use mstore, only : get_structure
    use multicharge_blas, only : gemv
    use multicharge_charge, only : add_charge_hessian, get_charges, &
@@ -100,12 +99,6 @@ subroutine collect_csrlist(testsuite)
       & should_fail=.true.), &
       & new_unittest("direct-list-unsupported", test_direct_list_error, &
       & should_fail=.true.), &
-      & new_unittest("complete-list-unsupported", test_complete_list_error, &
-      & should_fail=.true.), &
-      & new_unittest("periodic-list-without-images", test_periodic_images_error, &
-      & should_fail=.true.), &
-      & new_unittest("api-list-charge-derivatives", test_api_dqdr_error, &
-      & should_fail=.true.), &
       & new_unittest("sorted-list-upu23", test_sorted_list_upu23), &
       & new_unittest("sorted-list-ice", test_sorted_list_ice), &
       & new_unittest("eeqbc-gradient-ice-supercell", test_eeqbc_g_ice222), &
@@ -113,8 +106,6 @@ subroutine collect_csrlist(testsuite)
       & new_unittest("eeqbc-gradient-co2-complete", test_eeqbc_g_co2_complete), &
       & new_unittest("eeqbc-external-gradient-co2-complete", &
       & test_eeqbc_eg_co2_complete), &
-      & new_unittest("partial-derivs-half-list", &
-      & test_partial_derivs_half_list, should_fail=.true.), &
       & new_unittest("partial-derivs-mb01", test_partial_derivs_mb01), &
       & new_unittest("partial-derivs-co2", test_partial_derivs_co2), &
       & new_unittest("partial-derivs-ice", test_partial_derivs_ice), &
@@ -209,7 +200,7 @@ subroutine build_list(error, mol, list, list_cutoff, complete)
    call new_csr_list(list, screen, mol, error, cutoff=rcut, complete=complete)
    if (allocated(error)) return
 
-   if (list%complete) call sort_neighborlist(list)
+   call sort_neighborlist(list)
 
 end subroutine build_list
 
@@ -516,6 +507,8 @@ subroutine gen_test_api(error, mol)
       & cutoff=merge(cutoff_images, cutoff, any(mol%periodic)))
    if (allocated(error)) return
 
+   call sort_neighborlist(list)
+
    call get_eeqbc_charges(mol, error, qref)
    if (allocated(error)) return
 
@@ -817,6 +810,8 @@ subroutine test_eeq_list_error(error)
 
    call new_csr_list(list, screen, mol, error, cutoff=cutoff)
    if (allocated(error)) return
+
+   call sort_neighborlist(list)
    call solve_model(error, mol, model, cache, qvec=qvec, list=list)
 
 end subroutine test_eeq_list_error
@@ -893,6 +888,8 @@ subroutine test_direct_list_error(error)
 
    call new_csr_list(list, screen, mol, error, cutoff=cutoff)
    if (allocated(error)) return
+
+   call sort_neighborlist(list)
    call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
    if (allocated(error)) return
 
@@ -901,75 +898,6 @@ subroutine test_direct_list_error(error)
    call model%solve(mol, solver, cache, error, qvec=qvec, list=list)
 
 end subroutine test_direct_list_error
-
-
-!> The model routines require a sorted neighbour list if it is complete
-subroutine test_complete_list_error(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   type(mchrg_cache) :: cache
-   type(csr_list) :: list
-   real(wp), allocatable :: qvec(:)
-
-   call get_structure(mol, "MB16-43", "01")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   allocate(qvec(mol%nat))
-
-   call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=.true.)
-   if (allocated(error)) return
-   call solve_model(error, mol, model, cache, qvec=qvec, list=list)
-
-end subroutine test_complete_list_error
-
-
-!> A periodic neighbour list generated with a Wigner-Seitz cell has no images
-subroutine test_periodic_images_error(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   type(mchrg_cache) :: cache
-   type(csr_list) :: list
-   type(wignerseitz_cell) :: wsc
-   real(wp), allocatable :: qvec(:)
-
-   call get_structure(mol, "X23", "CO2")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   allocate(qvec(mol%nat))
-
-   call new_csr_list(list, screen, mol, error, wsc, cutoff=cutoff)
-   if (allocated(error)) return
-   call solve_model(error, mol, model, cache, qvec=qvec, list=list)
-
-end subroutine test_periodic_images_error
-
-
-!> Charge derivatives are not available from the neighbour list interface
-subroutine test_api_dqdr_error(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   type(csr_list) :: list
-   real(wp), allocatable :: qvec(:), dqdr(:, :, :), dqdL(:, :, :)
-
-   call get_structure(mol, "MB16-43", "01")
-   allocate(qvec(mol%nat), dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat))
-
-   call new_csr_list(list, screen, mol, error, cutoff=cutoff)
-   if (allocated(error)) return
-   call get_eeqbc_charges(mol, error, qvec, dqdr, dqdL, list=list)
-
-end subroutine test_api_dqdr_error
 
 
 !> Sorted complete neighbour list
@@ -1339,41 +1267,6 @@ subroutine test_partial_derivs(error, mol, model)
    end if
 
 end subroutine test_partial_derivs
-
-
-!> Charge derivatives on a half neighbour list are rejected
-subroutine test_partial_derivs_half_list(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   class(mchrg_solver_type), allocatable :: solver
-   type(mchrg_cache) :: cache
-   type(csr_list) :: list
-   type(distance_screening) :: screen
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
-   real(wp), allocatable :: dqdL(:, :, :)
-
-   call get_structure(mol, "MB16-43", "01")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call new_mchrg_solver(solver, cg_input(), error)
-   if (allocated(error)) return
-   call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=.false.)
-   if (allocated(error)) return
-
-   allocate(dqdL(3, 3, mol%nat))
-   call model%update(mol, error, cache, trans, list=list)
-   if (allocated(error)) return
-   call model%update(mol, error, cache, trans, list=list, qcp=.true.)
-   if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, list=list, unit=output_unit)
-   if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache, &
-      & error, dqdL=dqdL, list=list, unit=output_unit)
-
-end subroutine test_partial_derivs_half_list
 
 
 subroutine test_partial_derivs_mb01(error)

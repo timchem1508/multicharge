@@ -19,7 +19,7 @@
 !> High-level interface to the charge models
 module multicharge_charge
    use, intrinsic :: iso_fortran_env, only : output_unit
-   use mctc_env, only : error_type, fatal_error, wp
+   use mctc_env, only : error_type, wp
    use mctc_io, only : structure_type
    use mctc_csrlist, only : csr_list
    use multicharge_hessian, only : mchrg_hessian
@@ -199,7 +199,8 @@ subroutine get_charges_new(mchrg_model, mol, error, qvec, dqdr, dqdL, energy, &
    !> Atomic partial charges
    real(wp), intent(out), contiguous :: qvec(:)
 
-   !> Optional derivative of the partial charges w.r.t. the Cartesian coordinates
+   !> Optional derivative of the partial charges w.r.t. the Cartesian coordinates,
+   !> dense matrices only
    real(wp), intent(out), contiguous, optional :: dqdr(:, :, :)
 
    !> Optional derivative of the partial charges w.r.t. strain deformations
@@ -653,11 +654,6 @@ subroutine get_electrostatic_hessian_dense_api(mchrg_model, mol, error, hessian,
    integer :: print_unit
    logical :: need_solve
 
-   if (present(gradient) .neqv. present(sigma)) then
-      call fatal_error(error, "gradient and sigma must be passed together")
-      return
-   end if
-
    print_unit = output_unit
    if (present(unit)) print_unit = unit
 
@@ -749,11 +745,6 @@ subroutine get_electrostatic_hessian_list_api(mchrg_model, mol, error, hessian, 
    integer :: print_unit
    logical :: need_solve
 
-   if (present(gradient) .neqv. present(sigma)) then
-      call fatal_error(error, "gradient and sigma must be passed together")
-      return
-   end if
-
    print_unit = output_unit
    if (present(unit)) print_unit = unit
 
@@ -820,10 +811,6 @@ subroutine add_charge_hessian_legacy(mchrg_model, mol, error, weights, hessian, 
    real(wp), allocatable :: whess(:, :)
 
    nat = mol%nat
-   if (.not. allocated(cache%cache%vrhs) .or. .not. allocated(cache%cache%dcndr)) then
-      call fatal_error(error, "Charge Hessian requires a response cache from get_charges")
-      return
-   end if
 
    call new_direct_solver(solver, direct_input())
 
@@ -894,11 +881,6 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
    real(wp), allocatable :: whess(:, :)
    class(mchrg_solver_type), allocatable :: active_solver
    integer :: print_unit
-
-   if (present(gradient) .neqv. present(sigma)) then
-      call fatal_error(error, "gradient and sigma must be passed together")
-      return
-   end if
 
    print_unit = output_unit
    if (present(unit)) print_unit = unit
@@ -1001,11 +983,6 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
    type(csr_list), pointer :: ulist
    integer :: print_unit
 
-   if (present(gradient) .neqv. present(sigma)) then
-      call fatal_error(error, "gradient and sigma must be passed together")
-      return
-   end if
-
    print_unit = output_unit
    if (present(unit)) print_unit = unit
 
@@ -1084,7 +1061,8 @@ subroutine get_eeqbc_charges(mol, error, qvec, dqdr, dqdL, list, efield)
    !> Atomic partial charges
    real(wp), intent(out), contiguous :: qvec(:)
 
-   !> Derivative of the partial charges w.r.t. the Cartesian coordinates
+   !> Derivative of the partial charges w.r.t. the Cartesian coordinates, dense
+   !> matrices only
    real(wp), intent(out), contiguous, optional :: dqdr(:, :, :)
 
    !> Derivative of the partial charges w.r.t. strain deformations

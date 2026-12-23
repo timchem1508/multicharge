@@ -29,7 +29,7 @@
 !> DOI: [10.26434/chemrxiv-2025-bjxvt](https://doi.org/10.26434/chemrxiv-2025-bjxvt)
 module multicharge_model_eeqbc
    use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr
-   use mctc_env, only : error_type, fatal_error, wp, i8
+   use mctc_env, only : error_type, wp, i8
    use mctc_io, only : structure_type
    use mctc_io_constants, only : pi
    use mctc_io_math, only : outerprod
@@ -39,7 +39,7 @@ module multicharge_model_eeqbc
    use multicharge_linal, only : add_chain_products, get_transposed_positions, &
       & add_strain_block, add_strain_virial
    use multicharge_model_cache, only : mchrg_cache, clear_cache_derivs
-   use multicharge_model_type, only : mchrg_model_type, check_list
+   use multicharge_model_type, only : mchrg_model_type
    use multicharge_ncoord, only : update_ncoord_list, get_cn_entries_list
    implicit none
    private
@@ -278,7 +278,7 @@ subroutine update(self, mol, error, cache, trans, qcp, list)
    cache%trans = trans
 
    if (present(list)) then
-      call update_list(self, mol, error, cache, trans, deriv, list)
+      call update_list(self, mol, cache, trans, deriv, list)
       return
    end if
 
@@ -307,16 +307,13 @@ end subroutine update
 
 
 !> Update the model cache in the sparsity pattern of the CSR neighbour list
-subroutine update_list(self, mol, error, cache, trans, qcp, list)
+subroutine update_list(self, mol, cache, trans, qcp, list)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
 
    !> Cache for the charge model
    type(mchrg_cache), intent(inout) :: cache
@@ -327,11 +324,8 @@ subroutine update_list(self, mol, error, cache, trans, qcp, list)
    !> Prepare the charge response with the derivatives on the neighbour list
    logical, intent(in) :: qcp
 
-   !> CSR neighbour list, half or sorted complete, diagonal first in each row
+   !> Sorted CSR neighbour list, half or complete, diagonal first in each row
    type(csr_list), intent(in) :: list
-
-   call check_list(mol, list, error)
-   if (allocated(error)) return
 
    ! The images of the pairs refer to the translations of the list
    if (allocated(list%trans)) cache%trans = list%trans
@@ -875,7 +869,7 @@ subroutine get_amat_list(self, mol, list, trans, cn, qloc, clist, alist)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> CSR neighbour list, half or sorted complete, diagonal first in each row
+   !> Sorted CSR neighbour list, half or complete, diagonal first in each row
    type(csr_list), intent(in) :: list
 
    !> Lattice translations of the images in the list
@@ -1561,7 +1555,7 @@ subroutine get_cmat_list(self, mol, list, trans, clist)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> CSR neighbour list, half or sorted complete, diagonal first in each row
+   !> Sorted CSR neighbour list, half or complete, diagonal first in each row
    type(csr_list), intent(in) :: list
 
    !> Lattice translations of the images in the list
@@ -1956,7 +1950,7 @@ subroutine get_grad_list(self, mol, list, cache, p, gradient, sigma, &
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> CSR neighbour list, half or sorted complete, diagonal first in each row
+   !> Sorted CSR neighbour list, half or complete, diagonal first in each row
    type(csr_list), intent(in) :: list
 
    !> Multicharge cache

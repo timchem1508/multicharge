@@ -43,11 +43,6 @@ module test_model
    real(wp), parameter :: thr1 = 1.0e5_wp*epsilon(1.0_wp)
    real(wp), parameter :: thr2 = sqrt(epsilon(1.0_wp))
 
-   !> Positions of the Zn-O-H test system
-   real(wp), parameter :: znoh_xyz(3, 3) = reshape([ &
-      & 0.0_wp, 0.0_wp, 0.0_wp, 3.0_wp, 0.1_wp, 0.2_wp, &
-      & 0.5_wp, 2.0_wp, 0.3_wp], [3, 3])
-
 contains
 
 !> Collect all exported unit tests

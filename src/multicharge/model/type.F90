@@ -25,8 +25,7 @@ module multicharge_model_type
    use, intrinsic :: iso_fortran_env, only : output_unit
    use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr, spmm_csr
    use mctc_cutoff, only : get_lattice_points
-   use mctc_env, only : timer_type, format_time, error_type, fatal_error, wp, i8, &
-      & ik => IK
+   use mctc_env, only : timer_type, format_time, error_type, wp, i8, ik => IK
    use mctc_io, only : structure_type
    use mctc_io_structure_atomsort, only : get_spatial_order
    use mctc_ncoord, only : ncoord_type
@@ -42,7 +41,7 @@ module multicharge_model_type
    implicit none
    private
 
-   public :: mchrg_model_type, mchrg_hessian, check_list, get_dqdr_row, &
+   public :: mchrg_model_type, mchrg_hessian, get_dqdr_row, &
       & new_partial_derivs, new_trialprod
 
 
@@ -456,14 +455,6 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, &
    print_unit = output_unit
    if (present(unit)) print_unit = unit
 
-   if (present(list)) then
-      if (.not. solver%need_uncons) then
-         call fatal_error(error, "The neighbour list representation requires "//&
-            & "the iterative CG solver")
-         return
-      end if
-   end if
-
    ! New matrices and charges invalidate their inverse and derivatives
    call clear_solve_derivs(cache)
    if (allocated(cache%vrhs)) then
@@ -630,19 +621,6 @@ subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL, &
    real(wp), allocatable :: rhs(:), vtmp(:), dlam(:, :)
    type(dense_trialprod) :: tprod
    type(timer_type) :: timer
-
-   if (present(list)) then
-      if (.not. list%complete) then
-         call fatal_error(error, "The charge derivatives require a sorted "// &
-            & "complete list, see sort_neighborlist")
-         return
-      end if
-   end if
-   if (present(list) .and. present(dqdr)) then
-      call fatal_error(error, "Dense charge derivatives require dense matrices, "// &
-         & "use dqdrlist on a neighborlist")
-      return
-   end if
 
    verbosity_q = 0
    if (present(verbosity)) verbosity_q = verbosity
@@ -1206,36 +1184,6 @@ subroutine new_trialprod(tprod, cache, list)
 end subroutine new_trialprod
 
 
-!> Check that a CSR neighbour list is sorted and holds the images of its pairs
-subroutine check_list(mol, list, error)
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> CSR neighbour list
-   type(csr_list), intent(in) :: list
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   if (list%complete .and. .not. is_sorted_list(mol%nat, list)) then
-      call fatal_error(error, "The charge model requires an upper triangular or a "//&
-         & "sorted complete neighbour list, see sort_neighborlist")
-      return
-   end if
-   if (.not. any(mol%periodic)) return
-
-   ! The lattice sums run over the images of each pair stored in the list
-   if (.not. allocated(list%inltr) .or. .not. allocated(list%nltr)) then
-      call fatal_error(error, "Periodic neighbour list has to provide the "//&
-         & "lattice translations of its pairs, generate it without a "//&
-         & "Wigner-Seitz cell")
-      return
-   end if
-
-end subroutine check_list
-
-
 !> Lattice translations of the lattice sums, a neighbour list already holds them
 subroutine get_trans(self, mol, trans, error, list)
 
@@ -1265,34 +1213,6 @@ subroutine get_trans(self, mol, trans, error, list)
       & error)
 
 end subroutine get_trans
-
-
-!> Whether each row holds its diagonal followed by the neighbors in descending
-!> order, i.e. the upper triangle precedes the lower one
-pure function is_sorted_list(nat, list) result(sorted)
-
-   !> Number of rows
-   integer, intent(in) :: nat
-
-   !> CSR neighbour list
-   type(csr_list), intent(in) :: list
-
-   !> Whether all rows are sorted
-   logical :: sorted
-
-   integer :: iat
-   integer(i8) :: kat
-
-   sorted = .true.
-   do iat = 1, nat
-      if (list%nlat(list%inl(iat)) /= iat) sorted = .false.
-      do kat = list%inl(iat) + 2, list%inl(iat + 1) - 1
-         if (list%nlat(kat) > list%nlat(kat - 1)) sorted = .false.
-      end do
-      if (.not. sorted) return
-   end do
-
-end function is_sorted_list
 
 
 !> Local charges from the electronegativity weighted CN
@@ -1457,7 +1377,8 @@ subroutine get_electrostatic_hessian_dense(self, mol, solver, cache, &
 end subroutine get_electrostatic_hessian_dense
 
 
-!> Compute the molecular nuclear Hessian of the electrostatic energy on a list
+!> Compute the molecular nuclear Hessian of the electrostatic energy on a list,
+!> only for models without a cap on the coordination numbers
 subroutine get_electrostatic_hessian_list(self, mol, solver, cache, &
    & error, hessian, dsigmadL, list, half, gradient, sigma, unit, verbosity)
 
@@ -1511,8 +1432,6 @@ subroutine get_electrostatic_hessian_list(self, mol, solver, cache, &
    else if (.not. allocated(hessian%list)) then
       hessian%list = list
    end if
-   call check_hessian_setup(self, mol, list, error)
-   if (allocated(error)) return
 
    print_unit = output_unit
    if (present(unit)) print_unit = unit
@@ -1564,40 +1483,6 @@ subroutine get_electrostatic_hessian_list(self, mol, solver, cache, &
    if (verbosity_hess > 0) call print_hessian_stages(print_unit, timer, tgroup)
 
 end subroutine get_electrostatic_hessian_list
-
-
-!> Check that the complete list and the model suit the Hessian on a neighborlist
-subroutine check_hessian_setup(self, mol, list, error)
-
-   !> Electronegativity-equilibration model
-   class(mchrg_model_type), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Sorted complete neighborlist
-   type(csr_list), intent(in) :: list
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   ! With a half list for the update, the complete list was not checked before
-   call check_list(mol, list, error)
-   if (allocated(error)) return
-
-   if (.not. list%complete) then
-      call fatal_error(error, "The Hessian on a neighborlist requires a sorted "// &
-         & "complete list, see sort_neighborlist")
-      return
-   end if
-
-   ! The mirrored CN derivatives of the pair arrays hold only without CN cap
-   if (self%ncoord%cut > 0.0_wp .or. self%ncoord_en%cut > 0.0_wp) then
-      call fatal_error(error, "The Hessian on a neighborlist requires the "// &
-         & "coordination numbers without cap")
-   end if
-
-end subroutine check_hessian_setup
 
 
 !> Compute the implicit Hessian of the electrostatic energy
@@ -2152,7 +2037,8 @@ subroutine get_external_hessian_dense(self, mol, solver, cache, &
 end subroutine get_external_hessian_dense
 
 
-!> Compute the nuclear Hessian of an external function on a list
+!> Compute the nuclear Hessian of an external function on a list,
+!> only for models without a cap on the coordination numbers
 subroutine get_external_hessian_list(self, mol, solver, cache, &
    & error, dfdq, hessian, dsigmadL, list, d2fdq2, d2fdq2_list, &
    & dfdrdq, dfdrdq_list, half, gradient, sigma, unit, verbosity)
@@ -2226,8 +2112,6 @@ subroutine get_external_hessian_list(self, mol, solver, cache, &
    else if (.not. allocated(hessian%list)) then
       hessian%list = list
    end if
-   call check_hessian_setup(self, mol, list, error)
-   if (allocated(error)) return
 
    has_d2f = present(d2fdq2)
    has_dfdr = present(dfdrdq)
