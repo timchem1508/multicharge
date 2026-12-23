@@ -21,7 +21,6 @@ list(
   "${dir}/cache.f90"
   "${dir}/eeq.f90"
   "${dir}/eeqbc.f90"
-  "${dir}/hessian.f90"
   "${dir}/type.F90"
 )
 
