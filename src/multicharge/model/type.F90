@@ -33,7 +33,6 @@ module multicharge_model_type
    use multicharge_linal, only : max_group, add_transposed_product, &
       & gather_group_list, multiply_group_list
    use multicharge_model_cache, only : mchrg_cache, clear_solve_derivs
-   use multicharge_ncoord, only : get_local_charge => local_charge
    use multicharge_solver_cg, only : cg_solver
    use multicharge_solver_trialprod, only : trialprod, dense_trialprod, csr_trialprod
    use multicharge_solver_type, only : mchrg_solver_type
@@ -128,9 +127,6 @@ module multicharge_model_type
       !> Calculate the implicit Hessian from the response of the charges
       generic :: get_implicit_hessian => get_implicit_hessian_dense, &
          & get_implicit_hessian_list
-
-      !> Calculate local charges from electronegativity weighted CN
-      procedure :: local_charge
 
       !> Update cache
       procedure(update), deferred :: update
@@ -1178,35 +1174,6 @@ subroutine new_trialprod(tprod, cache, list)
    tprod%cache => cache
 
 end subroutine new_trialprod
-
-
-!> Local charges from the electronegativity weighted CN
-subroutine local_charge(self, mol, trans, qloc, dqlocdr, dqlocdL, list)
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Lattice points
-   real(wp), intent(in) :: trans(:, :)
-
-   !> Local atomic partial charges
-   real(wp), intent(out) :: qloc(:)
-
-   !> Optional derivative of local atomic partial charges w.r.t. atomic positions
-   real(wp), intent(out), optional :: dqlocdr(:, :, :)
-
-   !> Optional derivative of local atomic partial charges w.r.t. lattice vectors
-   real(wp), intent(out), optional :: dqlocdL(:, :, :)
-
-   !> Optional CSR neighbour list for the electronegativity weighted CN
-   type(csr_list), intent(in), optional :: list
-
-   call get_local_charge(self%ncoord_en, mol, trans, qloc, dqlocdr, dqlocdL, list)
-
-end subroutine local_charge
 
 
 !> Write the timings of the charge model solve

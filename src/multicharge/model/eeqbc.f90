@@ -40,7 +40,7 @@ module multicharge_model_eeqbc
       & add_strain_block, add_strain_virial
    use multicharge_model_cache, only : mchrg_cache, clear_cache_derivs
    use multicharge_model_type, only : mchrg_model_type
-   use multicharge_ncoord, only : cn_mirror, update_ncoord_list
+   use multicharge_ncoord, only : cn_mirror, get_local_charge, update_ncoord_list
    implicit none
    private
 
@@ -284,10 +284,11 @@ subroutine update(self, mol, error, cache, trans, qcp, list)
       if (.not. allocated(cache%dqlocdL)) allocate(cache%dqlocdL(3, 3, mol%nat))
       call self%ncoord%get_coordination_number(mol, trans, cache%cn, &
          & cache%dcndr, cache%dcndL)
-      call self%local_charge(mol, trans, cache%qloc, cache%dqlocdr, cache%dqlocdL)
+      call get_local_charge(self%ncoord_en, mol, trans, cache%qloc, &
+         & cache%dqlocdr, cache%dqlocdL)
    else
       call self%ncoord%get_coordination_number(mol, trans, cache%cn)
-      call self%local_charge(mol, trans, cache%qloc)
+      call get_local_charge(self%ncoord_en, mol, trans, cache%qloc)
    end if
 
    ! Allocate cmat (leave uninitialized for first-touch locality)

@@ -28,7 +28,7 @@ module multicharge_ncoord
    implicit none
    private
 
-   public :: cn_screening, cn_mirror, local_charge, update_ncoord_list
+   public :: cn_screening, cn_mirror, get_local_charge, update_ncoord_list
 
 
    !> Screening by the counting functions of the CN and the local charges. A pair
@@ -107,7 +107,7 @@ end subroutine check_pair_cn
 
 
 !> Local charges from the electronegativity weighted CN
-subroutine local_charge(ncoord_en, mol, trans, qloc, dqlocdr, dqlocdL, &
+subroutine get_local_charge(ncoord_en, mol, trans, qloc, dqlocdr, dqlocdL, &
    & list, dqlocdrlist)
 
    !> Electronegativity weighted CN, the total charge is distributed equally
@@ -153,7 +153,7 @@ subroutine local_charge(ncoord_en, mol, trans, qloc, dqlocdr, dqlocdL, &
    ! Distribute the total charge equally
    qloc = qloc + mol%charge / real(mol%nat, wp)
 
-end subroutine local_charge
+end subroutine get_local_charge
 
 
 !> Coordination numbers and local charges on a sorted neighborlist
@@ -204,13 +204,13 @@ subroutine update_ncoord_list(ncoord, ncoord_en, mol, cache, trans, deriv, list)
       allocate(cache%dcndrlist(3, nnz), cache%dqlocdrlist(3, nnz))
       call ncoord%get_coordination_number(mol, trans, cache%cn, &
          & dcndL=cache%dcndL, list=cache%cnlist, dcndrlist=cache%dcndrlist)
-      call local_charge(ncoord_en, mol, trans, cache%qloc, dqlocdL=cache%dqlocdL, &
+      call get_local_charge(ncoord_en, mol, trans, cache%qloc, dqlocdL=cache%dqlocdL, &
          & list=cache%cnlist, dqlocdrlist=cache%dqlocdrlist)
       if (.not. list%complete) call mirror_cn_derivs(cache%cnlist, &
          & cache%dcndrlist, cache%dqlocdrlist)
    else
       call ncoord%get_coordination_number(mol, trans, cache%cn, list=list)
-      call local_charge(ncoord_en, mol, trans, cache%qloc, list=list)
+      call get_local_charge(ncoord_en, mol, trans, cache%qloc, list=list)
    end if
 
 end subroutine update_ncoord_list

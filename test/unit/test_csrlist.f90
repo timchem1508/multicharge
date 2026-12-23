@@ -31,7 +31,7 @@ module test_csrlist
    use multicharge_model_eeqbc, only : eeqbc_model
    use multicharge_model_type, only : mchrg_hessian, mchrg_model_type, &
       & get_dqdr_row, new_partial_derivs, new_trialprod
-   use multicharge_ncoord, only : local_charge
+   use multicharge_ncoord, only : get_local_charge
    use multicharge_param, only : new_eeq2019_model, new_eeqbc2025_model
    use multicharge_solver, only : new_mchrg_solver, trialprod
    use multicharge_solver_cg, only : cg_solver, new_cg_solver, cg_input
@@ -1106,7 +1106,7 @@ subroutine test_cn_screening(error, mol, complete)
    allocate(dcndr(3, size(full%nlat)), dqlocdr(3, size(full%nlat)))
    call model%ncoord%get_coordination_number(mol, trans, cn, dcndL=dcndL, &
       & list=full, dcndrlist=dcndr)
-   call local_charge(model%ncoord_en, mol, trans, qloc, dqlocdL=dqlocdL, &
+   call get_local_charge(model%ncoord_en, mol, trans, qloc, dqlocdL=dqlocdL, &
       & list=full, dqlocdrlist=dqlocdr)
 
    if (size(cache%cnlist%nlat) >= size(full%nlat)) then
