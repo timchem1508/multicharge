@@ -25,9 +25,9 @@ module multicharge_hessian
    implicit none
    private
 
-   public :: mchrg_hessian, new_hessian_blocks, hess_index
-   public :: coulomb_kernel, radial_hessian, add_pair_hessian, add_pair_block, &
-      & add_radial_strain, expand_strain
+   public :: mchrg_hessian
+   public :: coulomb_kernel, radial_hessian, add_pair_block, add_radial_strain, &
+      & expand_strain
 
 
    !> Molecular nuclear Hessian in compressed storage on a sorted list
@@ -98,20 +98,6 @@ subroutine init_hessian_blocks(self, list)
    allocate(self%hesslist(3, 3, size(self%list%nlat, kind=i8)), source=0.0_wp)
 
 end subroutine init_hessian_blocks
-
-
-!> Free constructor wrapper matching the previous new_hessian_blocks interface
-subroutine new_hessian_blocks(hessian, list)
-
-   !> Molecular nuclear Hessian in compressed storage
-   type(mchrg_hessian), intent(inout) :: hessian
-
-   !> Sorted list of the blocks, absent to keep the list of the Hessian
-   type(csr_list), intent(in), optional :: list
-
-   call hessian%init(list)
-
-end subroutine new_hessian_blocks
 
 
 !> Release all allocated storage of a compressed Hessian
@@ -361,23 +347,6 @@ function norm_hessian(self) result(hnorm)
 end function norm_hessian
 
 
-!> Position of a symmetric-matrix element in packed lower-triangle storage
-elemental function hess_index(idx, jdx) result(ij)
-
-   !> Row index
-   integer, intent(in) :: idx
-
-   !> Column index
-   integer, intent(in) :: jdx
-
-   !> Position in the packed lower triangle
-   integer :: ij
-
-   ij = max(idx, jdx) * (max(idx, jdx) - 1) / 2 + min(idx, jdx)
-
-end function hess_index
-
-
 !> Gaussian Coulomb kernel and its first and second radial derivatives
 pure subroutine coulomb_kernel(r, gam, val, dr, drr)
 
@@ -435,35 +404,6 @@ pure function radial_hessian(vec, dr, drr) result(box)
    end do
 
 end function radial_hessian
-
-
-!> Add the Cartesian blocks of a radial pair term (vec = R_i - R_j - T)
-subroutine add_pair_hessian(iat, jat, vec, dr, drr, hessian, diagonal)
-
-   !> First atom index
-   integer, intent(in) :: iat
-
-   !> Second atom index
-   integer, intent(in) :: jat
-
-   !> Interatomic displacement vector
-   real(wp), intent(in) :: vec(3)
-
-   !> First radial derivative
-   real(wp), intent(in) :: dr
-
-   !> Second radial derivative
-   real(wp), intent(in) :: drr
-
-   !> Cartesian Hessian matrix
-   real(wp), intent(inout) :: hessian(:, :)
-
-   !> Optional diagonal block accumulator
-   real(wp), intent(inout), optional :: diagonal(:, :, :)
-
-   call add_pair_block(iat, jat, radial_hessian(vec, dr, drr), hessian, diagonal)
-
-end subroutine add_pair_hessian
 
 
 !> Scatter a pair curvature after summing its periodic images
@@ -538,7 +478,7 @@ end subroutine add_radial_strain
 
 
 !> Expand the accumulated radial terms to the full second strain derivative
-pure subroutine expand_strain(virial, quartic, elst)
+pure subroutine expand_strain(virial, quartic, dsigmadL)
 
    !> Sum of g v_a v_b from add_radial_strain
    real(wp), intent(in) :: virial(6)
@@ -546,8 +486,8 @@ pure subroutine expand_strain(virial, quartic, elst)
    !> Sum of h v_a v_b v_c v_d from add_radial_strain
    real(wp), intent(in) :: quartic(6, 6)
 
-   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
-   real(wp), intent(inout) :: elst(:, :, :, :)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
 
    integer, parameter :: map(3, 3) = reshape([1, 4, 5, 4, 2, 6, 5, 6, 3], [3, 3])
    integer :: ia, ib, ic, id
@@ -556,12 +496,12 @@ pure subroutine expand_strain(virial, quartic, elst)
       do ic = 1, 3
          do ib = 1, 3
             do ia = 1, 3
-               elst(ia, ib, ic, id) = elst(ia, ib, ic, id) &
+               dsigmadL(ia, ib, ic, id) = dsigmadL(ia, ib, ic, id) &
                   & + quartic(map(ia, ib), map(ic, id))
             end do
          end do
-         elst(ic, :, ic, id) = elst(ic, :, ic, id) + virial(map(:, id))
-         elst(:, ic, ic, id) = elst(:, ic, ic, id) + virial(map(:, id))
+         dsigmadL(ic, :, ic, id) = dsigmadL(ic, :, ic, id) + virial(map(:, id))
+         dsigmadL(:, ic, ic, id) = dsigmadL(:, ic, ic, id) + virial(map(:, id))
       end do
    end do
 

@@ -180,7 +180,7 @@ end subroutine get_hess_rec_3d
 !> Second strain derivative of the reciprocal energy sum_ij left_i A_ij right_j.
 !> Only cos(G.r_ij) depends on the pair, hence the pair sum factorizes into
 !> structure factors and the strain tensors are evaluated once for each vector.
-subroutine add_strain_hess_rec_3d(xyz, vol, alpha, trans, left, right, elst)
+subroutine add_strain_hess_rec_3d(xyz, vol, alpha, trans, left, right, dsigmadL)
 
    !> Cartesian coordinates of all atoms
    real(wp), intent(in) :: xyz(:, :)
@@ -200,22 +200,23 @@ subroutine add_strain_hess_rec_3d(xyz, vol, alpha, trans, left, right, elst)
    !> Right atomic weights
    real(wp), intent(in) :: right(:)
 
-   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
-   real(wp), intent(inout) :: elst(:, :, :, :)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
 
    integer :: iat, itr, ia, ib, ic, id
    real(wp) :: vec(3), g2, inv_g2, inv_alp2, afac, fac, weight, gv, cgv, sgv
-   real(wp) :: lcos, lsin, rcos, rsin, gg(3, 3), strain(3, 3), tmp, elst_local(3, 3, 3, 3)
+   real(wp) :: lcos, lsin, rcos, rsin, gg(3, 3), strain(3, 3), tmp
+   real(wp) :: dsigmadL_local(3, 3, 3, 3)
 
    fac = 8.0_wp * pi / vol
    inv_alp2 = 1.0_wp / alpha**2
-   elst_local(:, :, :, :) = 0.0_wp
+   dsigmadL_local(:, :, :, :) = 0.0_wp
 
    !$omp parallel do default(none) schedule(runtime) &
    !$omp shared(xyz, trans, left, right, fac, inv_alp2) &
    !$omp private(iat, itr, ia, ib, ic, id, vec, g2, inv_g2, afac, weight, gv, cgv, &
    !$omp& sgv, lcos, lsin, rcos, rsin, gg, strain, tmp) &
-   !$omp reduction(+:elst_local)
+   !$omp reduction(+:dsigmadL_local)
    do itr = 1, size(trans, 2)
       vec = trans(:, itr)
       lcos = 0.0_wp
@@ -246,7 +247,8 @@ subroutine add_strain_hess_rec_3d(xyz, vol, alpha, trans, left, right, elst)
                   tmp = strain(ia, ib) * strain(ic, id) &
                      & + 4.0_wp * inv_g2**2 * gg(ia, ib) * gg(ic, id) &
                      & - afac * (unity(ia, id) * gg(ib, ic) + unity(ib, id) * gg(ia, ic))
-                  elst_local(ia, ib, ic, id) = elst_local(ia, ib, ic, id) + weight * tmp
+                  dsigmadL_local(ia, ib, ic, id) = dsigmadL_local(ia, ib, ic, id) &
+                     & + weight * tmp
                end do
             end do
          end do
@@ -254,7 +256,7 @@ subroutine add_strain_hess_rec_3d(xyz, vol, alpha, trans, left, right, elst)
    end do
    !$omp end parallel do
 
-   elst(:, :, :, :) = elst + elst_local
+   dsigmadL(:, :, :, :) = dsigmadL + dsigmadL_local
 
 end subroutine add_strain_hess_rec_3d
 

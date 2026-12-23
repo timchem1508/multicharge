@@ -31,7 +31,7 @@ module test_csrlist
    use multicharge_model_cache, only : mchrg_cache
    use multicharge_model_eeqbc, only : eeqbc_model
    use multicharge_model_type, only : mchrg_hessian, mchrg_model_type, &
-      & get_dqdr_row, new_hessian_blocks, new_partial_derivs, new_trialprod
+      & get_dqdr_row, new_partial_derivs, new_trialprod
    use multicharge_param, only : new_eeq2019_model, new_eeqbc2025_model
    use multicharge_solver, only : new_mchrg_solver, trialprod
    use multicharge_solver_cg, only : cg_solver, new_cg_solver, cg_input
@@ -135,7 +135,14 @@ subroutine collect_csrlist(testsuite)
       & new_unittest("external-hessian-list-znooh", test_hext_list_znooh), &
       & new_unittest("external-hessian-sparse-list-upu23", &
       & test_hext_sparse_list_upu23), &
-      & new_unittest("charge-hessian-list-mb05", test_qhess_list_mb05) &
+      & new_unittest("charge-hessian-list-mb05", test_qhess_list_mb05), &
+      & new_unittest("explicit-hessian-co2", test_hexpl_co2), &
+      & new_unittest("explicit-hessian-sparse-co2", test_hexpl_sparse_co2), &
+      & new_unittest("implicit-hessian-list-co2", test_himpl_list_co2), &
+      & new_unittest("hessian-list-co2", test_hess_list_co2), &
+      & new_unittest("hessian-list-ice", test_hess_list_ice), &
+      & new_unittest("external-hessian-list-co2", test_hext_list_co2), &
+      & new_unittest("charge-hessian-list-co2", test_qhess_list_co2) &
       & ]
 
 end subroutine collect_csrlist
@@ -1417,6 +1424,132 @@ subroutine test_partial_derivs_ice(error)
 end subroutine test_partial_derivs_ice
 
 
+!> Explicit Hessian of a crystal on a list with all pairs
+subroutine test_hexpl_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_explicit_hessian(error, mol, model, 0.5_wp, -1.0_wp, cutoff)
+
+end subroutine test_hexpl_co2
+
+
+!> Explicit Hessian of a crystal on a short list without all pairs
+subroutine test_hexpl_sparse_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_explicit_hessian(error, mol, model, 0.5_wp, -1.0_wp, 5.5_wp)
+
+end subroutine test_hexpl_sparse_co2
+
+
+!> Implicit Hessian of a crystal on a list
+subroutine test_himpl_list_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_implicit_hessian(error, mol, model, cutoff)
+
+end subroutine test_himpl_list_co2
+
+
+!> Hessian of a crystal on a list
+subroutine test_hess_list_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_hessian(error, mol, model)
+
+end subroutine test_hess_list_co2
+
+
+!> Hessian of ice on a list
+subroutine test_hess_list_ice(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "ICE10", "vi")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_hessian(error, mol, model)
+
+end subroutine test_hess_list_ice
+
+
+!> External Hessian of a crystal on a list
+subroutine test_hext_list_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_external_hessian(error, mol, model)
+
+end subroutine test_hext_list_co2
+
+
+!> Charge Hessian of a crystal on a list
+subroutine test_qhess_list_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_charge_hessian(error, mol, model)
+
+end subroutine test_qhess_list_co2
+
+
 !> Check the explicit Hessian on a sorted complete neighbour list
 subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
 
@@ -1447,9 +1580,9 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
    type(csr_list), allocatable :: list
    type(mchrg_hessian), allocatable :: sphess
    integer :: iat, ic, ndim
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
+   real(wp), allocatable :: trans(:, :)
    real(wp), parameter :: step = 1.0e-4_wp
-   real(wp) :: xorig, refelst(3, 3, 3, 3), spelst(3, 3, 3, 3)
+   real(wp) :: xorig, dsigmadL_ref(3, 3, 3, 3), dsigmadL_list(3, 3, 3, 3)
    real(wp), allocatable :: qvec(:), p(:), hessian(:, :), refhess(:, :), numhess(:, :)
    real(wp), allocatable :: gr1(:, :), gr2(:, :), gl1(:, :), gl2(:, :)
 
@@ -1461,6 +1594,9 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
       solver_input%verbosity = 0
    end select
    call new_mchrg_solver(solver, solver_input, error)
+   if (allocated(error)) return
+
+   call model%get_trans(mol, trans, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -1488,20 +1624,20 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
 
    refhess(:, :) = 0.0_wp
    hessian(:, :) = 0.0_wp
-   refelst(:, :, :, :) = 0.0_wp
-   spelst(:, :, :, :) = 0.0_wp
+   dsigmadL_ref(:, :, :, :) = 0.0_wp
+   dsigmadL_list(:, :, :, :) = 0.0_wp
    select type (model)
    type is (eeqbc_model)
       ! Dense evaluation from the cache of the charges
-      call model%get_explicit_hessian(mol, cache, p, refhess, error, &
-         & elst=refelst, alpha=alpha, beta=beta)
+      call model%get_explicit_hessian(mol, cache, p, refhess, dsigmadL_ref, &
+         & error, alpha=alpha, beta=beta)
       if (allocated(error)) return
 
       call fixed_charge_cache(error, mol, model, list, qvec, cache)
       if (allocated(error)) return
       call new_list_hessian(list, sphess)
-      call model%get_explicit_hessian(mol, cache, p, sphess, error, list, &
-         & elst=spelst, alpha=alpha, beta=beta)
+      call model%get_explicit_hessian(mol, cache, p, sphess, dsigmadL_list, &
+         & error, list, alpha=alpha, beta=beta)
       if (allocated(error)) return
       call sphess%expand(hessian)
    class default
@@ -1517,9 +1653,10 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
          print "(3es21.12)", hessian - refhess
          return
       end if
-      if (any(abs(spelst - refelst) > thr2)) then
-         call test_failed(error, "Explicit strain Hessian does not match the dense one")
-         print "(3es21.12)", spelst - refelst
+      if (any(abs(dsigmadL_list - dsigmadL_ref) > thr2)) then
+         call test_failed(error, &
+            & "Explicit strain derivative does not match the dense one")
+         print "(3es21.12)", dsigmadL_list - dsigmadL_ref
          return
       end if
    end if
@@ -1684,8 +1821,8 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
    type(csr_list), allocatable :: list
    type(mchrg_hessian), allocatable :: sphess
    integer :: jat, ndim, xat, yat, ii, jj
-   real(wp) :: refelst(3, 3, 3, 3), spelst(3, 3, 3, 3)
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
+   real(wp) :: dsigmadL_ref(3, 3, 3, 3), dsigmadL_list(3, 3, 3, 3)
+   real(wp), allocatable :: trans(:, :)
    real(wp) :: blk(3, 3)
    real(wp), allocatable :: dabdr(:, :, :), dqdr(:, :, :), dqdL(:, :, :)
    real(wp), allocatable :: hessian(:, :), refhess(:, :), sparse(:, :)
@@ -1698,6 +1835,9 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
       solver_input%verbosity = 0
    end select
    call new_mchrg_solver(solver, solver_input, error)
+   if (allocated(error)) return
+
+   call model%get_trans(mol, trans, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -1719,8 +1859,8 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
    call new_list_hessian(list, sphess)
    select type (model)
    type is (eeqbc_model)
-      spelst(:, :, :, :) = 0.0_wp
-      call model%get_implicit_hessian(mol, cache, sphess, list, elst=spelst)
+      dsigmadL_list(:, :, :, :) = 0.0_wp
+      call model%get_implicit_hessian(mol, cache, sphess, dsigmadL_list, list)
    class default
       call test_failed(error, "Implicit Hessian requires the EEQBC model")
       return
@@ -1770,9 +1910,9 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
       refhess(:, :) = 0.0_wp
       select type (model)
       type is (eeqbc_model)
-         refelst(:, :, :, :) = 0.0_wp
-         call model%get_implicit_hessian(mol, cache, refhess, dqdr, &
-            & elst=refelst, dqdL=dqdL)
+         dsigmadL_ref(:, :, :, :) = 0.0_wp
+         call model%get_implicit_hessian(mol, cache, refhess, dsigmadL_ref, &
+            & dqdr, dqdL)
       end select
 
       if (any(abs(hessian - refhess) > thr2)) then
@@ -1781,9 +1921,10 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
          print "(3es21.12)", hessian - refhess
          return
       end if
-      if (any(abs(spelst - refelst) > thr2)) then
-         call test_failed(error, "Implicit strain Hessian does not match the dense one")
-         print "(3es21.12)", spelst - refelst
+      if (any(abs(dsigmadL_list - dsigmadL_ref) > thr2)) then
+         call test_failed(error, &
+            & "Implicit strain derivative does not match the dense one")
+         print "(3es21.12)", dsigmadL_list - dsigmadL_ref
       end if
    end if
 
@@ -1810,11 +1951,12 @@ subroutine test_hessian(error, mol, model)
    type(mchrg_hessian), allocatable :: sphess, hlhess
    integer :: ndim, iat, jat, pos
    integer(i8) :: kat, hat
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
+   real(wp), allocatable :: trans(:, :)
    real(wp), allocatable :: hessian(:, :), refhess(:, :), hhessian(:, :)
    real(wp), allocatable :: qvec(:), hqvec(:), dcn(:, :), dqloc(:, :)
    real(wp), allocatable :: refgrad(:, :), grad(:, :), hgrad(:, :)
-   real(wp), allocatable :: refelst(:, :, :, :), elst(:, :, :, :), helst(:, :, :, :)
+   real(wp), allocatable :: dsigmadL_ref(:, :, :, :), dsigmadL(:, :, :, :)
+   real(wp), allocatable :: dsigmadL_half(:, :, :, :)
    real(wp) :: refsig(3, 3), sig(3, 3), hsig(3, 3)
 
    allocate(cg_input :: solver_input)
@@ -1827,11 +1969,15 @@ subroutine test_hessian(error, mol, model)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
+   call model%get_trans(mol, trans, error)
+   if (allocated(error)) return
+
    ndim = 3*mol%nat
    allocate(hessian(ndim, ndim), refhess(ndim, ndim), hhessian(ndim, ndim))
    allocate(qvec(mol%nat), hqvec(mol%nat))
    allocate(refgrad(3, mol%nat), grad(3, mol%nat), hgrad(3, mol%nat), source=0.0_wp)
-   allocate(refelst(3, 3, 3, 3), elst(3, 3, 3, 3), helst(3, 3, 3, 3), source=0.0_wp)
+   allocate(dsigmadL_ref(3, 3, 3, 3), dsigmadL(3, 3, 3, 3), dsigmadL_half(3, 3, 3, 3), &
+      & source=0.0_wp)
    refsig(:, :) = 0.0_wp
    sig(:, :) = 0.0_wp
    hsig(:, :) = 0.0_wp
@@ -1854,7 +2000,7 @@ subroutine test_hessian(error, mol, model)
       call model%solve(mol, solver, cache, error)
       if (allocated(error)) return
       call model%get_electrostatic_hessian(mol, solver, cache, error, refhess, &
-         & elst=refelst, gradient=refgrad, sigma=refsig)
+         & dsigmadL_ref, gradient=refgrad, sigma=refsig)
       if (allocated(error)) return
 
       ! Compressed Hessian on the neighbour list
@@ -1867,7 +2013,7 @@ subroutine test_hessian(error, mol, model)
       call model%solve(mol, solver, cache, error, qvec=qvec, list=list)
       if (allocated(error)) return
       call model%get_electrostatic_hessian(mol, solver, cache, error, sphess, &
-         & list=list, elst=elst, gradient=grad, sigma=sig)
+         & dsigmadL, list, gradient=grad, sigma=sig)
       if (allocated(error)) return
 
       ! Pair arrays and blocks on the sorted half list, complete rows from list
@@ -1881,7 +2027,7 @@ subroutine test_hessian(error, mol, model)
       call model%solve(mol, solver, hcache, error, qvec=hqvec, list=half)
       if (allocated(error)) return
       call model%get_electrostatic_hessian(mol, solver, hcache, error, hlhess, &
-         & list, elst=helst, half=half, gradient=hgrad, sigma=hsig)
+         & dsigmadL_half, list, half=half, gradient=hgrad, sigma=hsig)
       if (allocated(error)) return
    class default
       call test_failed(error, "Analytical Hessian requires the EEQBC model")
@@ -1904,9 +2050,11 @@ subroutine test_hessian(error, mol, model)
       return
    end if
 
-   if (any(abs(elst - refelst) > thr2) .or. any(abs(helst - refelst) > thr2)) then
-      call test_failed(error, "Strain Hessian does not match the dense one")
-      print "(2es21.12)", maxval(abs(elst - refelst)), maxval(abs(helst - refelst))
+   if (any(abs(dsigmadL - dsigmadL_ref) > thr2) &
+      & .or. any(abs(dsigmadL_half - dsigmadL_ref) > thr2)) then
+      call test_failed(error, "Strain derivative does not match the dense one")
+      print "(2es21.12)", maxval(abs(dsigmadL - dsigmadL_ref)), &
+         & maxval(abs(dsigmadL_half - dsigmadL_ref))
       return
    end if
 
@@ -1980,14 +2128,14 @@ subroutine test_external_hessian(error, mol, model)
    type(mchrg_hessian), allocatable :: sphess, hlhess
    integer :: ndim
    real(wp), allocatable :: dfdq(:), d2fdq2(:, :), dfdrdq(:, :, :), qval(:)
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
+   real(wp), allocatable :: trans(:, :)
    real(wp), allocatable :: rval(:, :), hessian(:, :), refhess(:, :), hhessian(:, :)
 
-   real(wp) :: elst(3, 3, 3, 3), refsig(3, 3), sig(3, 3), hsig(3, 3)
-   real(wp) :: spelst(3, 3, 3, 3), hlelst(3, 3, 3, 3)
+   real(wp) :: dsigmadL(3, 3, 3, 3), refsig(3, 3), sig(3, 3), hsig(3, 3)
+   real(wp) :: dsigmadL_list(3, 3, 3, 3), dsigmadL_half(3, 3, 3, 3)
    real(wp), allocatable :: refgrad(:, :), grad(:, :), hgrad(:, :)
 
-   elst(:, :, :, :) = 0.0_wp
+   dsigmadL(:, :, :, :) = 0.0_wp
    allocate(cg_input :: solver_input)
    select type (solver_input)
    type is (cg_input)
@@ -1996,6 +2144,9 @@ subroutine test_external_hessian(error, mol, model)
       solver_input%verbosity = 0
    end select
    call new_mchrg_solver(solver, solver_input, error)
+   if (allocated(error)) return
+
+   call model%get_trans(mol, trans, error)
    if (allocated(error)) return
 
    allocate(list, qlist, rlist)
@@ -2026,11 +2177,11 @@ subroutine test_external_hessian(error, mol, model)
       refsig(:, :) = 0.0_wp
       sig(:, :) = 0.0_wp
       hsig(:, :) = 0.0_wp
-      elst(:, :, :, :) = 0.0_wp
-      spelst(:, :, :, :) = 0.0_wp
-      hlelst(:, :, :, :) = 0.0_wp
+      dsigmadL(:, :, :, :) = 0.0_wp
+      dsigmadL_list(:, :, :, :) = 0.0_wp
+      dsigmadL_half(:, :, :, :) = 0.0_wp
       call model%get_external_hessian(mol, solver, cache, error, dfdq, refhess, &
-         & d2fdq2=d2fdq2, dfdrdq=dfdrdq, elst=elst, gradient=refgrad, &
+         & dsigmadL, d2fdq2=d2fdq2, dfdrdq=dfdrdq, gradient=refgrad, &
          & sigma=refsig)
       if (allocated(error)) return
 
@@ -2044,8 +2195,8 @@ subroutine test_external_hessian(error, mol, model)
       call model%solve(mol, solver, cache, error, list=list)
       if (allocated(error)) return
       call model%get_external_hessian(mol, solver, cache, error, dfdq, sphess, &
-         & list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
-         & dfdrdq_list=rlist, elst=spelst, gradient=grad, sigma=sig)
+         & dsigmadL_list, list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
+         & dfdrdq_list=rlist, gradient=grad, sigma=sig)
       if (allocated(error)) return
 
       ! Pair arrays and blocks on the sorted half list, complete rows from list
@@ -2059,8 +2210,8 @@ subroutine test_external_hessian(error, mol, model)
       call model%solve(mol, solver, hcache, error, list=half)
       if (allocated(error)) return
       call model%get_external_hessian(mol, solver, hcache, error, dfdq, hlhess, &
-         & list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
-         & dfdrdq_list=rlist, elst=hlelst, half=half, gradient=hgrad, sigma=hsig)
+         & dsigmadL_half, list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
+         & dfdrdq_list=rlist, half=half, gradient=hgrad, sigma=hsig)
       if (allocated(error)) return
    class default
       call test_failed(error, "Analytical Hessian requires the EEQBC model")
@@ -2076,9 +2227,11 @@ subroutine test_external_hessian(error, mol, model)
       return
    end if
 
-   if (any(abs(spelst - elst) > thr2) .or. any(abs(hlelst - elst) > thr2)) then
-      call test_failed(error, "External strain Hessian does not match the dense one")
-      print "(2es21.12)", maxval(abs(spelst - elst)), maxval(abs(hlelst - elst))
+   if (any(abs(dsigmadL_list - dsigmadL) > thr2) &
+      & .or. any(abs(dsigmadL_half - dsigmadL) > thr2)) then
+      call test_failed(error, "External strain derivative does not match the dense one")
+      print "(2es21.12)", maxval(abs(dsigmadL_list - dsigmadL)), &
+         & maxval(abs(dsigmadL_half - dsigmadL))
       return
    end if
 
@@ -2118,10 +2271,10 @@ subroutine test_charge_hessian(error, mol, model)
    real(wp), allocatable :: qvec(:), weights(:), hessian(:, :), refhess(:, :)
    real(wp), allocatable :: d2fdq2(:, :), dfdrdq(:, :, :), qval(:), rval(:, :)
 
-   real(wp) :: elst(3, 3, 3, 3), spelst(3, 3, 3, 3)
+   real(wp) :: dsigmadL(3, 3, 3, 3), dsigmadL_list(3, 3, 3, 3)
 
-   elst(:, :, :, :) = 0.0_wp
-   spelst(:, :, :, :) = 0.0_wp
+   dsigmadL(:, :, :, :) = 0.0_wp
+   dsigmadL_list(:, :, :, :) = 0.0_wp
    allocate(list)
    call get_sorted_list(list, mol, error, cutoff)
    if (allocated(error)) return
@@ -2144,7 +2297,7 @@ subroutine test_charge_hessian(error, mol, model)
    allocate(cache)
    call get_charges(model, mol, error, qvec, cache=cache)
    if (allocated(error)) return
-   call add_charge_hessian(model, mol, error, weights, refhess, cache, elst=elst)
+   call add_charge_hessian(model, mol, error, weights, refhess, dsigmadL, cache)
    if (allocated(error)) return
 
    ! Compressed Hessian on the neighbour list
@@ -2152,14 +2305,14 @@ subroutine test_charge_hessian(error, mol, model)
    allocate(cache, sphess)
    call get_charges(model, mol, error, qvec, list=list, cache=cache)
    if (allocated(error)) return
-   call add_charge_hessian(model, mol, error, weights, sphess, list, &
-      & cache=cache, elst=spelst)
+   call add_charge_hessian(model, mol, error, weights, sphess, dsigmadL_list, &
+      & list, cache=cache)
    if (allocated(error)) return
 
    call sphess%expand(hessian)
-   if (any(abs(spelst - elst) > thr2)) then
-      call test_failed(error, "Charge strain Hessian does not match the dense one")
-      print "(es21.12)", maxval(abs(spelst - elst))
+   if (any(abs(dsigmadL_list - dsigmadL) > thr2)) then
+      call test_failed(error, "Charge strain derivative does not match the dense one")
+      print "(es21.12)", maxval(abs(dsigmadL_list - dsigmadL))
       return
    end if
 
@@ -2200,7 +2353,7 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
    integer :: xat, yat, bat, cat, ic, nlow
    integer(i8) :: hat, nfin
    real(wp), parameter :: trans(3, 1) = 0.0_wp
-   real(wp) :: blk(3, 3), elst(3, 3, 3, 3)
+   real(wp) :: blk(3, 3), dsigmadL(3, 3, 3, 3)
    logical, allocatable :: nbr(:, :)
    real(wp), allocatable :: dfdq(:), d2fdq2(:, :), dfdrdq(:, :, :), qval(:)
    real(wp), allocatable :: rval(:, :), dqdL(:, :, :)
@@ -2240,10 +2393,10 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
       if (allocated(error)) return
       call model%solve(mol, solver, cache, error, list=list)
       if (allocated(error)) return
-      elst(:, :, :, :) = 0.0_wp
+      dsigmadL(:, :, :, :) = 0.0_wp
       call model%get_external_hessian(mol, solver, cache, error, dfdq, sphess, &
-         & list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
-         & dfdrdq_list=rlist, elst=elst)
+         & dsigmadL, list, d2fdq2=qval, d2fdq2_list=qlist, dfdrdq=rval, &
+         & dfdrdq_list=rlist)
       if (allocated(error)) return
    class default
       call test_failed(error, "Analytical Hessian requires the EEQBC model")
@@ -2439,7 +2592,7 @@ subroutine new_list_hessian(list, hessian)
    type(mchrg_hessian), allocatable, intent(out) :: hessian
 
    allocate(hessian)
-   call new_hessian_blocks(hessian, list)
+   call hessian%init(list)
 
 end subroutine new_list_hessian
 

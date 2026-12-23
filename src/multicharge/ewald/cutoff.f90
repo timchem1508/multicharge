@@ -156,23 +156,6 @@ pure subroutine get_ewald_geometry(periodic, lattice, ndim, covolume, axis_vec, 
 end subroutine get_ewald_geometry
 
 
-!> Real-space cutoff
-pure function get_dir_cutoff(alpha, conv) result(cutoff)
-
-   !> Parameter of the Ewald summation
-   real(wp), intent(in) :: alpha
-
-   !> Tolerance for a single real-space term
-   real(wp), intent(in) :: conv
-
-   !> Real-space cutoff
-   real(wp) :: cutoff
-
-   cutoff = search_cutoff(get_dir_term, alpha, conv)
-
-end function get_dir_cutoff
-
-
 !> Reciprocal-space cutoff for a full-space single-vector potential contribution
 pure function get_rec_cutoff(ndim, alpha, covolume, conv) result(cutoff)
 
@@ -251,7 +234,7 @@ pure subroutine get_ewald_trans(periodic, lattice, alpha, gam, rmax, dtrans, &
    rec_lat(:, :) = twopi * matmul(lat, ginv)
 
    ! The real-space kernel decays with the smaller of alpha and gam
-   rcut = get_dir_cutoff(min(alpha, gam), term_tol)
+   rcut = search_cutoff(get_dir_term, min(alpha, gam), term_tol)
 
    ! Each half-space vector carries its +G/-G pair (2x the full-space single term)
    gcut = get_rec_cutoff(ndim, alpha, covolume, 0.5_wp * term_tol)

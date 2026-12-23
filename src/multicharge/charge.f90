@@ -21,7 +21,6 @@ module multicharge_charge
    use, intrinsic :: iso_fortran_env, only : output_unit
    use mctc_env, only : error_type, fatal_error, wp
    use mctc_io, only : structure_type
-   use mctc_cutoff, only : get_lattice_points
    use mctc_csrlist, only : csr_list
    use multicharge_hessian, only : mchrg_hessian
    use multicharge_model_type, only : mchrg_model_type
@@ -143,7 +142,7 @@ subroutine prepare_cache(mchrg_model, mol, error, cache, qcp, list)
    logical :: updated
    real(wp), allocatable :: trans(:, :)
 
-   updated = allocated(cache%cn) .and. allocated(cache%cntrans)
+   updated = allocated(cache%cn) .and. allocated(cache%trans)
    if (updated .and. qcp) then
       if (present(list)) then
          updated = allocated(cache%dcndrlist)
@@ -153,8 +152,7 @@ subroutine prepare_cache(mchrg_model, mol, error, cache, qcp, list)
    end if
    if (updated) return
 
-   call get_lattice_points(mol%periodic, mol%lattice, mchrg_model%ncoord%cutoff, &
-      & trans, error)
+   call mchrg_model%get_trans(mol, trans, error, list)
    if (allocated(error)) return
 
    call mchrg_model%update(mol, error, cache, trans, qcp=qcp, list=list)
@@ -343,8 +341,7 @@ subroutine get_charges_legacy(mchrg_model, mol, error, qvec, dqdr, dqdL, cache)
 
    call new_direct_solver(solver, direct_input())
 
-   call get_lattice_points(mol%periodic, mol%lattice, mchrg_model%ncoord%cutoff, &
-      & trans, error)
+   call mchrg_model%get_trans(mol, trans, error)
    if (allocated(error)) return
 
    call mchrg_model%update(mol, error, work, trans, qcp=grad)
@@ -621,7 +618,7 @@ end subroutine add_charge_gradient
 
 !> Analytical Hessian of the electrostatic energy (dense)
 subroutine get_electrostatic_hessian_dense_api(mchrg_model, mol, error, hessian, &
-   & elst, energy, qvec, gradient, sigma, solver, efield, cache, unit, verbosity)
+   & dsigmadL, energy, qvec, gradient, sigma, solver, efield, cache, unit, verbosity)
 
    !> Multicharge model
    class(mchrg_model_type), intent(in) :: mchrg_model
@@ -635,8 +632,8 @@ subroutine get_electrostatic_hessian_dense_api(mchrg_model, mol, error, hessian,
    !> Molecular nuclear Hessian of shape (3*nat, 3*nat)
    real(wp), intent(out) :: hessian(:, :)
 
-   !> Optional strain Hessian of shape (3, 3, 3, 3), added to
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
+   !> Strain derivative dsigma_ab/deps_cd of the virial (3, 3, 3, 3)
+   real(wp), intent(out) :: dsigmadL(:, :, :, :)
 
    !> Optional atomic electrostatic energies, added to
    real(wp), intent(inout), contiguous, optional :: energy(:)
@@ -701,7 +698,7 @@ subroutine get_electrostatic_hessian_dense_api(mchrg_model, mol, error, hessian,
    end if
 
    call mchrg_model%get_electrostatic_hessian(mol, active_solver, work, error, &
-      & hessian, elst=elst, gradient=gradient, sigma=sigma, unit=print_unit, &
+      & hessian, dsigmadL, gradient=gradient, sigma=sigma, unit=print_unit, &
       & verbosity=verbosity)
 
 end subroutine get_electrostatic_hessian_dense_api
@@ -709,7 +706,7 @@ end subroutine get_electrostatic_hessian_dense_api
 
 !> Analytical Hessian of the electrostatic energy on a neighborlist (complete or half)
 subroutine get_electrostatic_hessian_list_api(mchrg_model, mol, error, hessian, &
-   & list, elst, half, energy, qvec, gradient, sigma, solver, efield, cache, &
+   & dsigmadL, list, half, energy, qvec, gradient, sigma, solver, efield, cache, &
    & unit, verbosity)
 
    !> Multicharge model
@@ -724,11 +721,11 @@ subroutine get_electrostatic_hessian_list_api(mchrg_model, mol, error, hessian, 
    !> Compressed nuclear Hessian
    type(mchrg_hessian), intent(inout) :: hessian
 
+   !> Strain derivative dsigma_ab/deps_cd of the virial (3, 3, 3, 3)
+   real(wp), intent(out) :: dsigmadL(:, :, :, :)
+
    !> Sorted complete neighborlist
    type(csr_list), intent(in), target :: list
-
-   !> Optional strain Hessian of shape (3, 3, 3, 3), added to
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Optional sorted half list holding the cache pair arrays and Hessian blocks
    type(csr_list), intent(in), optional, target :: half
@@ -804,7 +801,7 @@ subroutine get_electrostatic_hessian_list_api(mchrg_model, mol, error, hessian, 
    end if
 
    call mchrg_model%get_electrostatic_hessian(mol, active_solver, work, error, &
-      & hessian, list, elst=elst, half=half, gradient=gradient, sigma=sigma, &
+      & hessian, dsigmadL, list, half=half, gradient=gradient, sigma=sigma, &
       & unit=print_unit, verbosity=verbosity)
 
 end subroutine get_electrostatic_hessian_list_api
@@ -834,6 +831,7 @@ subroutine add_charge_hessian_legacy(mchrg_model, mol, error, weights, hessian, 
 
    integer :: nat
    type(direct_solver) :: solver
+   real(wp) :: dsigmadL(3, 3, 3, 3)
    real(wp), allocatable :: whess(:, :)
 
    nat = mol%nat
@@ -853,9 +851,10 @@ subroutine add_charge_hessian_legacy(mchrg_model, mol, error, weights, hessian, 
 
    call new_direct_solver(solver, direct_input())
 
+   ! The strain derivative is not part of the legacy interface
    allocate(whess(3 * nat, 3 * nat))
    call mchrg_model%get_external_hessian(mol, solver, cache%cache, error, &
-      & dfdq=weights, hessian=whess)
+      & dfdq=weights, hessian=whess, dsigmadL=dsigmadL)
    if (allocated(error)) return
 
    hessian(:, :) = hessian + whess
@@ -865,7 +864,7 @@ end subroutine add_charge_hessian_legacy
 
 !> Add the Hessian of an external function of the charges (dense)
 subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
-   & cache, d2fdq2, dfdrdq, elst, gradient, sigma, solver, efield, unit, &
+   & dsigmadL, cache, d2fdq2, dfdrdq, gradient, sigma, solver, efield, unit, &
    & verbosity)
 
    !> Multicharge model
@@ -883,6 +882,9 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
    !> Nuclear Hessian of shape (3*nat, 3*nat), the contraction is added
    real(wp), intent(inout) :: hessian(:, :)
 
+   !> Strain derivative dsigma_ab/deps_cd of the virial (3, 3, 3, 3), added to
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
    !> Optional reusable cache; existing solve is reused unless cleared by the caller
    type(mchrg_cache), intent(inout), optional, target :: cache
 
@@ -891,9 +893,6 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
 
    !> Optional mixed derivative of the external function w.r.t. positions and charges
    real(wp), intent(in), optional :: dfdrdq(:, :, :)
-
-   !> Optional strain Hessian of shape (3, 3, 3, 3), the contraction is added
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Optional gradient of the external function, added to
    real(wp), intent(inout), contiguous, optional :: gradient(:, :)
@@ -915,11 +914,13 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
 
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: work
+   real(wp) :: wdsigmadL(3, 3, 3, 3)
    real(wp), allocatable :: whess(:, :)
    class(mchrg_solver_type), allocatable :: active_solver
    integer :: print_unit
 
-   if (any(shape(hessian) /= 3 * mol%nat)) then
+   if (any(shape(hessian) /= 3 * mol%nat) &
+      & .or. any(shape(dsigmadL) /= 3)) then
       call fatal_error(error, "Invalid dimensions for charge Hessian contraction")
       return
    end if
@@ -951,18 +952,19 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
 
    allocate(whess(3 * mol%nat, 3 * mol%nat))
    call mchrg_model%get_external_hessian(mol, active_solver, work, error, &
-      & weights, whess, d2fdq2=d2fdq2, dfdrdq=dfdrdq, elst=elst, &
+      & weights, whess, wdsigmadL, d2fdq2=d2fdq2, dfdrdq=dfdrdq, &
       & gradient=gradient, sigma=sigma, unit=print_unit, verbosity=verbosity)
    if (allocated(error)) return
 
    hessian(:, :) = hessian + whess
+   dsigmadL(:, :, :, :) = dsigmadL + wdsigmadL
 
 end subroutine add_charge_hessian_dense
 
 
 !> Add the Hessian of an external function of the charges on a list
 subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
-   & list, cache, d2fdq2, d2fdq2_list, dfdrdq, dfdrdq_list, elst, half, &
+   & dsigmadL, list, cache, d2fdq2, d2fdq2_list, dfdrdq, dfdrdq_list, half, &
    & gradient, sigma, solver, efield, unit, verbosity)
 
    !> Multicharge model
@@ -979,6 +981,9 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
 
    !> Nuclear Hessian in compressed storage on the neighborlist, replaced
    type(mchrg_hessian), intent(inout) :: hessian
+
+   !> Strain derivative dsigma_ab/deps_cd of the virial (3, 3, 3, 3), replaced
+   real(wp), intent(out) :: dsigmadL(:, :, :, :)
 
    !> Sorted complete neighborlist, see sort_neighborlist
    type(csr_list), intent(in), target :: list
@@ -997,9 +1002,6 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
 
    !> Optional sorted complete list of the mixed derivative w.r.t. positions and charges
    type(csr_list), intent(in), optional :: dfdrdq_list
-
-   !> Optional strain Hessian, added to
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Optional sorted half list holding the cache pair arrays and Hessian blocks
    type(csr_list), intent(in), optional, target :: half
@@ -1069,8 +1071,8 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
    end if
 
    call mchrg_model%get_external_hessian(mol, active_solver, work, error, &
-      & weights, hessian, list, d2fdq2=d2fdq2, d2fdq2_list=d2fdq2_list, &
-      & dfdrdq=dfdrdq, dfdrdq_list=dfdrdq_list, elst=elst, half=half, &
+      & weights, hessian, dsigmadL, list, d2fdq2=d2fdq2, &
+      & d2fdq2_list=d2fdq2_list, dfdrdq=dfdrdq, dfdrdq_list=dfdrdq_list, half=half, &
       & gradient=gradient, sigma=sigma, unit=print_unit, verbosity=verbosity)
 
 end subroutine add_charge_hessian_list

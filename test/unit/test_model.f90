@@ -26,7 +26,7 @@ module test_model
       & add_charge_gradient, add_charge_hessian
    use multicharge_model_cache, only : mchrg_cache
    use multicharge_model_eeqbc, only: eeqbc_model
-   use multicharge_model_type, only : hess_index, mchrg_model_type, &
+   use multicharge_model_type, only : mchrg_model_type, &
       & new_partial_derivs
    use multicharge_param, only: new_eeq2019_model, new_eeqbc2025_model
    use multicharge_solver, only : new_mchrg_solver
@@ -2513,111 +2513,6 @@ subroutine test_charge_derivs_qcp_error(error)
 end subroutine test_charge_derivs_qcp_error
 
 
-!> Check the semi-numerical Hessian in both storage layouts
-subroutine test_numhess(error, mol, model)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(inout) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   type(mchrg_cache), allocatable :: cache
-
-   ! Solver variables
-   class(mchrg_solver_type), allocatable :: solver
-   class(mchrg_solver_input), allocatable :: solver_input
-   real(wp) :: tol = 1.0e-15_wp
-   integer :: maxiter = 1000
-   integer :: verbosity = 0
-
-   integer :: i, j, ij, jat, jc, ndim
-   real(wp), parameter :: step = 1.0e-6_wp
-   real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :), qvec(:)
-   real(wp), allocatable :: gr(:, :), gl(:, :), sr(:, :), sl(:, :)
-   real(wp), allocatable :: numhess(:, :), hess_packed(:), hess_dense(:, :)
-   real(wp), allocatable :: press(:, :, :, :)
-
-   allocate(cg_input :: solver_input)
-   select type (solver_input)
-    type is (cg_input)
-      solver_input%cgtol = tol
-      solver_input%cgmiter = maxiter
-      solver_input%verbosity = verbosity
-   end select
-   call new_mchrg_solver(solver, solver_input, error)
-   if (allocated(error)) return
-
-   ndim = 3*mol%nat
-   allocate(energy(mol%nat), gradient(3, mol%nat), sigma(3, 3), qvec(mol%nat))
-   allocate(gr(3, mol%nat), gl(3, mol%nat), sr(3, 3), sl(3, 3))
-   allocate(numhess(ndim, ndim), hess_packed(ndim*(ndim + 1)/2), hess_dense(ndim, ndim))
-   allocate(press(3, 3, 3, mol%nat))
-
-   ! Reference Hessian from central differences of the analytical gradient
-   lp: do jat = 1, mol%nat
-      do jc = 1, 3
-         mol%xyz(jc, jat) = mol%xyz(jc, jat) + step
-         call displaced_gradient(mol, model, solver, error, gr, sr)
-         if (allocated(error)) exit lp
-
-         mol%xyz(jc, jat) = mol%xyz(jc, jat) - 2*step
-         call displaced_gradient(mol, model, solver, error, gl, sl)
-         if (allocated(error)) exit lp
-
-         mol%xyz(jc, jat) = mol%xyz(jc, jat) + step
-         numhess(:, 3*(jat - 1) + jc) = reshape(0.5_wp*(gr - gl)/step, [ndim])
-      end do
-   end do lp
-   if (allocated(error)) return
-
-   ! The packed layout can only hold the symmetric part
-   numhess(:, :) = 0.5_wp*(numhess + transpose(numhess))
-
-   energy(:) = 0.0_wp
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   allocate(cache)
-   call model%get_numhess(mol, solver, cache, error, qvec, energy, gradient, sigma, &
-   & hess_packed, press, unit=output_unit, verbosity=verbosity)
-   if (allocated(error)) return
-
-   energy(:) = 0.0_wp
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   deallocate(cache)
-   allocate(cache)
-   call model%get_numhess(mol, solver, cache, error, qvec, energy, gradient, sigma, &
-   & hess_dense, press, unit=output_unit, verbosity=verbosity)
-   if (allocated(error)) return
-
-   ij = 0
-   do i = 1, ndim
-      do j = 1, i
-         ij = ij + 1
-         call check(error, hess_dense(j, i), hess_packed(ij), thr=thr1)
-         if (allocated(error)) return
-         call check(error, hess_dense(i, j), hess_packed(ij), thr=thr1)
-         if (allocated(error)) return
-      end do
-   end do
-
-   if (any(abs(hess_dense - numhess) > thr2)) then
-      call test_failed(error, "Second derivative of energy does not match")
-      print "(a)", "Hessian:"
-      print "(3es21.14)", hess_dense
-      print "(a)", "numhess:"
-      print "(3es21.14)", numhess
-      print "(a)", "diff:"
-      print "(3es21.14)", hess_dense - numhess
-   end if
-
-end subroutine test_numhess
-
-
 !> Analytical gradient and virial of a displaced structure using a fresh cache
 subroutine displaced_gradient(mol, model, solver, error, gradient, sigma)
 
@@ -2686,7 +2581,8 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
    integer :: iat, ic, id, is, ndim
    real(wp), parameter :: trans(3, 1) = 0.0_wp
    real(wp), parameter :: step = 1.0e-4_wp
-   real(wp) :: xorig, strain(3, 3), vir(3, 3, 4), elst(3, 3, 3, 3), numelst(3, 3, 3, 3)
+   real(wp) :: xorig, strain(3, 3), vir(3, 3, 4), dsigmadL(3, 3, 3, 3)
+   real(wp) :: numdsigmadL(3, 3, 3, 3)
    real(wp), parameter :: offset(4) = [1.0_wp, 2.0_wp, -1.0_wp, -2.0_wp]
    real(wp), allocatable :: xyz(:, :), lat(:, :), strans(:, :)
    type(structure_type) :: strained
@@ -2723,8 +2619,8 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
    end if
 
    hessian(:, :) = 0.0_wp
-   elst(:, :, :, :) = 0.0_wp
-   call model%get_explicit_hessian(mol, cache, p, hessian, error, elst=elst, &
+   dsigmadL(:, :, :, :) = 0.0_wp
+   call model%get_explicit_hessian(mol, cache, p, hessian, dsigmadL, error, &
       & alpha=alpha, beta=beta)
    if (allocated(error)) return
 
@@ -2752,7 +2648,7 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
       end do
    end do
 
-   ! Strain Hessian from central differences of the virial at fixed charges
+   ! Strain derivative from central differences of the virial at fixed charges
    xyz = mol%xyz
    do id = 1, 3
       do ic = 1, 3
@@ -2767,14 +2663,14 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
                & vir(:, :, is))
             if (allocated(error)) return
          end do
-         numelst(:, :, ic, id) = (vir(:, :, 4) - 8.0_wp*vir(:, :, 3) &
+         numdsigmadL(:, :, ic, id) = (vir(:, :, 4) - 8.0_wp*vir(:, :, 3) &
             & + 8.0_wp*vir(:, :, 1) - vir(:, :, 2))/(12.0_wp*step)
       end do
    end do
    mol%xyz(:, :) = xyz
-   if (any(abs(elst - numelst) > thr2)) then
-      call test_failed(error, "Explicit strain Hessian does not match")
-      print "(3es21.12)", elst - numelst
+   if (any(abs(dsigmadL - numdsigmadL) > thr2)) then
+      call test_failed(error, "Explicit strain derivative does not match")
+      print "(3es21.12)", dsigmadL - numdsigmadL
       return
    end if
 
@@ -2878,7 +2774,7 @@ subroutine test_implicit_hessian(error, mol, model)
    integer :: iat, ic, ndim
    real(wp), parameter :: trans(3, 1) = 0.0_wp
    real(wp), parameter :: step = 1.0e-6_wp
-   real(wp) :: xorig, elst(3, 3, 3, 3), refelst(3, 3, 3, 3)
+   real(wp) :: xorig, dsigmadL(3, 3, 3, 3), dsigmadL_ref(3, 3, 3, 3)
    real(wp), allocatable :: rc(:, :)
    integer :: jat, ib, id
    real(wp), allocatable :: qr(:), ql(:), gr(:, :), gl(:, :)
@@ -2933,30 +2829,30 @@ subroutine test_implicit_hessian(error, mol, model)
    hessian(:, :) = 0.0_wp
    select type (model)
     type is (eeqbc_model)
-      elst(:, :, :, :) = 0.0_wp
-      call model%get_implicit_hessian(mol, cache, hessian, dqdr, elst=elst, &
-         & dqdL=dqdL)
+      dsigmadL(:, :, :, :) = 0.0_wp
+      call model%get_implicit_hessian(mol, cache, hessian, dsigmadL, dqdr, &
+         & dqdL)
     class default
       call test_failed(error, "Implicit Hessian requires the EEQBC model")
       return
    end select
 
-   ! For a molecule the strain Hessian contracts the Hessian with the positions
+   ! For a molecule the strain derivative contracts the Hessian with the positions
    rc = mol%xyz - spread(sum(mol%xyz, dim=2) / mol%nat, 2, mol%nat)
-   refelst(:, :, :, :) = 0.0_wp
+   dsigmadL_ref(:, :, :, :) = 0.0_wp
    do iat = 1, mol%nat
       do jat = 1, mol%nat
          do id = 1, 3
             do ib = 1, 3
-               refelst(:, ib, :, id) = refelst(:, ib, :, id) + rc(ib, iat) &
+               dsigmadL_ref(:, ib, :, id) = dsigmadL_ref(:, ib, :, id) + rc(ib, iat) &
                   & * rc(id, jat) * hessian(3*iat-2:3*iat, 3*jat-2:3*jat)
             end do
          end do
       end do
    end do
-   if (any(abs(elst - refelst) > thr1)) then
-      call test_failed(error, "Implicit strain Hessian does not match")
-      print "(3es21.12)", elst - refelst
+   if (any(abs(dsigmadL - dsigmadL_ref) > thr1)) then
+      call test_failed(error, "Implicit strain derivative does not match")
+      print "(3es21.12)", dsigmadL - dsigmadL_ref
       return
    end if
 
@@ -3017,7 +2913,8 @@ subroutine test_hessian(error, mol, model, cg, plain_solve)
    real(wp), parameter :: step = 1.0e-6_wp
    real(wp) :: xorig, sr(3, 3), sl(3, 3), shess(3, 3), strain(3, 3)
    real(wp), allocatable :: gr(:, :), gl(:, :), hessian(:, :), numhess(:, :)
-   real(wp), allocatable :: ghess(:, :), xyz(:, :), elst(:, :, :, :), numelst(:, :, :, :)
+   real(wp), allocatable :: ghess(:, :), xyz(:, :), dsigmadL(:, :, :, :)
+   real(wp), allocatable :: numdsigmadL(:, :, :, :)
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
    logical :: use_cg
 
@@ -3082,11 +2979,11 @@ subroutine test_hessian(error, mol, model, cg, plain_solve)
    end if
    if (allocated(error)) return
 
-   allocate(elst(3, 3, 3, 3), numelst(3, 3, 3, 3), source=0.0_wp)
+   allocate(dsigmadL(3, 3, 3, 3), numdsigmadL(3, 3, 3, 3), source=0.0_wp)
    allocate(ghess(3, mol%nat), source=0.0_wp)
    shess(:, :) = 0.0_wp
    call model%get_electrostatic_hessian(mol, solver, cache, error, hessian, &
-      & elst=elst, gradient=ghess, sigma=shess)
+      & dsigmadL, gradient=ghess, sigma=shess)
    if (allocated(error)) return
 
    ! Gradient returned with the Hessian
@@ -3098,7 +2995,7 @@ subroutine test_hessian(error, mol, model, cg, plain_solve)
       return
    end if
 
-   ! Strain Hessian from central differences of the virial
+   ! Strain derivative from central differences of the virial
    xyz = mol%xyz
    do id = 1, 3
       do ic = 1, 3
@@ -3114,13 +3011,13 @@ subroutine test_hessian(error, mol, model, cg, plain_solve)
          mol%xyz(:, :) = matmul(strain, xyz)
          call displaced_gradient(mol, model, solver, error, gl, sl)
          if (allocated(error)) return
-         numelst(:, :, ic, id) = 0.5_wp*(sr - sl)/step
+         numdsigmadL(:, :, ic, id) = 0.5_wp*(sr - sl)/step
       end do
    end do
    mol%xyz(:, :) = xyz
-   if (any(abs(elst - numelst) > thr2)) then
-      call test_failed(error, "Strain Hessian does not match")
-      print "(3es21.12)", elst - numelst
+   if (any(abs(dsigmadL - numdsigmadL) > thr2)) then
+      call test_failed(error, "Strain derivative does not match")
+      print "(3es21.12)", dsigmadL - numdsigmadL
       return
    end if
 
@@ -3277,9 +3174,9 @@ subroutine test_external_hessian(error, mol, model, cg)
    real(wp) :: sext(3, 3), sref(3, 3)
    logical :: use_cg
 
-   real(wp) :: elst(3, 3, 3, 3)
+   real(wp) :: dsigmadL(3, 3, 3, 3)
 
-   elst(:, :, :, :) = 0.0_wp
+   dsigmadL(:, :, :, :) = 0.0_wp
    allocate(direct_input :: solver_input)
    select type (solver_input)
     type is (direct_input)
@@ -3345,7 +3242,7 @@ subroutine test_external_hessian(error, mol, model, cg)
    sext(:, :) = 0.0_wp
    sref(:, :) = 0.0_wp
    call model%get_external_hessian(mol, solver, cache, error, dfdq, hessian, &
-      & d2fdq2=d2fdq2, dfdrdq=dfdrdq, elst=elst, gradient=gext, sigma=sext)
+      & dsigmadL, d2fdq2=d2fdq2, dfdrdq=dfdrdq, gradient=gext, sigma=sext)
    if (allocated(error)) return
 
    ! Gradient returned with the Hessian
@@ -3405,9 +3302,9 @@ subroutine test_charge_hessian(error, mol, model)
    real(wp), allocatable :: gr(:, :), gl(:, :), hessian(:, :), numhess(:, :)
    real(wp), allocatable :: d2fdq2(:, :), dfdrdq(:, :, :)
 
-   real(wp) :: elst(3, 3, 3, 3)
+   real(wp) :: dsigmadL(3, 3, 3, 3)
 
-   elst(:, :, :, :) = 0.0_wp
+   dsigmadL(:, :, :, :) = 0.0_wp
    ndim = 3*mol%nat
    allocate(d2fdq2(mol%nat, mol%nat), dfdrdq(3, mol%nat, mol%nat), source=0.0_wp)
    allocate(qvec(mol%nat), weights(mol%nat), dqdr(3, mol%nat, mol%nat), &
@@ -3437,7 +3334,7 @@ subroutine test_charge_hessian(error, mol, model)
    call get_charges(model, mol, error, qvec, cache=cache)
    if (allocated(error)) return
    ! f = weights^T q without second and mixed derivatives
-   call add_charge_hessian(model, mol, error, weights, hessian, cache, elst=elst)
+   call add_charge_hessian(model, mol, error, weights, hessian, dsigmadL, cache)
    if (allocated(error)) return
    hessian(:, :) = hessian - 1.0_wp
 
@@ -3542,7 +3439,7 @@ subroutine test_hess_znooh(error)
    call new(mol, num, xyz, charge)
    call new_eeq2019_model(mol, model, error)
    if (allocated(error)) return
-   call test_numhess(error, mol, model)
+   call test_hessian(error, mol, model)
 
 end subroutine test_hess_znooh
 

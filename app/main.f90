@@ -17,14 +17,13 @@ program main
    use, intrinsic :: iso_fortran_env, only : output_unit, error_unit, input_unit
    use mctc_csrlist, only : csr_list, new_csr_list, distance_screening, &
       & sort_neighborlist
-   use mctc_cutoff, only : get_lattice_points
    use mctc_env, only : error_type, fatal_error, get_argument, wp, timer_type, &
       & format_time
    use mctc_io, only : structure_type, read_structure, filetype, get_filetype
    use multicharge, only : mchrg_model_type, mchrg_model, mchrg_cache, &
       & new_eeq2019_model, new_eeqbc2025_model, get_multicharge_version, &
       & write_ascii_model, write_ascii_properties, write_ascii_results
-   use multicharge_model_type, only : hess_index, mchrg_hessian
+   use multicharge_model_type, only : mchrg_hessian
    use multicharge_output, only : json_results
    use multicharge_solver, only : mchrg_solver_type, new_mchrg_solver, &
       & mchrg_solver_input, cg_input, direct_input
@@ -34,7 +33,7 @@ program main
 
    character(len=:), allocatable :: input, chargeinput
    integer, allocatable :: input_format
-   integer :: stat, unit, model_id, idx, jdx
+   integer :: stat, unit, model_id
    type(error_type), allocatable :: error
    type(structure_type) :: mol
    type(csr_list), allocatable :: list, full
@@ -43,10 +42,10 @@ program main
    type(mchrg_cache) :: cache
    class(mchrg_solver_type), allocatable :: solver
    class(mchrg_solver_input), allocatable :: solver_input
-   logical :: egrad, qgrad, json, exist, numeric_hessian, analytic_hessian
+   logical :: egrad, qgrad, json, exist, analytic_hessian
    real(wp), allocatable :: trans(:, :)
    real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
-   real(wp), allocatable :: hess(:), press(:, :, :, :), hessian(:, :)
+   real(wp), allocatable :: hessian(:, :), dsigmadL(:, :, :, :)
    type(mchrg_hessian), allocatable :: hesslist
    real(wp), allocatable :: qvec(:)
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
@@ -59,8 +58,8 @@ program main
    call timer%push("total")
 
    call get_arguments(input, model_id, input_format, egrad, qgrad, &
-      & numeric_hessian, analytic_hessian, charge, efield, json, solver_input, &
-      & cutoff, verbosity, error)
+      & analytic_hessian, charge, efield, json, solver_input, cutoff, verbosity, &
+      & error)
    call check_error(error)
 
    call new_mchrg_solver(solver, solver_input, error)
@@ -73,12 +72,6 @@ program main
       call read_structure(mol, input, error, input_format)
    end if
    call check_error(error)
-
-   if (analytic_hessian .and. allocated(cutoff) .and. any(mol%periodic)) then
-      call fatal_error(error, "Analytical Hessian on a neighbour list is not "//&
-         & "available for periodic systems.")
-      call check_error(error)
-   end if
 
    if (allocated(charge)) then
       mol%charge = charge
@@ -114,7 +107,8 @@ program main
       ! walks the complete rows of a second, sorted complete list
       if (analytic_hessian .and. .not. qgrad) then
          allocate(full)
-         call new_csr_list(full, screen, mol, error, cutoff=cutoff, complete=.true.)
+         call new_csr_list(full, screen, mol, error, cutoff=cutoff, &
+            & trans=list%trans, complete=.true.)
          call check_error(error)
          call sort_neighborlist(full)
       end if
@@ -135,7 +129,7 @@ program main
    end if
    call check_error(error)
 
-   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
+   call model%get_trans(mol, trans, error, list)
    call check_error(error)
    call timer%pop
 
@@ -145,7 +139,7 @@ program main
    energy(:) = 0.0_wp
    qvec(:) = 0.0_wp
 
-   if (egrad .or. numeric_hessian) then
+   if (egrad) then
       allocate(gradient(3, mol%nat), sigma(3, 3))
       gradient(:, :) = 0.0_wp
       sigma(:, :) = 0.0_wp
@@ -167,42 +161,28 @@ program main
          & format_time(timer%get("update"))
    end if
 
-   if (numeric_hessian) then
-      allocate(hess(3 * mol%nat * (3 * mol%nat + 1) / 2), press(3, 3, 3, 3))
-      call timer%push("numhess")
-      call model%get_numhess(mol, solver, cache, error, qvec, energy, gradient, sigma, &
-         & hess, press, list=list, unit=output_unit, verbosity=verbosity, &
-         & efield=efield)
-      call check_error(error)
-      call timer%pop
-      if (verbosity > 1) then
-         write(output_unit, "(a, 1x, a)") "Get numerical Hessian time : ", &
-            & format_time(timer%get("numhess"))
-      end if
-   else
-      call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list, &
-         & efield=efield, verbosity=verbosity, unit=output_unit)
-      call check_error(error)
-   end if
+   call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list, &
+      & efield=efield, verbosity=verbosity, unit=output_unit)
+   call check_error(error)
 
    if (analytic_hessian) then
-      allocate(press(3, 3, 3, 3), source=0.0_wp)
+      allocate(dsigmadL(3, 3, 3, 3))
       call timer%push("hess")
       if (allocated(full)) then
          ! The blocks are formed on the half list of the update
          allocate(hesslist)
          call model%get_electrostatic_hessian(mol, solver, cache, error, hesslist, &
-            & full, elst=press, half=list, gradient=gradient, sigma=sigma, &
+            & dsigmadL, full, half=list, gradient=gradient, sigma=sigma, &
             & unit=output_unit, verbosity=verbosity)
       else if (allocated(list)) then
          allocate(hesslist)
          call model%get_electrostatic_hessian(mol, solver, cache, error, hesslist, &
-            & list, elst=press, gradient=gradient, sigma=sigma, unit=output_unit, &
+            & dsigmadL, list, gradient=gradient, sigma=sigma, unit=output_unit, &
             & verbosity=verbosity)
       else
          allocate(hessian(3 * mol%nat, 3 * mol%nat), source=0.0_wp)
          call model%get_electrostatic_hessian(mol, solver, cache, error, hessian, &
-            & press, gradient=gradient, sigma=sigma, unit=output_unit, &
+            & dsigmadL, gradient=gradient, sigma=sigma, unit=output_unit, &
             & verbosity=verbosity)
       end if
       call check_error(error)
@@ -212,17 +192,9 @@ program main
             & format_time(timer%get("hess"))
       end if
 
-      ! Symmetric part in packed lower-triangle storage for the output
-      if (allocated(hessian)) then
-         allocate(hess(3 * mol%nat * (3 * mol%nat + 1) / 2))
-         do idx = 1, 3 * mol%nat
-            do jdx = 1, idx
-               hess(hess_index(idx, jdx)) = 0.5_wp &
-                  & * (hessian(idx, jdx) + hessian(jdx, idx))
-            end do
-         end do
-      end if
-   else if (egrad .and. .not. numeric_hessian) then
+      ! Symmetric part for the output
+      if (allocated(hessian)) hessian = 0.5_wp * (hessian + transpose(hessian))
+   else if (egrad) then
       call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma, &
          & list, output_unit, verbosity)
       call check_error(error)
@@ -237,7 +209,7 @@ program main
    call write_ascii_properties(output_unit, mol, model, cache%cn, qvec)
    call timer%push("output")
    call write_ascii_results(output_unit, mol, energy, gradient, sigma, dqdr, dqdL, &
-      & hess, press, cache, hesslist, list)
+      & hessian, dsigmadL, cache, hesslist, list)
    call timer%pop
    if (verbosity > 1) then
       write(output_unit, "(a, 1x, a)") "Output time : ", &
@@ -315,9 +287,7 @@ subroutine help(unit)
       & "Evaluate molecular energy gradient and virial.", &
       "-qg, -qgrad, --qgrad", "Evaluate molecular charge gradient and virial.", &
       "-hess, --hess", &
-      & "Evaluate analytical Hessian (periodic only without neighbour list).", &
-      "-numhess, --numhess", &
-      & "Evaluate semi-numerical Hessian and pressure tensor.", &
+      & "Evaluate analytical Hessian and strain derivative of the virial.", &
       "-v, -verbose, --verbose", "Show more", &
       "-s, -silent, --silent", "Show less", &
       "-j, -json, --json", &
@@ -346,8 +316,7 @@ end subroutine version
 
 !> Read the command line arguments
 subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
-   & numeric_hessian, analytic_hessian, charge, efield, json, solver_input, &
-   & cutoff, verbosity, error)
+   & analytic_hessian, charge, efield, json, solver_input, cutoff, verbosity, error)
 
    !> Input file name
    character(len=:), allocatable, intent(out) :: input
@@ -363,9 +332,6 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
 
    !> Evaluate charge gradient
    logical, intent(out) :: qgrad
-
-   !> Evaluate semi-numerical Hessian and pressure tensor
-   logical, intent(out) :: numeric_hessian
 
    !> Evaluate analytical Hessian
    logical, intent(out) :: analytic_hessian
@@ -403,7 +369,6 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
    model_id = mchrg_model%eeq2019
    egrad = .false.
    qgrad = .false.
-   numeric_hessian = .false.
    analytic_hessian = .false.
    json = .false.
    use_nlist = .false.
@@ -477,8 +442,6 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
          qgrad = .true.
       case("-hess", "--hess")
          analytic_hessian = .true.
-      case("-numhess", "--numhess")
-         numeric_hessian = .true.
       case("-e", "-efield", "--efield")
          if (allocated(efield)) then
             call fatal_error(error, "Cannot use multiple electric fields")
@@ -589,15 +552,6 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
    end do
    if (allocated(error)) return
 
-   if (numeric_hessian .and. analytic_hessian) then
-      call fatal_error(error, "Numerical and analytical Hessian cannot be combined.")
-      return
-   end if
-   if (numeric_hessian .and. qgrad) then
-      call fatal_error(error, "Numerical Hessian and charge gradient cannot be "//&
-         & "combined.")
-      return
-   end if
    if (allocated(tol) .and. allocated(accuracy)) then
       call fatal_error(error, "Tolerance and accuracy cannot be combined.")
       return

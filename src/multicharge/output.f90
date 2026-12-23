@@ -20,7 +20,7 @@ module multicharge_output
    use mctc_csrlist, only : csr_list, find_lower_start
    use mctc_io_convert, only : autoaa
    use mctc_io_constants, only : pi
-   use multicharge_hessian, only : mchrg_hessian, hess_index
+   use multicharge_hessian, only : mchrg_hessian
    use multicharge_model, only : mchrg_model_type
    use multicharge_model_cache, only : mchrg_cache
    use multicharge_model_type, only : get_dqdr_row
@@ -29,6 +29,10 @@ module multicharge_output
    private
 
    public :: write_ascii_model, write_ascii_properties, write_ascii_results, json_results
+
+   !> Characters of the decimal digits
+   character(len=1), parameter :: digit(0:9) = &
+      & ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
 
 
 contains
@@ -118,7 +122,7 @@ end subroutine write_ascii_properties
 
 !> Write the electrostatic energy, gradient, charge derivatives, and Hessian
 subroutine write_ascii_results(unit, mol, energy, gradient, sigma, dqdr, dqdL, hess, &
-   & press, cache, hessian, list)
+   & dsigmadL, cache, hessian, list)
 
    !> Unit for output
    integer, intent(in) :: unit
@@ -141,11 +145,11 @@ subroutine write_ascii_results(unit, mol, energy, gradient, sigma, dqdr, dqdL, h
    !> Derivative of the partial charges w.r.t. strain deformations
    real(wp), intent(in), optional :: dqdL(:, :, :)
 
-   !> Hessian in packed lower-triangle storage
-   real(wp), intent(in), optional :: hess(:)
+   !> Hessian in dense symmetric storage
+   real(wp), intent(in), optional :: hess(:, :)
 
-   !> Derivative of the virial w.r.t. positions (3, 3, 3, nat) or strain (3, 3, 3, 3)
-   real(wp), intent(in), optional :: press(:, :, :, :)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(in), optional :: dsigmadL(:, :, :, :)
 
    !> Cache with the compressed charge derivatives
    type(mchrg_cache), intent(in), optional :: cache
@@ -156,7 +160,7 @@ subroutine write_ascii_results(unit, mol, energy, gradient, sigma, dqdr, dqdL, h
    !> Neighborlist of the compressed charge derivatives
    type(csr_list), intent(in), optional :: list
 
-   integer :: iat, jat, isp, jsp, ic, jc
+   integer :: iat, jat, isp, jsp, ic, jc, kc
    real(wp) :: hrow(3), hnorm, dqsum
    real(wp), allocatable :: dqrow(:, :)
    logical :: grad, qgrad, sparse
@@ -247,12 +251,8 @@ subroutine write_ascii_results(unit, mol, energy, gradient, sigma, dqdr, dqdL, h
    end if
 
    if (present(hess)) then
-      hnorm = 2.0_wp * sum(hess**2)
-      do ic = 1, 3 * mol%nat
-         hnorm = hnorm - hess(hess_index(ic, ic))**2
-      end do
       write(unit, '(a,":", t25, es20.13, 1x, a)') &
-      & "Hessian matrix norm", sqrt(hnorm), "Eh/a0^2"
+      & "Hessian matrix norm", norm2(hess), "Eh/a0^2"
       write(unit, '(78("-"))')
       write(unit, '(a10,1x,a4,3x,a6,1x,a4,3x,a9,1x,*(1x,a12))') &
       & "#", "Z", "#", "A", "component", "d2E/dxdR", "d2E/dydR", "d2E/dzdR"
@@ -262,9 +262,7 @@ subroutine write_ascii_results(unit, mol, energy, gradient, sigma, dqdr, dqdL, h
          do jat = 1, mol%nat
             jsp = mol%id(jat)
             do ic = 1, 3
-               do jc = 1, 3
-                  hrow(jc) = hess(hess_index(3 * (jat - 1) + jc, 3 * (iat - 1) + ic))
-               end do
+               hrow(:) = hess(3 * jat - 2:3 * jat, 3 * (iat - 1) + ic)
                write(unit, '(i10,1x,i3,1x,a2,1x,i6,1x,i3,1x,a2,2x,a4,5x,*(2x,es11.3))') &
                & iat, mol%num(isp), mol%sym(isp), jat, mol%num(jsp), mol%sym(jsp), &
                & comp(ic), hrow
@@ -278,38 +276,21 @@ subroutine write_ascii_results(unit, mol, energy, gradient, sigma, dqdr, dqdL, h
          & call write_ascii_hessian_list(unit, mol, hessian, hessian%list)
    end if
 
-   if (present(press)) then
-      if (size(press, 4) == mol%nat) then
-         write(unit, '(a,":")') "Stress gradient (d sigma / d R)"
-         write(unit, '(72("-"))')
-         write(unit, '(a10,1x,a4,3x,a9,1x,a4,5x,*(1x,a10))') &
-         & "#", "Z", "component", "dR", "x", "y", "z"
-         write(unit, '(72("-"))')
-         do jat = 1, mol%nat
-            jsp = mol%id(jat)
-            do jc = 1, 3
-               do ic = 1, 3
-                  write(unit, '(i10,1x,i3,1x,a2,2x,a4,5x,a4,5x,*(es11.3))') &
-                  & jat, mol%num(jsp), mol%sym(jsp), comp(ic), comp(jc), press(:, ic, jc, jat)
-               end do
-            end do
-         end do
-         write(unit, '(72("-"))')
-         write(unit, '(a)')
-      else if (size(press, 4) == 3) then
-         write(unit, '(a,":")') "Elastic tensor (d sigma / d eps)"
-         write(unit, '(50("-"))')
-         write(unit, '(a15,1x,a10,1x,*(1x,a10))') "component", "strain", "x", "y", "z"
-         write(unit, '(50("-"))')
-         do ic = 1, 3
-            do jc = 1, 3
+   if (present(dsigmadL)) then
+      write(unit, '(a,":")') "Strain derivative of the virial (d sigma / d eps)"
+      write(unit, '(50("-"))')
+      write(unit, '(a15,1x,a10,1x,*(1x,a10))') "component", "strain", "x", "y", "z"
+      write(unit, '(50("-"))')
+      do kc = 1, 3
+         do jc = 1, 3
+            do ic = 1, 3
                write(unit, '(2x,4x,1x,a4,5x,a4,5x,*(es11.3))') &
-               & comp(ic), comp(jc), press(:, jc, ic, 1)
+               & comp(ic), comp(jc)//comp(kc), dsigmadL(:, ic, jc, kc)
             end do
          end do
-         write(unit, '(50("-"))')
-         write(unit, '(a)')
-      end if
+      end do
+      write(unit, '(50("-"))')
+      write(unit, '(a)')
    end if
 
 end subroutine write_ascii_results
@@ -561,20 +542,6 @@ pure function format_int(val, width) result(str)
    end if
 
 end function format_int
-
-
-!> Character of a decimal digit
-pure function digit(ival) result(chr)
-
-   !> Digit from 0 to 9
-   integer, intent(in) :: ival
-
-   !> Character of the digit
-   character(len=1) :: chr
-
-   chr = achar(iachar("0") + ival)
-
-end function digit
 
 
 !> Write computed properties as a JSON object

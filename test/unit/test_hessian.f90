@@ -588,6 +588,7 @@ subroutine check_response(error, mol, model, efield, thr_in)
    !> Comparison threshold, defaults to thr1
    real(wp), intent(in), optional :: thr_in
 
+   real(wp) :: dsigmadL(3, 3, 3, 3)
    type(mchrg_cache) :: cache
    real(wp), parameter :: step = 5.0e-6_wp
    real(wp) :: xyz, delta, scale
@@ -609,7 +610,8 @@ subroutine check_response(error, mol, model, efield, thr_in)
    if (allocated(error)) return
 
    hess = 0.0_wp
-   call add_charge_hessian(model, mol, error, weights, hess, cache)
+   dsigmadL = 0.0_wp
+   call add_charge_hessian(model, mol, error, weights, hess, dsigmadL, cache)
    if (allocated(error)) return
 
    do j = 1, n
@@ -650,7 +652,7 @@ subroutine check_response(error, mol, model, efield, thr_in)
       end do
    end do
    again = numeric
-   call add_charge_hessian(model, mol, error, weights, again, cache)
+   call add_charge_hessian(model, mol, error, weights, again, dsigmadL, cache)
    if (allocated(error)) return
 
    if (maxval(abs(again - hess - numeric)) > 1.0e-11_wp * scale) then
@@ -660,7 +662,7 @@ subroutine check_response(error, mol, model, efield, thr_in)
 
    again = 0.0_wp
    weights = 1.0_wp
-   call add_charge_hessian(model, mol, error, weights, again, cache)
+   call add_charge_hessian(model, mol, error, weights, again, dsigmadL, cache)
    if (allocated(error)) return
 
    if (maxval(abs(again)) > 1.0e-10_wp * scale) then
@@ -707,6 +709,7 @@ subroutine test_response_cache(error)
    type(error_type), allocatable, intent(out) :: error
 
    type(structure_type) :: mol
+   real(wp) :: dsigmadL(3, 3, 3, 3)
    type(mchrg_cache) :: cache, fresh
    class(mchrg_model_type), allocatable :: model
    real(wp) :: q1(3), q(3), refq(3), dqdr(3, 3, 3), refdr(3, 3, 3), dqdL(3, 3, 3)
@@ -743,11 +746,12 @@ subroutine test_response_cache(error)
 
    weights = [0.3_wp, -0.7_wp, 0.5_wp]
    hess = 0.0_wp
+   dsigmadL = 0.0_wp
    refhess = 0.0_wp
-   call add_charge_hessian(model, mol, error, weights, hess, cache)
+   call add_charge_hessian(model, mol, error, weights, hess, dsigmadL, cache)
    if (allocated(error)) return
 
-   call add_charge_hessian(model, mol, error, weights, refhess, fresh)
+   call add_charge_hessian(model, mol, error, weights, refhess, dsigmadL, fresh)
    if (allocated(error)) return
 
    if (maxval(abs(hess - refhess)) > 1.0e-12_wp) then
@@ -766,7 +770,7 @@ subroutine test_eeq_3d_coincident(error)
    type(structure_type) :: mol
    type(mchrg_cache) :: cache
    class(mchrg_model_type), allocatable :: model
-   real(wp) :: q(2), weights(2), hess(6, 6), scale
+   real(wp) :: q(2), weights(2), hess(6, 6), scale, dsigmadL(3, 3, 3, 3)
 
    call new(mol, num_di, xyz_coinc, lattice=lat_orth, &
       & periodic=[.true., .true., .true.])
@@ -778,10 +782,11 @@ subroutine test_eeq_3d_coincident(error)
 
    weights = [0.4_wp, -0.9_wp]
    hess = 0.0_wp
-   call add_charge_hessian(model, mol, error, weights, hess, cache)
+   dsigmadL = 0.0_wp
+   call add_charge_hessian(model, mol, error, weights, hess, dsigmadL, cache)
    if (allocated(error)) return
 
-   if (any(ieee_is_nan(hess))) then
+   if (any(ieee_is_nan(hess)) .or. any(ieee_is_nan(dsigmadL))) then
       call test_failed(error, &
          & "Lattice-equivalent pair produced NaN in periodic Hessian")
       return

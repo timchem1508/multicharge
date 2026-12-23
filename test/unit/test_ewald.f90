@@ -683,6 +683,7 @@ subroutine eval_equiv_cell(model, mol, weights, energy, grad, sigma, qvec, &
    type(error_type), allocatable, intent(out) :: error
 
    type(mchrg_cache) :: cache
+   real(wp) :: dsigmadL(3, 3, 3, 3)
    class(mchrg_solver_type), allocatable :: solver
    class(mchrg_solver_input), allocatable :: solver_input
    real(wp), allocatable :: trans(:, :)
@@ -708,7 +709,8 @@ subroutine eval_equiv_cell(model, mol, weights, energy, grad, sigma, qvec, &
    if (allocated(error)) return
 
    hess = 0.0_wp
-   call add_charge_hessian(model, mol, error, weights, hess, cache)
+   dsigmadL = 0.0_wp
+   call add_charge_hessian(model, mol, error, weights, hess, dsigmadL, cache)
 
 end subroutine eval_equiv_cell
 
@@ -783,14 +785,17 @@ subroutine eval_ewald_terms(model, mol, cache, qvec, adj, amat, dadr, dadL, &
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
+   real(wp) :: dsigmadL(3, 3, 3, 3)
+
    call model%get_coulomb_matrix(mol, cache)
    amat = cache%amat
    dadr(:, :, :) = 0.0_wp
    dadL(:, :, :) = 0.0_wp
    call model%get_coulomb_derivs(mol, cache, 1.0_wp, qvec, dadr=dadr, dadL=dadL)
    hess = 0.0_wp
-   call model%get_explicit_hessian(mol, cache, adj, hess, error, alpha=-1.0_wp, &
-      & beta=1.0_wp)
+   dsigmadL = 0.0_wp
+   call model%get_explicit_hessian(mol, cache, adj, hess, dsigmadL, error, &
+      & alpha=-1.0_wp, beta=1.0_wp)
 
 end subroutine eval_ewald_terms
 

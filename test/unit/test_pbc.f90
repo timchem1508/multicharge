@@ -1525,7 +1525,9 @@ subroutine check_reduced_pbc(error, ndim, model_id, xyz, lat_active, charge, &
    real(wp) :: q1(3), q2(3), q_ref(3), dqdr1(3, 3, 3), dqdr2(3, 3, 3), dqdr_ref(3, 3, 3)
    real(wp) :: dqdL1(3, 3, 3), dqdL2(3, 3, 3), h1(9, 9), h2(9, 9), h_ref(9, 9)
    integer :: imask
+   real(wp) :: dsigmadL(3, 3, 3, 3)
 
+   dsigmadL(:, :, :, :) = 0.0_wp
    do imask = 1, 3
       lat1 = 0.0_wp
       lat2 = 0.0_wp
@@ -1560,11 +1562,11 @@ subroutine check_reduced_pbc(error, ndim, model_id, xyz, lat_active, charge, &
       if (allocated(error)) return
 
       h1 = 0.0_wp
-      call add_charge_hessian(model, mol, error, weights, h1, c1)
+      call add_charge_hessian(model, mol, error, weights, h1, dsigmadL, c1)
       if (allocated(error)) return
 
       h2 = 0.0_wp
-      call add_charge_hessian(model, mol_big, error, weights, h2, c2)
+      call add_charge_hessian(model, mol_big, error, weights, h2, dsigmadL, c2)
       if (allocated(error)) return
 
       if (abs(sum(q1) - charge) > thr) then
@@ -1738,6 +1740,7 @@ subroutine check_shared_vs_fresh(error, mol, model_id, shared_cache)
    real(wp), allocatable :: q_s(:), q_f(:), dqdr_s(:, :, :), dqdr_f(:, :, :)
    real(wp), allocatable :: dqdL_s(:, :, :), dqdL_f(:, :, :), w(:), h_s(:, :), h_f(:, :)
    real(wp), allocatable :: trans(:, :)
+   real(wp) :: dsigmadL_s(3, 3, 3, 3), dsigmadL_f(3, 3, 3, 3)
    integer :: n, i
 
    n = mol%nat
@@ -1762,17 +1765,20 @@ subroutine check_shared_vs_fresh(error, mol, model_id, shared_cache)
    if (allocated(error)) return
 
    h_s = 0.0_wp
-   call add_charge_hessian(model, mol, error, w, h_s, shared_cache)
+   dsigmadL_s = 0.0_wp
+   call add_charge_hessian(model, mol, error, w, h_s, dsigmadL_s, shared_cache)
    if (allocated(error)) return
 
    h_f = 0.0_wp
-   call add_charge_hessian(model, mol, error, w, h_f, fresh_cache)
+   dsigmadL_f = 0.0_wp
+   call add_charge_hessian(model, mol, error, w, h_f, dsigmadL_f, fresh_cache)
    if (allocated(error)) return
 
    if (maxval(abs(q_s - q_f)) > 1.0e-13_wp &
       & .or. maxval(abs(dqdr_s - dqdr_f)) > 1.0e-13_wp &
       & .or. maxval(abs(dqdL_s - dqdL_f)) > 1.0e-13_wp &
-      & .or. maxval(abs(h_s - h_f)) > 1.0e-12_wp) then
+      & .or. maxval(abs(h_s - h_f)) > 1.0e-12_wp &
+      & .or. maxval(abs(dsigmadL_s - dsigmadL_f)) > 1.0e-12_wp) then
       call test_failed(error, "Reused cache disagrees with freshly initialized cache")
    end if
 
@@ -2110,8 +2116,8 @@ subroutine solve_cell(mol, model_id, energy, qvec, error)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
-   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, &
-      & trans, error)
+   ! The bond capacitances of Zn converge beyond the coordination number cutoff
+   call get_lattice_points(mol%periodic, mol%lattice, 50.0_wp, trans, error)
    if (allocated(error)) return
 
    allocate(energy(mol%nat), qvec(mol%nat))
@@ -2612,7 +2618,8 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
    integer :: iat, ic, id, is, ndim
    real(wp), parameter :: cutoff = 25.0_wp
    real(wp), parameter :: step = 1.0e-4_wp
-   real(wp) :: xorig, strain(3, 3), vir(3, 3, 4), elst(3, 3, 3, 3), numelst(3, 3, 3, 3)
+   real(wp) :: xorig, strain(3, 3), vir(3, 3, 4), dsigmadL(3, 3, 3, 3)
+   real(wp) :: numdsigmadL(3, 3, 3, 3)
    real(wp), parameter :: offset(4) = [1.0_wp, 2.0_wp, -1.0_wp, -2.0_wp]
    ! The periodic virial jumps at the 1e-9 level under strain (lattice cutoffs)
    real(wp), parameter :: sstep = 1.0e-3_wp
@@ -2647,8 +2654,8 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
    if (allocated(error)) return
 
    hessian(:, :) = 0.0_wp
-   elst(:, :, :, :) = 0.0_wp
-   call model%get_explicit_hessian(mol, cache, pvec, hessian, error, elst=elst, &
+   dsigmadL(:, :, :, :) = 0.0_wp
+   call model%get_explicit_hessian(mol, cache, pvec, hessian, dsigmadL, error, &
       & alpha=alpha, beta=beta)
    if (allocated(error)) return
 
@@ -2683,7 +2690,7 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
    call check_hessian(error, "Explicit Hessian", hessian, numhess)
    if (allocated(error)) return
 
-   ! Strain Hessian from central differences of the virial at fixed charges
+   ! Strain derivative from central differences of the virial at fixed charges
    strained = mol
    do id = 1, 3
       do ic = 1, 3
@@ -2702,14 +2709,15 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
                & pvec, alpha, beta, gr1, vir(:, :, is))
             if (allocated(error)) return
          end do
-         numelst(:, :, ic, id) = (vir(:, :, 4) - 8.0_wp*vir(:, :, 3) &
+         numdsigmadL(:, :, ic, id) = (vir(:, :, 4) - 8.0_wp*vir(:, :, 3) &
             & + 8.0_wp*vir(:, :, 1) - vir(:, :, 2))/(12.0_wp*sstep)
       end do
    end do
-   if (any(abs(elst - numelst) > 1.0e-5_wp * max(1.0_wp, maxval(abs(numelst))))) then
-      call test_failed(error, "Explicit strain Hessian does not match")
-      print "(es21.12)", maxval(abs(elst - numelst))
-      print "(3es21.12)", elst - numelst
+   if (any(abs(dsigmadL - numdsigmadL) > 1.0e-5_wp * max(1.0_wp, &
+      & maxval(abs(numdsigmadL))))) then
+      call test_failed(error, "Explicit strain derivative does not match")
+      print "(es21.12)", maxval(abs(dsigmadL - numdsigmadL))
+      print "(3es21.12)", dsigmadL - numdsigmadL
       return
    end if
 
@@ -2797,7 +2805,7 @@ subroutine test_hessian(error, mol, model, plain_solve)
    real(wp), parameter :: sstep(2) = [1.0e-5_wp, 1.0e-3_wp], sthr = 1.0e-5_wp
    real(wp), parameter :: offset(5) = [1.0_wp, 2.0_wp, -1.0_wp, -2.0_wp, 0.0_wp]
    real(wp) :: xorig, sigma(3, 3), shess(3, 3), strain(3, 3), sfd(3, 3, 5)
-   real(wp), allocatable :: ghess(:, :), elst(:, :, :, :), numelst(:, :, :, :)
+   real(wp), allocatable :: ghess(:, :), dsigmadL(:, :, :, :), numdsigmadL(:, :, :, :)
    type(structure_type) :: strained
    real(wp), allocatable :: trans(:, :), energy(:), gr(:, :), gl(:, :)
    real(wp), allocatable :: hessian(:, :), numhess(:, :), dqdr(:, :, :), dqdL(:, :, :)
@@ -2871,11 +2879,11 @@ subroutine test_hessian(error, mol, model, plain_solve)
    end if
    if (allocated(error)) return
 
-   allocate(elst(3, 3, 3, 3), numelst(3, 3, 3, 3), source=0.0_wp)
+   allocate(dsigmadL(3, 3, 3, 3), numdsigmadL(3, 3, 3, 3), source=0.0_wp)
    allocate(ghess(3, mol%nat), source=0.0_wp)
    shess(:, :) = 0.0_wp
    call model%get_electrostatic_hessian(mol, solver, cache, error, hessian, &
-      & elst=elst, gradient=ghess, sigma=shess)
+      & dsigmadL, gradient=ghess, sigma=shess)
    if (allocated(error)) return
 
    ! Gradient returned with the Hessian and strain derivatives of the virial
@@ -2908,7 +2916,7 @@ subroutine test_hessian(error, mol, model, plain_solve)
                if (allocated(error)) return
             end do
             if (id == 0) exit
-            numelst(:, :, ic, id) = (sfd(:, :, 4) - 8.0_wp*sfd(:, :, 3) &
+            numdsigmadL(:, :, ic, id) = (sfd(:, :, 4) - 8.0_wp*sfd(:, :, 3) &
                & + 8.0_wp*sfd(:, :, 1) - sfd(:, :, 2))/(12.0_wp*sstep(js))
          end do
          if (id == 0) then
@@ -2921,12 +2929,12 @@ subroutine test_hessian(error, mol, model, plain_solve)
             end if
          end if
       end do
-      dmin = min(dmin, maxval(abs(elst - numelst)))
+      dmin = min(dmin, maxval(abs(dsigmadL - numdsigmadL)))
    end do
    call get_lattice_points(mol%periodic, mol%lattice, cutoff, trans, error)
    if (allocated(error)) return
-   if (dmin > sthr * max(1.0_wp, maxval(abs(numelst)))) then
-      call test_failed(error, "Strain Hessian does not match")
+   if (dmin > sthr * max(1.0_wp, maxval(abs(numdsigmadL)))) then
+      call test_failed(error, "Strain derivative does not match")
       print "(es21.12)", dmin
       return
    end if

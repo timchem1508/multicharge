@@ -46,15 +46,12 @@ module multicharge_model_cache
       !> dqlocdrlist, 0 for entries without CN or local charge derivatives
       integer, allocatable :: cnmap(:)
 
-      !> Lattice translations used for the coordination number
-      real(wp), allocatable :: cntrans(:, :)
+      !> Lattice translations of the coordination number and the bond capacitances,
+      !> the ones of the neighbour list if the update used a list
+      real(wp), allocatable :: trans(:, :)
 
       !> Geometry and lattice translations for periodic Ewald summation (EEQ)
       type(ewald_data) :: ewald
-
-      !> Lattice translations within the bond capacitance cutoff (EEQ-BC), not
-      !> used with a neighbour list, which stores the images of its pairs
-      real(wp), allocatable :: dtrans(:, :)
 
       !> Local charges
       real(wp), allocatable :: qloc(:)
@@ -159,8 +156,7 @@ subroutine wipe_cache(cache)
 
    cache%ewald = ewald_data()
    if (allocated(cache%cn)) deallocate(cache%cn)
-   if (allocated(cache%cntrans)) deallocate(cache%cntrans)
-   if (allocated(cache%dtrans)) deallocate(cache%dtrans)
+   if (allocated(cache%trans)) deallocate(cache%trans)
    if (allocated(cache%qloc)) deallocate(cache%qloc)
    if (allocated(cache%hinl)) deallocate(cache%hinl)
    if (allocated(cache%cmat)) deallocate(cache%cmat)

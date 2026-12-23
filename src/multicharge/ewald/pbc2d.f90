@@ -253,7 +253,7 @@ end subroutine get_hess_rec_2d
 !> The potential depends on the strain only through the logarithm of the area, the
 !> phase G.r, the norm G, and the height z over the plane. Collect the derivatives
 !> w.r.t. these four variables before applying the chain rule.
-pure subroutine get_strain_hess_rec_2d(rij, alpha, area, n_hat, trans, elst)
+pure subroutine get_strain_hess_rec_2d(rij, alpha, area, n_hat, trans, dsigmadL)
 
    !> Interatomic displacement vector
    real(wp), intent(in) :: rij(3)
@@ -270,8 +270,8 @@ pure subroutine get_strain_hess_rec_2d(rij, alpha, area, n_hat, trans, elst)
    !> Half-space reciprocal lattice vectors
    real(wp), intent(in) :: trans(:, :)
 
-   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
-   real(wp), intent(out) :: elst(3, 3, 3, 3)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(out) :: dsigmadL(3, 3, 3, 3)
 
    integer :: itr, ia, ib, ic, id
    logical :: in_plane
@@ -280,7 +280,7 @@ pure subroutine get_strain_hess_rec_2d(rij, alpha, area, n_hat, trans, elst)
    real(wp) :: d1(4), d2(4, 4), dq(3, 3, 4), d2q(4), nn(3, 3), gg(3, 3)
    real(wp) :: dn(3, 3, 3), dg(3, 3, 3)
 
-   elst(:, :, :, :) = 0.0_wp
+   dsigmadL(:, :, :, :) = 0.0_wp
    z = dot_product(rij, n_hat)
    in_plane = abs(z) < tiny(1.0_wp)
    fac = 2.0_wp * pi / area
@@ -386,7 +386,7 @@ pure subroutine get_strain_hess_rec_2d(rij, alpha, area, n_hat, trans, elst)
                      & + dg(ia, ic, id) * n_hat(ib) + g_vec(ia) * dn(ib, ic, id))
                   d2q(3) = -inv_g * (dg(ia, ic, id) * g_vec(ib) &
                      & + g_vec(ia) * dg(ib, ic, id)) - inv_g**3 * gg(ia, ib) * gg(ic, id)
-                  elst(ia, ib, ic, id) = elst(ia, ib, ic, id) + fac * ( &
+                  dsigmadL(ia, ib, ic, id) = dsigmadL(ia, ib, ic, id) + fac * ( &
                      & dot_product(dq(ia, ib, :), matmul(d2, dq(ic, id, :))) &
                      & + dot_product(d1, d2q))
                end do

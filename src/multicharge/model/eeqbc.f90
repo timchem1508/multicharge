@@ -28,7 +28,7 @@
 !> *ChemRxiv*, **2025**.
 !> DOI: [10.26434/chemrxiv-2025-bjxvt](https://doi.org/10.26434/chemrxiv-2025-bjxvt)
 module multicharge_model_eeqbc
-   use mctc_csrlist, only : csr_list, find_lower_start
+   use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr
    use mctc_env, only : error_type, fatal_error, wp, i8
    use mctc_io, only : structure_type
    use mctc_io_constants, only : pi
@@ -36,11 +36,10 @@ module multicharge_model_eeqbc
    use mctc_ncoord, only : new_ncoord, cn_count
    use multicharge_blas, only : gemm, gemv, symv
    use multicharge_hessian, only : mchrg_hessian
-   use multicharge_lattice, only : get_cutoff_trans, get_pair_extent
    use multicharge_linal, only : add_chain_products, get_transposed_positions, &
       & add_strain_block, add_strain_virial
    use multicharge_model_cache, only : mchrg_cache, clear_cache_derivs
-   use multicharge_model_type, only : mchrg_model_type, check_list, csr_matvec
+   use multicharge_model_type, only : mchrg_model_type, check_list
    use multicharge_ncoord, only : update_ncoord_list, get_cn_entries_list
    implicit none
    private
@@ -120,7 +119,8 @@ module multicharge_model_eeqbc
    !> Default scaling factor for the external electric field
    real(wp), parameter :: default_efield_scale = 10.0_wp
 
-   !> Bond capacitance cutoff in units of kbc*(r - rvdw)/rvdw, 0.5*erfc(6) < 0.05*epsilon
+   !> Range of the bond capacitance in units of kbc*(r - rvdw)/rvdw, images beyond
+   !> it are skipped, 0.5*erfc(6) < 0.05*epsilon
    real(wp), parameter :: cap_cutoff = 6.0_wp
 
    !> Label of the bond capacitor electronegativity equilibration model
@@ -264,7 +264,7 @@ subroutine update(self, mol, error, cache, trans, qcp, list)
    !> Cache for the charge model
    type(mchrg_cache), intent(inout) :: cache
 
-   !> Lattice translations within the coordination number cutoff
+   !> Lattice translations of the coordination number and the bond capacitances
    real(wp), intent(in) :: trans(:, :)
 
    !> Prepare the charge response with the CN, local charge and capacitance
@@ -291,8 +291,8 @@ subroutine update(self, mol, error, cache, trans, qcp, list)
       allocate(cache%xtmp(mol%nat))
    end if
 
-   ! Keep the lattice points of the coordination number for the gradient
-   cache%cntrans = trans
+   ! Keep the lattice translations for the derivatives
+   cache%trans = trans
 
    if (present(list)) then
       call update_list(self, mol, error, cache, trans, deriv, list)
@@ -317,47 +317,10 @@ subroutine update(self, mol, error, cache, trans, qcp, list)
       allocate(cache%cmat(mol%nat, mol%nat))
    end if
 
-   call get_capacitance_trans(self, mol, cache%dtrans, error)
-   if (allocated(error)) return
-
    ! Get full cmat lattice sum (for get_xvec and xvec_derivs)
-   call self%get_cmat(mol, cache%dtrans, cache%cmat)
+   call self%get_cmat(mol, cache%trans, cache%cmat)
 
 end subroutine update
-
-
-!> Lattice translations covering the bond capacitances of all atom pairs
-subroutine get_capacitance_trans(self, mol, dtrans, error)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Lattice translations
-   real(wp), allocatable, intent(out) :: dtrans(:, :)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   real(wp) :: rmax, rcut
-
-   ! The origin is the only image of a molecule
-   if (.not. any(mol%periodic)) then
-      allocate(dtrans(3, 1), source=0.0_wp)
-      return
-   end if
-
-   ! Bond capacitances decay as erfc beyond the largest vdW distance;
-   ! translations cover every pair image within this cutoff
-   call get_pair_extent(mol, rmax, error)
-   if (allocated(error)) return
-
-   rcut = maxval(self%rvdw) * (1.0_wp + cap_cutoff / self%kbc)
-   call get_cutoff_trans(mol%periodic, mol%lattice, rcut + rmax, dtrans, error)
-
-end subroutine get_capacitance_trans
 
 
 !> Update the model cache in the sparsity pattern of the CSR neighbour list
@@ -375,7 +338,7 @@ subroutine update_list(self, mol, error, cache, trans, qcp, list)
    !> Cache for the charge model
    type(mchrg_cache), intent(inout) :: cache
 
-   !> Lattice translations within the coordination number cutoff
+   !> Lattice translations of the coordination number and the bond capacitances
    real(wp), intent(in) :: trans(:, :)
 
    !> Prepare the charge response with the derivatives on the neighbour list
@@ -387,6 +350,9 @@ subroutine update_list(self, mol, error, cache, trans, qcp, list)
    call check_list(self, mol, list, error)
    if (allocated(error)) return
 
+   ! The images of the pairs refer to the translations of the list
+   if (allocated(list%trans)) cache%trans = list%trans
+
    if (qcp) then
       if (.not. allocated(cache%dcndL)) allocate(cache%dcndL(3, 3, mol%nat))
       if (.not. allocated(cache%dqlocdL)) allocate(cache%dqlocdL(3, 3, mol%nat))
@@ -397,61 +363,9 @@ subroutine update_list(self, mol, error, cache, trans, qcp, list)
    if (allocated(cache%clist)) deallocate(cache%clist)
    allocate(cache%clist(size(list%nlat)))
 
-   call get_cmat_list(self, mol, list, cache%clist)
+   call get_cmat_list(self, mol, list, cache%trans, cache%clist)
 
 end subroutine update_list
-
-
-!> Lattice translations of all images of a neighbour list entry
-pure subroutine get_list_trans(list, kat, trans, ntr)
-
-   !> CSR neighbour list, holds the images of its pairs for periodic systems
-   type(csr_list), intent(in) :: list
-
-   !> Position in the neighbour list
-   integer(i8), intent(in) :: kat
-
-   !> Translations of the neighbour, only the origin without images in the list
-   real(wp), intent(inout) :: trans(:, :)
-
-   !> Number of translations of the neighbour
-   integer, intent(out) :: ntr
-
-   integer :: itr
-
-   if (.not. allocated(list%inltr)) then
-      ntr = 1
-      trans(:, 1) = zero
-      return
-   end if
-
-   ntr = int(list%inltr(kat + 1) - list%inltr(kat))
-   do itr = 1, ntr
-      trans(:, itr) = list%trans(:, list%nltr(list%inltr(kat) + itr - 1))
-   end do
-
-end subroutine get_list_trans
-
-
-!> Largest number of images of a neighbour list entry
-pure function get_max_images(list) result(ntr)
-
-   !> CSR neighbour list, holds the images of its pairs for periodic systems
-   type(csr_list), intent(in) :: list
-
-   !> Number of translations that fits every entry of the list
-   integer :: ntr
-
-   integer(i8) :: kat
-
-   ntr = 1
-   if (.not. allocated(list%inltr)) return
-
-   do kat = 1, size(list%inltr, kind=i8) - 1
-      ntr = max(ntr, int(list%inltr(kat + 1) - list%inltr(kat)))
-   end do
-
-end function get_max_images
 
 
 !> Evaluate the electronegativity vector
@@ -472,9 +386,10 @@ subroutine get_xvec(self, mol, cache, xvec, list)
    !> Optional CSR neighbour list, selects the sparse matrix representation
    type(csr_list), intent(in), optional :: list
 
-   integer :: iat, izp, ntr, mtr
-   real(wp) :: ctmp, rvdw, capi
-   real(wp), allocatable :: trans(:, :)
+   integer :: iat, izp, itr, jtr, fintrl
+   integer(i8) :: kself
+   logical :: periodic
+   real(wp) :: vec(3), r1, ctmp, cpair, rvdw, rmax, capi
 
    xvec(:) = 0.0_wp
    !$omp parallel do default(none) schedule(runtime) &
@@ -500,35 +415,49 @@ subroutine get_xvec(self, mol, cache, xvec, list)
    xvec(mol%nat + 1) = mol%charge
 
    if (present(list)) then
-      call csr_matvec(mol%nat, cache%clist, list, cache%xtmp, xvec(:mol%nat))
-      mtr = get_max_images(list)
+      call spsymv_csr(mol%nat, cache%clist, list%inl, list%nlat, cache%xtmp, &
+         & xvec(:mol%nat), uplo="u")
+      periodic = allocated(list%inltr)
    else
       call gemv(cache%cmat, cache%xtmp, xvec(:mol%nat))
-      mtr = 1
+      periodic = any(mol%periodic)
    end if
 
    ! Eliminate the self-interaction with the periodic images, each atom only
    ! updates its own element
-   !$omp parallel default(none) &
-   !$omp shared(mol, self, cache, xvec, list, mtr) &
-   !$omp private(iat, izp, capi, rvdw, ctmp, trans, ntr)
-   allocate(trans(3, mtr))
-   !$omp do schedule(runtime)
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(mol, self, cache, xvec, list, periodic) &
+   !$omp private(iat, izp, itr, jtr, fintrl, kself, vec, r1, ctmp, cpair) &
+   !$omp private(rvdw, rmax, capi)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       capi = self%cap(izp)
       rvdw = self%rvdw(izp, izp)
-      if (present(list)) then
-         call get_list_trans(list, list%inl(iat), trans, ntr)
-         call get_cpair_dir(self%kbc, zero, trans(:, :ntr), rvdw, capi, capi, ctmp)
-      else
-         call get_cpair_dir(self%kbc, zero, cache%dtrans, rvdw, capi, capi, ctmp)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+
+      kself = 0
+      if (present(list)) kself = list%inl(iat)
+      fintrl = 1
+      if (periodic .and. present(list)) then
+         fintrl = int(list%inltr(kself + 1) - list%inltr(kself))
+      else if (periodic) then
+         fintrl = size(cache%trans, 2)
       end if
+
+      ctmp = 0.0_wp
+      do itr = 1, fintrl
+         jtr = itr
+         if (periodic .and. present(list)) jtr = list%nltr(list%inltr(kself) + itr - 1)
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, jtr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         ctmp = ctmp + cpair
+      end do
       xvec(iat) = xvec(iat) - ctmp * cache%xtmp(iat)
    end do
-   !$omp end do
-   deallocate(trans)
-   !$omp end parallel
+   !$omp end parallel do
 
 end subroutine get_xvec
 
@@ -575,8 +504,10 @@ subroutine get_xvec_derivs_dense(self, mol, cache, beta)
    !> dX/dR multiplier
    real(wp), intent(in) :: beta
 
-   integer :: iat, jat, izp, jzp
-   real(wp) :: vec(3), rvdw, ctmp, dxtmp, capi, capj, dG(3), dS(3, 3)
+   integer :: iat, jat, izp, jzp, itr, fintrl
+   logical :: periodic
+   real(wp) :: vec(3), r1, rvdw, rmax, ctmp, cpair, dxtmp, capi, capj, dG(3), dS(3, 3)
+   real(wp) :: dgtmp(3), dstmp(3, 3)
    real(wp), allocatable :: dtmpdr(:, :, :), dtmpdL(:, :, :)
 
    allocate(dtmpdr(3, mol%nat, mol%nat), dtmpdL(3, 3, mol%nat), source=0.0_wp)
@@ -602,10 +533,15 @@ subroutine get_xvec_derivs_dense(self, mol, cache, beta)
    call gemm(dtmpdr, cache%cmat, cache%dabdr, alpha=beta, beta=1.0_wp)
    call gemm(dtmpdL, cache%cmat, cache%dabdL, alpha=beta, beta=1.0_wp)
 
+   periodic = any(mol%periodic)
+   fintrl = 1
+   if (periodic) fintrl = size(cache%trans, 2)
+
    ! Each iteration only updates the derivatives of column iat (last index)
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(self, mol, cache, beta, dtmpdr, dtmpdL) &
-   !$omp private(iat, izp, jat, jzp, vec, rvdw, ctmp, dxtmp, capi, capj, dG, dS)
+   !$omp shared(self, mol, cache, beta, dtmpdr, dtmpdL, periodic, fintrl) &
+   !$omp private(iat, izp, jat, jzp, itr, vec, r1, rvdw, rmax, ctmp, cpair) &
+   !$omp private(dxtmp, capi, capj, dG, dS, dgtmp, dstmp)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       capi = self%cap(izp)
@@ -614,12 +550,22 @@ subroutine get_xvec_derivs_dense(self, mol, cache, beta)
          jzp = mol%id(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+         dxtmp = beta * (cache%xtmp(jat) - cache%xtmp(iat))
 
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_dcpair_dir(self%kbc, vec, cache%dtrans, rvdw, capi, capj, dG, dS)
+         dG(:) = 0.0_wp
+         dS(:, :) = 0.0_wp
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec + cache%trans(:, itr)
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            call get_dcpair(self%kbc, vec, rvdw, capi, capj, dgtmp, dstmp)
+            dG(:) = dG + dgtmp
+            dS(:, :) = dS + dstmp
+         end do
 
          ! EN derivative: capacitance matrix derivative, C(i, j) and C(i, i)
-         dxtmp = beta * (cache%xtmp(jat) - cache%xtmp(iat))
          cache%dabdr(:, iat, iat) = cache%dabdr(:, iat, iat) + dxtmp * dG
          cache%dabdr(:, jat, iat) = cache%dabdr(:, jat, iat) - dxtmp * dG
          cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) - dxtmp * dS
@@ -628,9 +574,16 @@ subroutine get_xvec_derivs_dense(self, mol, cache, beta)
       ! EN derivative through the self-image capacitance, i = j and T != 0, its
       ! strain derivative cancels with C(i, i)
       rvdw = self%rvdw(izp, izp)
-      vec = zero
-      call get_cpair_dir(self%kbc, vec, cache%dtrans, rvdw, capi, capi, ctmp)
-      ctmp = beta * ctmp
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      ctmp = 0.0_wp
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, itr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         ctmp = ctmp + beta * cpair
+      end do
       cache%dabdr(:, :, iat) = cache%dabdr(:, :, iat) - ctmp * dtmpdr(:, :, iat)
       cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) - ctmp * dtmpdL(:, :, iat)
    end do
@@ -657,10 +610,12 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
    !> dX/dR multiplier
    real(wp), intent(in) :: beta
 
-   integer :: iat, izp, jat, jzp, xat, nrow, xent, kmax, ntr, mtr
+   integer :: iat, izp, jat, jzp, xat, nrow, xent, kmax, itr, fintrl
    integer(i8) :: ist, kat, cat, cent, hat
-   real(wp) :: vec(3), cij, cself, dxtmp, dGc(3), dSc(3, 3), dcn(3)
-   real(wp), allocatable :: dtmpdL(:, :, :), drow(:, :), trans(:, :)
+   logical :: periodic
+   real(wp) :: vec(3), r1, rvdw, rmax, cij, cself, cpair, dxtmp, dGc(3), dSc(3, 3)
+   real(wp) :: dcn(3), dgtmp(3), dstmp(3, 3)
+   real(wp), allocatable :: dtmpdL(:, :, :), drow(:, :)
    integer, allocatable :: pos(:)
 
    if (.not. allocated(cache%tpos)) call get_transposed_positions(list, cache%tpos)
@@ -680,17 +635,17 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
    end do
    !$omp end parallel do
    kmax = int(maxval(list%inl(2:mol%nat + 1) - list%inl(:mol%nat)))
-   mtr = get_max_images(list)
+   periodic = allocated(list%inltr)
 
    ! The pair arrays of the cache hold each pair at its upper entry in the rows
    ! cache%hinl of the list of the update, the half list or this list
    !$omp parallel default(none) &
-   !$omp shared(cache, mol, list, self, beta, dtmpdL, kmax, mtr) &
-   !$omp private(cent, hat, dcn, ntr, trans, cself, dxtmp) &
+   !$omp shared(cache, mol, list, self, beta, dtmpdL, kmax, periodic) &
+   !$omp private(cent, hat, dcn, itr, fintrl, r1, rvdw, rmax, cself, cpair, dxtmp) &
    !$omp private(iat, izp, jat, jzp, xat, nrow, xent, ist, kat, cat, vec) &
-   !$omp private(cij, dGc, dSc, pos, drow)
+   !$omp private(cij, dGc, dSc, dgtmp, dstmp, pos, drow)
    allocate(pos(mol%nat), source=0)
-   allocate(drow(3, kmax), trans(3, mtr))
+   allocate(drow(3, kmax))
    !$omp do schedule(runtime)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -702,9 +657,19 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
       drow(:, :nrow) = 0.0_wp
 
       ! Capacitance to the own images, which cancels in the electronegativity
-      call get_list_trans(list, ist, trans, ntr)
-      call get_cpair_dir(self%kbc, zero, trans(:, :ntr), self%rvdw(izp, izp), &
-         & self%cap(izp), self%cap(izp), cself)
+      rvdw = self%rvdw(izp, izp)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      cself = 0.0_wp
+      fintrl = 1
+      if (periodic) fintrl = int(list%inltr(ist + 1) - list%inltr(ist))
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, list%nltr(list%inltr(ist) + itr - 1))
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, self%cap(izp), self%cap(izp))
+         cself = cself + cpair
+      end do
 
       ! EN derivative through the capacitance matrix
       do kat = list%inl(iat), list%inl(iat + 1) - 1
@@ -744,15 +709,29 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
       do kat = list%inl(iat) + 1, list%inl(iat + 1) - 1
          jat = list%nlat(kat)
          jzp = mol%id(jat)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
+         rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+         dxtmp = beta * (cache%xtmp(jat) - cache%xtmp(iat))
 
-         ! Capacitance derivative, dC(i, j)/dR(i) = dGc = -dC(i, j)/dR(j)
-         call get_list_trans(list, kat, trans, ntr)
-         call get_dcpair_dir(self%kbc, vec, trans(:, :ntr), self%rvdw(izp, jzp), &
-            & self%cap(izp), self%cap(jzp), dGc, dSc)
+         fintrl = 1
+         if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+         dGc(:) = 0.0_wp
+         dSc(:, :) = 0.0_wp
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec &
+               & + cache%trans(:, list%nltr(list%inltr(kat) + itr - 1))
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+
+            ! Capacitance derivative, dC(i, j)/dR(i) = dGc = -dC(i, j)/dR(j)
+            call get_dcpair(self%kbc, vec, rvdw, self%cap(izp), self%cap(jzp), &
+               & dgtmp, dstmp)
+            dGc(:) = dGc + dgtmp
+            dSc(:, :) = dSc + dstmp
+         end do
 
          ! EN derivative: capacitance matrix derivative, C(i, j) and C(i, i)
-         dxtmp = beta * (cache%xtmp(jat) - cache%xtmp(iat))
          drow(:, 1) = drow(:, 1) + dxtmp * dGc
          drow(:, kat - ist + 1) = drow(:, kat - ist + 1) - dxtmp * dGc
          cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) - dxtmp * dSc
@@ -766,7 +745,7 @@ subroutine get_xvec_derivs_list(self, mol, list, cache, beta)
       end do
    end do
    !$omp end do
-   deallocate(pos, drow, trans)
+   deallocate(pos, drow)
    !$omp end parallel
 
 end subroutine get_xvec_derivs_list
@@ -791,8 +770,8 @@ subroutine get_coulomb_matrix(self, mol, cache, list)
       ! The sparsity pattern can change between updates
       if (allocated(cache%alist)) deallocate(cache%alist)
       allocate(cache%alist(size(list%nlat)))
-      call get_amat_list(self, mol, list, cache%cn, cache%qloc, cache%clist, &
-         & cache%alist)
+      call get_amat_list(self, mol, list, cache%trans, cache%cn, cache%qloc, &
+         & cache%clist, cache%alist)
       return
    end if
 
@@ -801,7 +780,7 @@ subroutine get_coulomb_matrix(self, mol, cache, list)
       allocate(cache%amat(mol%nat + 1, mol%nat + 1))
    end if
 
-   call get_amat(self, mol, cache%dtrans, cache%cn, cache%qloc, cache%cmat, &
+   call get_amat(self, mol, cache%trans, cache%cn, cache%qloc, cache%cmat, &
       & cache%amat)
 
    ! Border the matrix with the total charge constraint
@@ -836,14 +815,18 @@ subroutine get_amat(self, mol, dtrans, cn, qloc, cmat, amat)
    !> Coulomb matrix
    real(wp), intent(out) :: amat(:, :)
 
-   integer :: iat, jat, izp, jzp
-   real(wp) :: rij(3), gam, dtmp, tmp, capi, capj, radi, radj, norm_cn
-   real(wp) :: rvdw
+   integer :: iat, jat, izp, jzp, itr, fintrl
+   logical :: periodic
+   real(wp) :: vec(3), r1, gam, dtmp, tmp, cpair, capi, capj, radi, radj, norm_cn
+   real(wp) :: rvdw, rmax
 
+   periodic = any(mol%periodic)
+   fintrl = 1
+   if (periodic) fintrl = size(dtrans, 2)
    !$omp parallel do default(none) schedule(guided) &
-   !$omp& shared(amat, cmat, mol, cn, qloc, self, dtrans) &
-   !$omp& private(iat, izp, jat, jzp, gam, rij, dtmp, tmp, norm_cn) &
-   !$omp& private(radi, radj, capi, capj, rvdw)
+   !$omp& shared(amat, cmat, mol, cn, qloc, self, dtrans, periodic, fintrl) &
+   !$omp& private(iat, izp, jat, jzp, itr, gam, vec, r1, dtmp, tmp, cpair) &
+   !$omp& private(norm_cn, radi, radj, capi, capj, rvdw, rmax)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       ! Effective charge width of i
@@ -854,23 +837,41 @@ subroutine get_amat(self, mol, dtrans, cn, qloc, cmat, amat)
          jzp = mol%id(jat)
          ! Van-der-Waals distance in Angstrom (approximate factor 2)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
          ! Effective charge width of j
          norm_cn = cn(jat) / self%avg_cn(jzp)
          radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * norm_cn)
          capj = self%cap(jzp)
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
-         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_amat_dir(rij, gam, dtrans, self%kbc, rvdw, capi, capj, &
-            & cmat(jat, iat), tmp)
+         tmp = 0.0_wp
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -cmat(jat, iat)
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec + dtrans(:, itr)
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            tmp = tmp - cpair * erf(gam * r1) / r1
+         end do
          amat(jat, iat) = tmp
          amat(iat, jat) = tmp
       end do
 
-      ! Diagonal Coulomb interaction terms, a single image is the atom itself
+      ! Coulomb interaction with the own images
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      call get_amat_dir(zero, gam, dtrans, self%kbc, rvdw, capi, capi, 0.0_wp, tmp)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      tmp = 0.0_wp
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = dtrans(:, itr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         tmp = tmp - cpair * erf(gam * r1) / r1
+      end do
 
       ! Effective hardness
       dtmp = self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
@@ -883,7 +884,7 @@ end subroutine get_amat
 
 
 !> Coulomb matrix in the sparsity pattern of the CSR list
-subroutine get_amat_list(self, mol, list, cn, qloc, clist, alist)
+subroutine get_amat_list(self, mol, list, trans, cn, qloc, clist, alist)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -893,6 +894,9 @@ subroutine get_amat_list(self, mol, list, cn, qloc, clist, alist)
 
    !> CSR neighbour list, half or sorted complete, diagonal first in each row
    type(csr_list), intent(in) :: list
+
+   !> Lattice translations of the images in the list
+   real(wp), intent(in) :: trans(:, :)
 
    !> Coordination numbers
    real(wp), intent(in) :: cn(:)
@@ -906,21 +910,20 @@ subroutine get_amat_list(self, mol, list, cn, qloc, clist, alist)
    !> Coulomb matrix in the CSR list layout
    real(wp), intent(out) :: alist(:)
 
-   integer :: iat, jat, izp, jzp, ntr, mtr
+   integer :: iat, jat, izp, jzp, itr, fintrl
    integer(i8) :: kat, kself
-   real(wp) :: rij(3), gam, dtmp, atmp, capi, capj, radi, radj, norm_cn, rvdw
-   real(wp), allocatable :: trans(:, :)
+   logical :: periodic
+   real(wp) :: vec(3), r1, gam, dtmp, atmp, cpair, capi, capj, radi, radj, norm_cn
+   real(wp) :: rvdw, rmax
 
    ! Every list entry belongs to exactly one row, no reduction is needed
    ! The lower triangle of a complete list is not used
    alist(:) = 0.0_wp
-   mtr = get_max_images(list)
-   !$omp parallel default(none) &
-   !$omp shared(alist, clist, mol, cn, qloc, self, list, mtr) &
-   !$omp private(iat, izp, jat, jzp, kat, kself, gam, rij, dtmp, atmp) &
-   !$omp private(norm_cn, radi, radj, capi, capj, rvdw, trans, ntr)
-   allocate(trans(3, mtr))
-   !$omp do schedule(runtime)
+   periodic = allocated(list%inltr)
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(alist, clist, mol, cn, qloc, self, list, trans, periodic) &
+   !$omp private(iat, izp, jat, jzp, itr, fintrl, kat, kself, gam, vec, r1) &
+   !$omp private(dtmp, atmp, cpair, norm_cn, radi, radj, capi, capj, rvdw, rmax)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       ! Effective charge width of i
@@ -932,85 +935,55 @@ subroutine get_amat_list(self, mol, list, cn, qloc, clist, alist)
          jzp = mol%id(jat)
          ! vdw distance in Angstrom (approximate factor 2)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
          ! Effective charge width of j
          norm_cn = 1.0_wp / self%avg_cn(jzp)
          radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * cn(jat) * norm_cn)
          capj = self%cap(jzp)
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
-         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_list_trans(list, kat, trans, ntr)
-         call get_amat_dir(rij, gam, trans(:, :ntr), self%kbc, rvdw, capi, capj, &
-            & clist(kat), alist(kat))
+         atmp = 0.0_wp
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -clist(kat)
+         fintrl = 1
+         if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec &
+               & + trans(:, list%nltr(list%inltr(kat) + itr - 1))
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            atmp = atmp - cpair * erf(gam * r1) / r1
+         end do
+         alist(kat) = atmp
       end do
 
-      ! Diagonal Coulomb interaction terms, a single image is the atom itself
+      ! Coulomb interaction with the own images
       kself = list%inl(iat)
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      call get_list_trans(list, kself, trans, ntr)
-      call get_amat_dir(zero, gam, trans(:, :ntr), self%kbc, rvdw, capi, capi, &
-         & 0.0_wp, atmp)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      atmp = 0.0_wp
+      fintrl = 1
+      if (periodic) fintrl = int(list%inltr(kself + 1) - list%inltr(kself))
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = trans(:, list%nltr(list%inltr(kself) + itr - 1))
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         atmp = atmp - cpair * erf(gam * r1) / r1
+      end do
 
       ! Effective hardness
       dtmp = self%eta(izp) + self%kqeta_pre * tanh(self%kqeta(izp) * qloc(iat)) &
          & + sqrt2pi / radi
       alist(kself) = atmp + clist(kself) * dtmp + 1.0_wp
    end do
-   !$omp end do
-   deallocate(trans)
-   !$omp end parallel
+   !$omp end parallel do
 
 end subroutine get_amat_list
-
-
-!> Lattice-summed Coulomb matrix element of a capacitance-weighted pair
-pure subroutine get_amat_dir(rij, gam, trans, kbc, rvdw, capi, capj, cij, amat)
-
-   !> Interatomic displacement vector
-   real(wp), intent(in) :: rij(3)
-
-   !> Effective Gaussian charge width parameter
-   real(wp), intent(in) :: gam
-
-   !> Lattice translation vectors
-   real(wp), intent(in) :: trans(:, :)
-
-   !> Exponent of error function in bond capacitance
-   real(wp), intent(in) :: kbc
-
-   !> Van-der-Waals radius of the pair
-   real(wp), intent(in) :: rvdw
-
-   !> Bond capacitance of atom i
-   real(wp), intent(in) :: capi
-
-   !> Bond capacitance of atom j
-   real(wp), intent(in) :: capj
-
-   !> Capacitance matrix element of the pair, used if it has a single image
-   real(wp), intent(in) :: cij
-
-   !> Coulomb matrix element
-   real(wp), intent(out) :: amat
-
-   integer :: itr
-   logical :: single
-   real(wp) :: vec(3), r1, cpair
-
-   single = size(trans, 2) == 1
-   cpair = -cij
-   amat = 0.0_wp
-
-   do itr = 1, size(trans, 2)
-      vec(:) = rij + trans(:, itr)
-      r1 = sqrt(vec(1)**2 + vec(2)**2 + vec(3)**2)
-      if (r1 < eps) cycle
-      if (.not. single) call get_cpair(kbc, cpair, r1, rvdw, capi, capj)
-      amat = amat - cpair * erf(gam * r1) / r1
-   end do
-
-end subroutine get_amat_dir
 
 
 !> Add the Coulomb matrix derivatives contracted with a vector
@@ -1084,8 +1057,9 @@ subroutine get_damat(self, mol, cache, alpha, p, dadr, dadL)
    !> Derivatives w.r.t. strain
    real(wp), intent(inout) :: dadL(:, :, :)
 
-   integer :: iat, jat, izp, jzp
-   real(wp) :: vec(3), gam, dtmp, norm_cn, rvdw, dgam, wgam
+   integer :: iat, jat, izp, jzp, itr, fintrl
+   logical :: periodic
+   real(wp) :: vec(3), r1, gam, dtmp, norm_cn, rvdw, rmax, cpair, dgam, wgam
    real(wp) :: radi, radj, dradi, dradj, capi, capj
    real(wp) :: dG(3), dS(3, 3), dGc(3), dSc(3, 3)
    real(wp), allocatable :: rad(:), drad(:), hard(:), wcn(:, :), wdiag(:)
@@ -1097,11 +1071,15 @@ subroutine get_damat(self, mol, cache, alpha, p, dadr, dadL)
    allocate(rad(mol%nat), drad(mol%nat), hard(mol%nat))
    allocate(wcn(mol%nat, mol%nat))
    allocate(diag(3, mol%nat), wdiag(mol%nat), source=0.0_wp)
+   periodic = any(mol%periodic)
+   fintrl = 1
+   if (periodic) fintrl = size(cache%trans, 2)
 
    !$omp parallel default(none) &
    !$omp shared(self, mol, cache, alpha, p, dadr, dadL, rad, drad, hard, wcn) &
-   !$omp shared(diag, wdiag) &
-   !$omp private(iat, izp, jat, jzp, gam, vec, dtmp, norm_cn, rvdw, dgam, wgam) &
+   !$omp shared(diag, wdiag, periodic, fintrl) &
+   !$omp private(iat, izp, jat, jzp, itr, gam, vec, r1, dtmp, norm_cn, rvdw) &
+   !$omp private(rmax, cpair, dgam, wgam) &
    !$omp private(radi, radj, dradi, dradj, capi, capj, dG, dS, dGc, dSc) &
    !$omp private(diag_local, dadL_local, wdiag_local)
    allocate(diag_local(3, mol%nat), wdiag_local(mol%nat), source=0.0_wp)
@@ -1132,12 +1110,26 @@ subroutine get_damat(self, mol, cache, alpha, p, dadr, dadL)
          dradj = drad(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
 
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_damat_dir(vec, cache%dtrans, capi, capj, rvdw, self%kbc, gam, &
-            & cache%cmat(jat, iat), dG, dS, dgam, dGc, dSc)
+         dG(:) = 0.0_wp
+         dS(:, :) = 0.0_wp
+         dgam = 0.0_wp
+         dGc(:) = 0.0_wp
+         dSc(:, :) = 0.0_wp
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -cache%cmat(jat, iat)
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec + cache%trans(:, itr)
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            call get_damat_pair(vec, self%kbc, rvdw, capi, capj, gam, cpair, &
+               & dG, dS, dgam, dGc, dSc)
+         end do
 
          ! Off-diagonal element A(i, j) and diagonal capacitance C(i, i)
          diag_local(:, iat) = diag_local(:, iat) &
@@ -1163,11 +1155,24 @@ subroutine get_damat(self, mol, cache, alpha, p, dadr, dadL)
          wdiag_local(jat) = wdiag_local(jat) + wgam * p(iat) * radj * dradj
       end do
 
-      ! Self-images, i = j and T != 0, a single image is the atom itself
+      ! Self-images, i = j and T != 0
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      call get_damat_dir(zero, cache%dtrans, capi, capi, rvdw, self%kbc, gam, &
-         & 0.0_wp, dG, dS, dgam, dGc, dSc)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      dG(:) = 0.0_wp
+      dS(:, :) = 0.0_wp
+      dgam = 0.0_wp
+      dGc(:) = 0.0_wp
+      dSc(:, :) = 0.0_wp
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, itr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         call get_damat_pair(vec, self%kbc, rvdw, capi, capi, gam, cpair, &
+            & dG, dS, dgam, dGc, dSc)
+      end do
       dadL_local(:, :, iat) = dadL_local(:, :, iat) &
          & + alpha * p(iat) * (dS + hard(iat) * dSc)
 
@@ -1235,25 +1240,26 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
    !> Derivatives w.r.t. strain
    real(wp), intent(inout) :: dadL(:, :, :)
 
-   integer :: iat, izp, jat, jzp, xat, nrow, xent, kmax, ntr, mtr
+   integer :: iat, izp, jat, jzp, xat, nrow, xent, kmax, itr, fintrl
    integer(i8) :: ist, kat, cat, cent, hat
-   real(wp) :: vec(3), gam, dtmp, norm_cn, hardi, wgam, wcni, cij, dgam
-   real(wp) :: dcn(3), rvdw, capi, capj
+   logical :: periodic
+   real(wp) :: vec(3), r1, gam, dtmp, norm_cn, hardi, wgam, wcni, cpair, dgam
+   real(wp) :: dcn(3), rvdw, rmax, capi, capj
    real(wp) :: radi, radj, dradi, dradj, dG(3), dS(3, 3), dGc(3), dSc(3, 3)
-   real(wp), allocatable :: rad(:), drad(:), drow(:, :), trans(:, :)
+   real(wp), allocatable :: rad(:), drad(:), drow(:, :)
    integer, allocatable :: pos(:)
 
    allocate(rad(mol%nat), drad(mol%nat))
    kmax = int(maxval(list%inl(2:mol%nat + 1) - list%inl(:mol%nat)))
-   mtr = get_max_images(list)
+   periodic = allocated(list%inltr)
 
    ! The pair arrays of the cache hold each pair at its upper entry in the rows
    ! cache%hinl of the list of the update, the half list or this list
    !$omp parallel default(none) &
    !$omp shared(cache, mol, list, self, alpha, p, dlist, dadL, rad, drad, kmax) &
-   !$omp shared(mtr) private(cent, hat, dcn, ntr, trans) &
+   !$omp shared(periodic) private(cent, hat, dcn, itr, fintrl, r1, rmax) &
    !$omp private(iat, izp, jat, jzp, xat, nrow, xent, ist, kat, cat, gam) &
-   !$omp private(vec, dtmp, norm_cn, hardi, wgam, wcni, cij, dgam, radi, rvdw) &
+   !$omp private(vec, dtmp, norm_cn, hardi, wgam, wcni, cpair, dgam, radi, rvdw) &
    !$omp private(radj, dradi, dradj, capi, capj, dG, dS, dGc, dSc, pos, drow)
    !$omp do schedule(static)
    do iat = 1, mol%nat
@@ -1265,7 +1271,7 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
    !$omp end do
 
    allocate(pos(mol%nat), source=0)
-   allocate(drow(3, kmax), trans(3, mtr))
+   allocate(drow(3, kmax))
    !$omp do schedule(runtime)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -1289,22 +1295,37 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
          jzp = mol%id(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
          if (jat >= iat) then
             hat = kat - ist + cache%hinl(iat)
          else
             hat = cache%tpos(kat) - list%inl(jat) + cache%hinl(jat)
          end if
-         cij = cache%clist(hat)
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -cache%clist(hat)
          ! Effective charge width of j
          radj = rad(jat)
          dradj = drad(jat)
 
          ! Coulomb interaction of Gaussian charges
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_list_trans(list, kat, trans, ntr)
-         call get_damat_dir(vec, trans(:, :ntr), capi, capj, rvdw, self%kbc, gam, &
-            & cij, dG, dS, dgam, dGc, dSc)
+         dG(:) = 0.0_wp
+         dS(:, :) = 0.0_wp
+         dgam = 0.0_wp
+         dGc(:) = 0.0_wp
+         dSc(:, :) = 0.0_wp
+         fintrl = 1
+         if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec &
+               & + cache%trans(:, list%nltr(list%inltr(kat) + itr - 1))
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            call get_damat_pair(vec, self%kbc, rvdw, capi, capj, gam, cpair, &
+               & dG, dS, dgam, dGc, dSc)
+         end do
 
          ! Off-diagonal element A(i, j) and diagonal capacitance C(i, i)
          dG(:) = alpha * (p(jat) * dG + hardi * p(iat) * dGc)
@@ -1337,12 +1358,26 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
          dadL(:, :, iat) = dadL(:, :, iat) + dtmp * cache%dcndL(:, :, jat)
       end do
 
-      ! Self-images, i = j and T != 0, a single image is the atom itself
+      ! Self-images, i = j and T != 0
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      call get_list_trans(list, ist, trans, ntr)
-      call get_damat_dir(zero, trans(:, :ntr), capi, capi, rvdw, self%kbc, gam, &
-         & 0.0_wp, dG, dS, dgam, dGc, dSc)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      dG(:) = 0.0_wp
+      dS(:, :) = 0.0_wp
+      dgam = 0.0_wp
+      dGc(:) = 0.0_wp
+      dSc(:, :) = 0.0_wp
+      fintrl = 1
+      if (periodic) fintrl = int(list%inltr(ist + 1) - list%inltr(ist))
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, list%nltr(list%inltr(ist) + itr - 1))
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         call get_damat_pair(vec, self%kbc, rvdw, capi, capi, gam, cpair, &
+            & dG, dS, dgam, dGc, dSc)
+      end do
       dadL(:, :, iat) = dadL(:, :, iat) + alpha * p(iat) * (dS + hardi * dSc)
       wcni = wcni - alpha * dgam * p(iat) * 2.0_wp * radi * dradi * gam**3
 
@@ -1386,21 +1421,25 @@ subroutine get_damat_list(self, mol, list, cache, alpha, p, dlist, dadL)
       end do
    end do
    !$omp end do
-   deallocate(pos, drow, trans)
+   deallocate(pos, drow)
    !$omp end parallel
 
 end subroutine get_damat_list
 
 
-!> Lattice-summed derivatives of a Coulomb matrix element and its capacitance
-pure subroutine get_damat_dir(rij, trans, capi, capj, rvdw, kbc, gam, cij, &
-   & dG, dS, dgam, dGc, dSc)
+!> Derivatives of the capacitance-weighted Coulomb interaction and of the bond
+!> capacitance of a pair of atoms
+pure subroutine get_damat_pair(vec, kbc, rvdw, capi, capj, gam, cpair, dG, dS, &
+   & dgam, dGc, dSc)
 
-   !> Interatomic displacement vector R_j - R_i
-   real(wp), intent(in) :: rij(3)
+   !> Vector between the atoms, R_j - R_i
+   real(wp), intent(in) :: vec(3)
 
-   !> Lattice translation vectors
-   real(wp), intent(in) :: trans(:, :)
+   !> Exponent of error function in bond capacitance
+   real(wp), intent(in) :: kbc
+
+   !> Van-der-Waals radius of the pair
+   real(wp), intent(in) :: rvdw
 
    !> Bond capacitance of atom i
    real(wp), intent(in) :: capi
@@ -1408,70 +1447,49 @@ pure subroutine get_damat_dir(rij, trans, capi, capj, rvdw, kbc, gam, cij, &
    !> Bond capacitance of atom j
    real(wp), intent(in) :: capj
 
-   !> Van-der-Waals radius of the pair
-   real(wp), intent(in) :: rvdw
-
-   !> Exponent of error function in bond capacitance
-   real(wp), intent(in) :: kbc
-
    !> Effective Gaussian charge width parameter
    real(wp), intent(in) :: gam
 
-   !> Capacitance matrix element of the pair, used if it has a single image
-   real(wp), intent(in) :: cij
+   !> Capacitance of the pair
+   real(wp), intent(in) :: cpair
 
-   !> Derivative of the Coulomb matrix element w.r.t. the position of atom j
-   real(wp), intent(out) :: dG(3)
+   !> Derivative of the Coulomb matrix element w.r.t. the vector, added to
+   real(wp), intent(inout) :: dG(3)
 
-   !> Strain derivative of the Coulomb matrix element
-   real(wp), intent(out) :: dS(3, 3)
+   !> Derivative of the Coulomb matrix element w.r.t. strain, added to
+   real(wp), intent(inout) :: dS(3, 3)
 
-   !> Derivative of the Coulomb matrix element w.r.t. the charge width parameter
-   real(wp), intent(out) :: dgam
+   !> Derivative of the Coulomb matrix element w.r.t. the charge width parameter, added to
+   real(wp), intent(inout) :: dgam
 
-   !> Derivative of the pair capacitance w.r.t. the position of atom j
-   real(wp), intent(out) :: dGc(3)
+   !> Derivative of the capacitance w.r.t. the vector, added to
+   real(wp), intent(inout) :: dGc(3)
 
-   !> Strain derivative of the pair capacitance
-   real(wp), intent(out) :: dSc(3, 3)
+   !> Derivative of the capacitance w.r.t. strain, added to
+   real(wp), intent(inout) :: dSc(3, 3)
 
-   integer :: itr
-   logical :: single
-   real(wp) :: vec(3), vv(3, 3), r1, r2, cpair, coul, gexp, wa, wc
+   real(wp) :: vv(3, 3), r1, r2, coul, gexp, wa, wc
 
-   single = size(trans, 2) == 1
-   cpair = -cij
-   dG(:) = 0.0_wp
-   dS(:, :) = 0.0_wp
-   dgam = 0.0_wp
-   dGc(:) = 0.0_wp
-   dSc(:, :) = 0.0_wp
+   r2 = dot_product(vec, vec)
+   r1 = sqrt(r2)
 
-   do itr = 1, size(trans, 2)
-      vec(:) = rij + trans(:, itr)
-      r2 = vec(1)**2 + vec(2)**2 + vec(3)**2
-      r1 = sqrt(r2)
-      if (r1 < eps) cycle
-      if (.not. single) call get_cpair(kbc, cpair, r1, rvdw, capi, capj)
+   ! Coulomb interaction of Gaussian charges and its width derivative
+   coul = erf(gam * r1) / r1
+   gexp = 2.0_wp * exp(-gam * gam * r2) / sqrtpi
 
-      ! Coulomb interaction of Gaussian charges and its width derivative
-      coul = erf(gam * r1) / r1
-      gexp = 2.0_wp * exp(-gam * gam * r2) / sqrtpi
+   ! Radial derivatives of the capacitance and the element over the distance
+   wc = -sqrt(capi * capj) * kbc * exp(-(kbc * (r1 - rvdw) / rvdw)**2) &
+      & / (sqrtpi * rvdw * r1)
+   wa = -cpair * (gam * gexp - coul) / r2 - coul * wc
 
-      ! Radial derivatives of the capacitance and the element over the distance
-      wc = -sqrt(capi * capj) * kbc * exp(-(kbc * (r1 - rvdw) / rvdw)**2) &
-         & / (sqrtpi * rvdw * r1)
-      wa = -cpair * (gam * gexp - coul) / r2 - coul * wc
+   vv(:, :) = outerprod(vec, vec)
+   dG(:) = dG + wa * vec
+   dS(:, :) = dS + wa * vv
+   dgam = dgam - cpair * gexp
+   dGc(:) = dGc + wc * vec
+   dSc(:, :) = dSc + wc * vv
 
-      vv(:, :) = outerprod(vec, vec)
-      dG(:) = dG + wa * vec
-      dS(:, :) = dS + wa * vv
-      dgam = dgam - cpair * gexp
-      dGc(:) = dGc + wc * vec
-      dSc(:, :) = dSc + wc * vv
-   end do
-
-end subroutine get_damat_dir
+end subroutine get_damat_pair
 
 
 !> Capacitance matrix summed over the images of each pair
@@ -1489,12 +1507,17 @@ subroutine get_cmat(self, mol, dtrans, cmat)
    !> Capacitance matrix
    real(wp), intent(out) :: cmat(:, :)
 
-   integer :: iat, jat, izp, jzp
-   real(wp) :: rij(3), rvdw, csum, capi, capj
+   integer :: iat, jat, izp, jzp, itr, fintrl
+   logical :: periodic
+   real(wp) :: vec(3), r1, rvdw, rmax, csum, cpair, capi, capj
+
+   periodic = any(mol%periodic)
+   fintrl = 1
+   if (periodic) fintrl = size(dtrans, 2)
 
    !$omp parallel default(none) &
-   !$omp& shared(cmat, mol, self, dtrans) &
-   !$omp& private(iat, izp, jat, jzp, rij, rvdw, csum, capi, capj)
+   !$omp& shared(cmat, mol, self, dtrans, periodic, fintrl) &
+   !$omp& private(iat, izp, jat, jzp, itr, vec, r1, rvdw, rmax, csum, cpair, capi, capj)
    !$omp do schedule(guided)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -1502,9 +1525,17 @@ subroutine get_cmat(self, mol, dtrans, cmat)
       do jat = 1, iat - 1
          jzp = mol%id(jat)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
          capj = self%cap(jzp)
-         rij = mol%xyz(:, iat) - mol%xyz(:, jat)
-         call get_cpair_dir(self%kbc, rij, dtrans, rvdw, capi, capj, csum)
+         csum = 0.0_wp
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec + dtrans(:, itr)
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            csum = csum + cpair
+         end do
 
          ! Off-diagonal elements
          cmat(jat, iat) = -csum
@@ -1513,7 +1544,16 @@ subroutine get_cmat(self, mol, dtrans, cmat)
 
       ! Diagonal capacitance (interaction with images)
       rvdw = self%rvdw(izp, izp)
-      call get_cpair_dir(self%kbc, zero, dtrans, rvdw, capi, capi, csum)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      csum = 0.0_wp
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = dtrans(:, itr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         csum = csum + cpair
+      end do
       cmat(iat, iat) = csum
    end do
    !$omp end do
@@ -1530,7 +1570,7 @@ end subroutine get_cmat
 
 
 !> Capacitance matrix in the sparsity pattern of the CSR list
-subroutine get_cmat_list(self, mol, list, clist)
+subroutine get_cmat_list(self, mol, list, trans, clist)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -1541,13 +1581,17 @@ subroutine get_cmat_list(self, mol, list, clist)
    !> CSR neighbour list, half or sorted complete, diagonal first in each row
    type(csr_list), intent(in) :: list
 
+   !> Lattice translations of the images in the list
+   real(wp), intent(in) :: trans(:, :)
+
    !> Capacitance matrix in the CSR list layout
    real(wp), intent(out) :: clist(:)
 
-   integer :: iat, jat, izp, jzp, ntr, mtr
+   integer :: iat, jat, izp, jzp, itr, fintrl
    integer(i8) :: kat, kself
-   real(wp) :: rij(3), rvdw, tmp, capi, capj
-   real(wp), allocatable :: trans(:, :), diag(:)
+   logical :: periodic
+   real(wp) :: vec(3), r1, rvdw, rmax, csum, cpair, capi, capj
+   real(wp), allocatable :: diag(:)
 
    ! Thread-private array for reduction
    real(wp), allocatable :: diag_local(:)
@@ -1555,16 +1599,15 @@ subroutine get_cmat_list(self, mol, list, clist)
    ! The lower triangle of a complete list is not used
    clist(:) = 0.0_wp
    allocate(diag(mol%nat), source=0.0_wp)
-   mtr = get_max_images(list)
+   periodic = allocated(list%inltr)
 
    !$omp parallel default(none) &
-   !$omp shared(clist, mol, self, list, mtr) &
-   !$omp private(iat, izp, jat, jzp, kat, kself) &
-   !$omp private(rij, rvdw, tmp, capi, capj, trans, ntr) &
+   !$omp shared(clist, mol, self, list, trans, periodic) &
+   !$omp private(iat, izp, jat, jzp, kat, kself, itr, fintrl) &
+   !$omp private(vec, r1, rvdw, rmax, csum, cpair, capi, capj) &
    !$omp shared(diag) &
    !$omp private(diag_local)
    allocate(diag_local(mol%nat), source=0.0_wp)
-   allocate(trans(3, mtr))
    !$omp do schedule(runtime)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -1573,30 +1616,48 @@ subroutine get_cmat_list(self, mol, list, clist)
          jat = list%nlat(kat)
          jzp = mol%id(jat)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
          capj = self%cap(jzp)
-         call get_list_trans(list, kat, trans, ntr)
-         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_cpair_dir(self%kbc, rij, trans(:, :ntr), rvdw, capi, capj, tmp)
+         csum = 0.0_wp
+         fintrl = 1
+         if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec &
+               & + trans(:, list%nltr(list%inltr(kat) + itr - 1))
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            csum = csum + cpair
+         end do
 
          ! Off-diagonal elements
-         clist(kat) = -tmp
+         clist(kat) = -csum
          ! Diagonal elements
-         diag_local(iat) = diag_local(iat) + tmp
-         diag_local(jat) = diag_local(jat) + tmp
+         diag_local(iat) = diag_local(iat) + csum
+         diag_local(jat) = diag_local(jat) + csum
       end do
 
       ! diagonal capacitance (interaction with images)
       kself = list%inl(iat)
       rvdw = self%rvdw(izp, izp)
-      call get_list_trans(list, kself, trans, ntr)
-      call get_cpair_dir(self%kbc, zero, trans(:, :ntr), rvdw, capi, capi, tmp)
-      diag_local(iat) = diag_local(iat) + tmp
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      fintrl = 1
+      if (periodic) fintrl = int(list%inltr(kself + 1) - list%inltr(kself))
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = trans(:, list%nltr(list%inltr(kself) + itr - 1))
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         diag_local(iat) = diag_local(iat) + cpair
+      end do
    end do
    !$omp end do
    !$omp critical (get_cmat_list_)
    diag(:) = diag(:) + diag_local(:)
    !$omp end critical (get_cmat_list_)
-   deallocate(diag_local, trans)
+   deallocate(diag_local)
    !$omp end parallel
 
    do iat = 1, mol%nat
@@ -1636,45 +1697,6 @@ pure subroutine get_cpair(kbc, cpair, r1, rvdw, capi, capj)
 end subroutine get_cpair
 
 
-!> Bond capacitance of an atom pair summed over lattice translations
-subroutine get_cpair_dir(kbc, rij, trans, rvdw, capi, capj, cpair)
-
-   !> Exponent of error function in bond capacitance
-   real(wp), intent(in) :: kbc
-
-   !> Interatomic displacement vector
-   real(wp), intent(in) :: rij(3)
-
-   !> Lattice translation vectors
-   real(wp), intent(in) :: trans(:, :)
-
-   !> Van-der-Waals radius of the pair
-   real(wp), intent(in) :: rvdw
-
-   !> Bond capacitance of atom i
-   real(wp), intent(in) :: capi
-
-   !> Bond capacitance of atom j
-   real(wp), intent(in) :: capj
-
-   !> Lattice-summed bond capacitance of the pair
-   real(wp), intent(out) :: cpair
-
-   integer :: itr
-   real(wp) :: vec(3), r1, tmp
-
-   cpair = 0.0_wp
-   do itr = 1, size(trans, 2)
-      vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
-      if (r1 < eps) cycle
-      call get_cpair(kbc, tmp, r1, rvdw, capi, capj)
-      cpair = cpair + tmp
-   end do
-
-end subroutine get_cpair_dir
-
-
 !> Derivatives of the bond capacitance of an atom pair
 pure subroutine get_dcpair(kbc, vec, rvdw, capi, capj, dgpair, dspair)
 
@@ -1712,50 +1734,6 @@ pure subroutine get_dcpair(kbc, vec, rvdw, capi, capj, dgpair, dspair)
    dspair = outerprod(vec, dgpair)
 
 end subroutine get_dcpair
-
-
-!> Bond capacitance derivatives of an atom pair summed over lattice translations
-subroutine get_dcpair_dir(kbc, rij, trans, rvdw, capi, capj, dgpair, dspair)
-
-   !> Exponent of error function in bond capacitance
-   real(wp), intent(in) :: kbc
-
-   !> Interatomic displacement vector
-   real(wp), intent(in) :: rij(3)
-
-   !> Lattice translation vectors
-   real(wp), intent(in) :: trans(:, :)
-
-   !> Van-der-Waals radius of the pair
-   real(wp), intent(in) :: rvdw
-
-   !> Bond capacitance of atom i
-   real(wp), intent(in) :: capi
-
-   !> Bond capacitance of atom j
-   real(wp), intent(in) :: capj
-
-   !> Lattice-summed position derivative of the bond capacitance
-   real(wp), intent(out) :: dgpair(3)
-
-   !> Lattice-summed strain derivative of the bond capacitance
-   real(wp), intent(out) :: dspair(3, 3)
-
-   integer :: itr
-   real(wp) :: r1, dgtmp(3), dstmp(3, 3), vec(3)
-
-   dgpair(:) = 0.0_wp
-   dspair(:, :) = 0.0_wp
-   do itr = 1, size(trans, 2)
-      vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
-      if (r1 < eps) cycle
-      call get_dcpair(kbc, vec, rvdw, capi, capj, dgtmp, dstmp)
-      dgpair(:) = dgpair + dgtmp
-      dspair(:, :) = dspair + dstmp
-   end do
-
-end subroutine get_dcpair_dir
 
 
 !> Add alpha p^T (dA/dR q) + beta p^T dx/dR at the cached charges q
@@ -1842,11 +1820,12 @@ subroutine get_grad_dense(self, mol, cache, p, gradient, sigma, alpha, beta)
    !> Scaling factor of the electronegativity derivatives
    real(wp), intent(in) :: beta
 
-   integer :: iat, jat, izp, jzp
-   real(wp) :: vec(3), gam, capi, capj, dgam, rvdw, ctmp
+   integer :: iat, jat, izp, jzp, itr, fintrl
+   logical :: periodic
+   real(wp) :: vec(3), r1, gam, capi, capj, dgam, rvdw, rmax, cpair, ctmp
    real(wp) :: radi, radj, dradi, dradj, dG(3), dS(3, 3), norm_cn
    real(wp) :: dGc(3), dSc(3, 3)
-   real(wp) :: W_ii, W_jj, W_ij, hardi, hardj, wcap
+   real(wp) :: W_ii, W_jj, aWij, hardi, hardj, wcap
    real(wp), allocatable :: gradient_local(:, :), sigma_local(:, :)
    real(wp), allocatable :: qlocacc(:), cnacc(:), v(:)
    real(wp), allocatable :: qlocacc_local(:), cnacc_local(:)
@@ -1858,12 +1837,15 @@ subroutine get_grad_dense(self, mol, cache, p, gradient, sigma, alpha, beta)
    allocate(v(mol%nat))
    call symv(cache%cmat, p, v, alpha=1.0_wp, beta=0.0_wp, &
       & uplo="l")
+   periodic = any(mol%periodic)
+   fintrl = 1
+   if (periodic) fintrl = size(cache%trans, 2)
 
    !$omp parallel default(none) &
-   !$omp shared(cache, mol, self, p, v, alpha, beta) &
-   !$omp private(iat, izp, jat, jzp, gam, vec, radi, radj, dradi, dradj, dG) &
+   !$omp shared(cache, mol, self, p, v, alpha, beta, periodic, fintrl) &
+   !$omp private(iat, izp, jat, jzp, itr, gam, vec, r1, radi, radj, dradi, dradj, dG) &
    !$omp private(dS, dGc, dSc, norm_cn) &
-   !$omp private(W_ii, W_jj, W_ij, capi, capj, rvdw, dgam, ctmp) &
+   !$omp private(W_ii, W_jj, aWij, capi, capj, rvdw, rmax, cpair, dgam, ctmp) &
    !$omp private(hardi, hardj, wcap) &
    !$omp shared(gradient, sigma, cnacc, qlocacc) &
    !$omp private(gradient_local, sigma_local, cnacc_local, qlocacc_local)
@@ -1887,49 +1869,74 @@ subroutine get_grad_dense(self, mol, cache, p, gradient, sigma, alpha, beta)
          jzp = mol%id(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
          W_jj = p(jat) * cache%vrhs(jat)
-         W_ij = p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat)
+         aWij = alpha * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
 
          norm_cn = 1.0_wp / self%avg_cn(jzp)
          radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * cache%cn(jat) * norm_cn)
          dradj = -self%kcnrad(jzp) * norm_cn * radj
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
 
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
-
-         ! 1. Coulomb and capacitance matrix element derivatives
-         call get_damat_dir(vec, cache%dtrans, capi, capj, rvdw, self%kbc, gam, &
-            & cache%cmat(jat, iat), dG, dS, dgam, dGc, dSc)
-         cnacc_local(iat) = cnacc_local(iat) &
-            & - dgam * radi * dradi * gam**3 * W_ij * alpha
-         cnacc_local(jat) = cnacc_local(jat) &
-            & - dgam * radj * dradj * gam**3 * W_ij * alpha
-         gradient_local(:, iat) = gradient_local(:, iat) - dG * W_ij * alpha
-         gradient_local(:, jat) = gradient_local(:, jat) + dG * W_ij * alpha
-         sigma_local(:, :) = sigma_local(:, :) + dS * W_ij * alpha
-
-         ! 2. Diagonal capacitances C_ii and C_jj and the electronegativity
          hardj = self%eta(jzp) + self%kqeta_pre &
             & * tanh(self%kqeta(jzp) * cache%qloc(jat)) + sqrt2pi / radj
          wcap = alpha * (hardi * W_ii + hardj * W_jj) &
             & + beta * (p(iat) - p(jat)) * (cache%xtmp(iat) - cache%xtmp(jat))
-         gradient_local(:, iat) = gradient_local(:, iat) - wcap * dGc
-         gradient_local(:, jat) = gradient_local(:, jat) + wcap * dGc
-         sigma_local(:, :) = sigma_local(:, :) + wcap * dSc
+
+         dG(:) = 0.0_wp
+         dS(:, :) = 0.0_wp
+         dgam = 0.0_wp
+         dGc(:) = 0.0_wp
+         dSc(:, :) = 0.0_wp
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -cache%cmat(jat, iat)
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec + cache%trans(:, itr)
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+
+            ! 1. Coulomb and capacitance matrix element derivatives
+            call get_damat_pair(vec, self%kbc, rvdw, capi, capj, gam, cpair, &
+               & dG, dS, dgam, dGc, dSc)
+         end do
+
+         ! 2. Diagonal capacitances C_ii and C_jj and the electronegativity
+         dG(:) = aWij * dG + wcap * dGc
+         gradient_local(:, iat) = gradient_local(:, iat) - dG
+         gradient_local(:, jat) = gradient_local(:, jat) + dG
+         sigma_local(:, :) = sigma_local + aWij * dS + wcap * dSc
+         cnacc_local(iat) = cnacc_local(iat) - dgam * radi * dradi * gam**3 * aWij
+         cnacc_local(jat) = cnacc_local(jat) - dgam * radj * dradj * gam**3 * aWij
       end do
 
-      ! 3. Self-images, i = j and T != 0, a single image is the atom itself. They
-      ! only enter C_ii and cancel in the electronegativity
+      ! 3. Self-images, i = j and T != 0. They only enter C_ii and cancel in the
+      ! electronegativity
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      call get_damat_dir(zero, cache%dtrans, capi, capi, rvdw, self%kbc, gam, &
-         & 0.0_wp, dG, dS, dgam, dGc, dSc)
-      sigma_local(:, :) = sigma_local(:, :) + alpha * W_ii * (dS + hardi * dSc)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      dG(:) = 0.0_wp
+      dS(:, :) = 0.0_wp
+      dgam = 0.0_wp
+      dGc(:) = 0.0_wp
+      dSc(:, :) = 0.0_wp
+      ctmp = 0.0_wp
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, itr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         call get_damat_pair(vec, self%kbc, rvdw, capi, capi, gam, cpair, &
+            & dG, dS, dgam, dGc, dSc)
+         ctmp = ctmp + cpair
+      end do
+      sigma_local(:, :) = sigma_local + alpha * W_ii * (dS + hardi * dSc)
       cnacc_local(iat) = cnacc_local(iat) &
          & - dgam * 2.0_wp * radi * dradi * gam**3 * W_ii * alpha
 
       ! Apply self-image correction to potential v(iat) before weight calculation
-      call get_cpair_dir(self%kbc, zero, cache%dtrans, rvdw, capi, capi, ctmp)
       v(iat) = v(iat) - ctmp * p(iat)
 
       ! Diagonal contributions to weights
@@ -1958,10 +1965,10 @@ subroutine get_grad_dense(self, mol, cache, p, gradient, sigma, alpha, beta)
    deallocate(gradient_local, sigma_local, cnacc_local, qlocacc_local)
    !$omp end parallel
 
-   call self%ncoord%add_coordination_number_derivs(mol, cache%cntrans, cnacc, &
+   call self%ncoord%add_coordination_number_derivs(mol, cache%trans, cnacc, &
       & gradient, sigma)
    if (allocated(self%ncoord_en)) then
-      call self%ncoord_en%add_coordination_number_derivs(mol, cache%cntrans, &
+      call self%ncoord_en%add_coordination_number_derivs(mol, cache%trans, &
          & qlocacc, gradient, sigma)
    end if
 
@@ -2000,13 +2007,14 @@ subroutine get_grad_list(self, mol, list, cache, p, gradient, sigma, &
    !> Scaling factor of the electronegativity derivatives
    real(wp), intent(in) :: beta
 
-   integer :: iat, jat, izp, jzp, ntr, mtr
+   integer :: iat, jat, izp, jzp, itr, fintrl
    integer(i8) :: kat, kself
-   real(wp) :: rij(3), gam, capi, capj, dgam, rvdw, ctmp
+   logical :: periodic
+   real(wp) :: vec(3), r1, gam, capi, capj, dgam, rvdw, rmax, cpair, ctmp
    real(wp) :: radi, radj, dradi, dradj, dG(3), dS(3, 3), norm_cn
    real(wp) :: dGc(3), dSc(3, 3)
-   real(wp) :: W_ii, W_jj, W_ij, hardi, hardj, wcap
-   real(wp), allocatable :: qlocacc(:), cnacc(:), v(:), trans(:, :)
+   real(wp) :: W_ii, W_jj, aWij, hardi, hardj, wcap
+   real(wp), allocatable :: qlocacc(:), cnacc(:), v(:)
 
    ! Thread-private arrays for reduction
    real(wp), allocatable :: gradient_local(:, :), sigma_local(:, :)
@@ -2017,19 +2025,18 @@ subroutine get_grad_list(self, mol, list, cache, p, gradient, sigma, &
    cnacc = 0.0_wp
 
    allocate(v(mol%nat))
-   call csr_matvec(mol%nat, cache%clist, list, p, v)
-   mtr = get_max_images(list)
+   call spsymv_csr(mol%nat, cache%clist, list%inl, list%nlat, p, v, uplo="u")
+   periodic = allocated(list%inltr)
 
    !$omp parallel default(none) &
-   !$omp shared(cache, mol, self, list, p, v, alpha, beta, mtr) &
-   !$omp private(iat, izp, jat, jzp, kat, kself, trans, ntr) &
-   !$omp private(gam, rij, radi, radj, dradi, dradj, dG) &
+   !$omp shared(cache, mol, self, list, p, v, alpha, beta, periodic) &
+   !$omp private(iat, izp, jat, jzp, kat, kself, itr, fintrl) &
+   !$omp private(gam, vec, r1, radi, radj, dradi, dradj, dG) &
    !$omp private(dS, dGc, dSc, norm_cn) &
-   !$omp private(W_ii, W_jj, W_ij, hardi, hardj, wcap, capi, capj, rvdw) &
-   !$omp private(dgam, ctmp) &
+   !$omp private(W_ii, W_jj, aWij, hardi, hardj, wcap, capi, capj, rvdw) &
+   !$omp private(rmax, cpair, dgam, ctmp) &
    !$omp shared(gradient, sigma, cnacc, qlocacc) &
    !$omp private(gradient_local, sigma_local, cnacc_local, qlocacc_local)
-   allocate(trans(3, mtr))
    allocate(gradient_local(3, mol%nat), sigma_local(3, 3), source=0.0_wp)
    allocate(cnacc_local(mol%nat), qlocacc_local(mol%nat), source=0.0_wp)
    !$omp do schedule(runtime)
@@ -2050,52 +2057,80 @@ subroutine get_grad_list(self, mol, list, cache, p, gradient, sigma, &
          jzp = mol%id(jat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
          W_jj = p(jat) * cache%vrhs(jat)
-         W_ij = p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat)
+         aWij = alpha * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
 
          norm_cn = 1.0_wp / self%avg_cn(jzp)
          radj = self%rad(jzp) * exp(-self%kcnrad(jzp) * cache%cn(jat) * norm_cn)
          dradj = -self%kcnrad(jzp) * norm_cn * radj
          gam = 1.0_wp / sqrt(radi**2 + radj**2)
 
-         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-         call get_list_trans(list, kat, trans, ntr)
-
-         ! 1. Coulomb and capacitance matrix element derivatives
-         call get_damat_dir(rij, trans(:, :ntr), capi, capj, rvdw, self%kbc, gam, &
-            & cache%clist(kat), dG, dS, dgam, dGc, dSc)
-         cnacc_local(iat) = cnacc_local(iat) &
-            & - dgam * radi * dradi * gam**3 * W_ij * alpha
-         cnacc_local(jat) = cnacc_local(jat) &
-            & - dgam * radj * dradj * gam**3 * W_ij * alpha
-         gradient_local(:, iat) = gradient_local(:, iat) - dG * W_ij * alpha
-         gradient_local(:, jat) = gradient_local(:, jat) + dG * W_ij * alpha
-         sigma_local(:, :) = sigma_local(:, :) + dS * W_ij * alpha
-
-         ! 2. Diagonal capacitances C_ii and C_jj and the electronegativity
          hardj = self%eta(jzp) + self%kqeta_pre &
             & * tanh(self%kqeta(jzp) * cache%qloc(jat)) + sqrt2pi / radj
          wcap = alpha * (hardi * W_ii + hardj * W_jj) &
             & + beta * (p(iat) - p(jat)) * (cache%xtmp(iat) - cache%xtmp(jat))
-         gradient_local(:, iat) = gradient_local(:, iat) - wcap * dGc
-         gradient_local(:, jat) = gradient_local(:, jat) + wcap * dGc
-         sigma_local(:, :) = sigma_local(:, :) + wcap * dSc
+
+         dG(:) = 0.0_wp
+         dS(:, :) = 0.0_wp
+         dgam = 0.0_wp
+         dGc(:) = 0.0_wp
+         dSc(:, :) = 0.0_wp
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -cache%clist(kat)
+         fintrl = 1
+         if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+         do itr = 1, fintrl
+            vec(:) = mol%xyz(:, jat) - mol%xyz(:, iat)
+            if (periodic) vec(:) = vec &
+               & + cache%trans(:, list%nltr(list%inltr(kat) + itr - 1))
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+
+            ! 1. Coulomb and capacitance matrix element derivatives
+            call get_damat_pair(vec, self%kbc, rvdw, capi, capj, gam, cpair, &
+               & dG, dS, dgam, dGc, dSc)
+         end do
+
+         ! 2. Diagonal capacitances C_ii and C_jj and the electronegativity
+         dG(:) = aWij * dG + wcap * dGc
+         gradient_local(:, iat) = gradient_local(:, iat) - dG
+         gradient_local(:, jat) = gradient_local(:, jat) + dG
+         sigma_local(:, :) = sigma_local + aWij * dS + wcap * dSc
+         cnacc_local(iat) = cnacc_local(iat) - dgam * radi * dradi * gam**3 * aWij
+         cnacc_local(jat) = cnacc_local(jat) - dgam * radj * dradj * gam**3 * aWij
       end do
 
-      ! 3. Self-images, i = j and T != 0, a single image is the atom itself. They
-      ! only enter C_ii and cancel in the electronegativity
+      ! 3. Self-images, i = j and T != 0. They only enter C_ii and cancel in the
+      ! electronegativity
       kself = list%inl(iat)
-      call get_list_trans(list, kself, trans, ntr)
       gam = 1.0_wp / sqrt(2.0_wp * radi**2)
       rvdw = self%rvdw(izp, izp)
-      call get_damat_dir(zero, trans(:, :ntr), capi, capi, rvdw, self%kbc, gam, &
-         & 0.0_wp, dG, dS, dgam, dGc, dSc)
-      sigma_local(:, :) = sigma_local(:, :) + alpha * W_ii * (dS + hardi * dSc)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      dG(:) = 0.0_wp
+      dS(:, :) = 0.0_wp
+      dgam = 0.0_wp
+      dGc(:) = 0.0_wp
+      dSc(:, :) = 0.0_wp
+      ctmp = 0.0_wp
+      fintrl = 1
+      if (periodic) fintrl = int(list%inltr(kself + 1) - list%inltr(kself))
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, list%nltr(list%inltr(kself) + itr - 1))
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         call get_damat_pair(vec, self%kbc, rvdw, capi, capi, gam, cpair, &
+            & dG, dS, dgam, dGc, dSc)
+         ctmp = ctmp + cpair
+      end do
+      sigma_local(:, :) = sigma_local + alpha * W_ii * (dS + hardi * dSc)
       cnacc_local(iat) = cnacc_local(iat) &
          & - dgam * 2.0_wp * radi * dradi * gam**3 * W_ii * alpha
 
       ! Apply self-image correction to potential v(iat) before weight calculation
-      call get_cpair_dir(self%kbc, zero, trans(:, :ntr), rvdw, capi, capi, ctmp)
       v(iat) = v(iat) - ctmp * p(iat)
 
       ! Diagonal contributions to weights
@@ -2121,65 +2156,22 @@ subroutine get_grad_list(self, mol, list, cache, p, gradient, sigma, &
    cnacc(:) = cnacc(:) + cnacc_local(:)
    qlocacc(:) = qlocacc(:) + qlocacc_local(:)
    !$omp end critical (get_grad_list_)
-   deallocate(gradient_local, sigma_local, cnacc_local, qlocacc_local, trans)
+   deallocate(gradient_local, sigma_local, cnacc_local, qlocacc_local)
    !$omp end parallel
 
-   call self%ncoord%add_coordination_number_derivs_list(mol, cache%cntrans, cnacc, &
+   call self%ncoord%add_coordination_number_derivs_list(mol, cache%trans, cnacc, &
       & gradient, sigma, list)
    if (allocated(self%ncoord_en)) then
-      call self%ncoord_en%add_coordination_number_derivs_list(mol, cache%cntrans, &
+      call self%ncoord_en%add_coordination_number_derivs_list(mol, cache%trans, &
          & qlocacc, gradient, sigma, list)
    end if
 
 end subroutine get_grad_list
 
 
-!> Second derivative of the bond capacitance w.r.t. the distance vector
-subroutine get_d2cpair(kbc, vec, rvdw, capi, capj, d2cpair)
-
-   !> Bond capacitance exponent
-   real(wp), intent(in) :: kbc
-
-   !> Vector between atoms
-   real(wp), intent(in) :: vec(3)
-
-   !> Van der Waals distance
-   real(wp), intent(in) :: rvdw
-
-   !> Bond capacitance of atom i
-   real(wp), intent(in) :: capi
-
-   !> Bond capacitance of atom j
-   real(wp), intent(in) :: capj
-
-   !> Second derivative w.r.t. the distance vector (3 × 3)
-   real(wp), intent(out) :: d2cpair(3, 3)
-
-   real(wp) :: r1, arg, dtmp, dtmp1, r2
-   integer :: ic, jc
-
-   d2cpair(:, :) = 0.0_wp
-
-   r1 = norm2(vec)
-   r2 = r1 * r1
-   ! Capacitance of bond between atom i and j
-   arg = -(kbc * (r1 - rvdw) / rvdw)**2
-   dtmp = -sqrt(capi * capj) * kbc * exp(arg) / (sqrtpi * rvdw)
-   dtmp1 = - 2.0_wp * kbc * kbc * (r1 - rvdw) / (rvdw * rvdw)
-
-   do ic = 1, 3
-      do jc = 1, 3
-         d2cpair(jc, ic) = dtmp * (dtmp1 - 1.0_wp / r1) * vec(ic) * vec(jc) / r2
-      end do
-      d2cpair(ic, ic) = d2cpair(ic, ic) + dtmp / r1
-   end do
-
-end subroutine get_d2cpair
-
-
 !> Explicit part of the molecular nuclear Hessian
-subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
-   & elst, alpha, beta)
+subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, &
+   & dsigmadL, error, alpha, beta)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -2196,11 +2188,11 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
    !> Molecular nuclear Hessian
    real(wp), intent(inout) :: hessian(:, :)
 
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
-
-   !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Optional Coulomb matrix prefactor
    real(wp), intent(in), optional :: alpha
@@ -2214,15 +2206,15 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
       return
    end if
 
-   call add_explicit_hessian(self, mol, cache, p, hessian, error, elst=elst, &
+   call add_explicit_hessian(self, mol, cache, p, hessian, dsigmadL, &
       & alphain=alpha, betain=beta)
 
 end subroutine get_explicit_hessian_dense
 
 
 !> Explicit part of the molecular nuclear Hessian on a neighborlist
-subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, &
-   & list, elst, alpha, beta)
+subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, &
+   & dsigmadL, error, list, alpha, beta)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -2239,14 +2231,14 @@ subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, &
    !> Molecular nuclear Hessian in compressed storage with allocated blocks
    type(mchrg_hessian), intent(inout) :: hessian
 
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
    !> Sorted complete CSR neighbour list
    type(csr_list), intent(in) :: list
-
-   !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Optional Coulomb matrix prefactor
    real(wp), intent(in), optional :: alpha
@@ -2255,6 +2247,10 @@ subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, &
    real(wp), intent(in), optional :: beta
 
    integer(i8), allocatable :: tpos(:)
+
+   ! The list needs the images of its pairs for periodic systems
+   call check_list(self, mol, list, error)
+   if (allocated(error)) return
 
    if (.not. list%complete) then
       call fatal_error(error, "The Hessian on a neighborlist requires a sorted "// &
@@ -2301,15 +2297,15 @@ subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, &
       end if
    end if
 
-   call get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, &
-      & error, elst=elst, alphain=alpha, betain=beta)
+   call add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
+      & dsigmadL, error, alphain=alpha, betain=beta)
 
 end subroutine get_explicit_hessian_list
 
 
 !> Explicit part of the nuclear Hessian summed over the images of each pair
-subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
-   & elst, alphain, betain)
+subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
+   & dsigmadL, alphain, betain)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -2326,11 +2322,8 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
    !> Nuclear Hessian
    real(wp), intent(inout) :: hessian(:,:)
 
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Strain Hessian
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
 
    !> Alpha parameter
    real(wp), intent(in), optional :: alphain
@@ -2339,14 +2332,14 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
    real(wp), intent(in), optional :: betain
 
    real(wp) :: alpha, beta
-   real(wp) :: el4(3, 3, 3, 3), el9(9, 9), elst_local(3, 3, 3, 3)
+   real(wp) :: hess9(9, 9), dsigmadL_local(3, 3, 3, 3), sigma(3, 3), sigma_local(3, 3)
    real(wp), allocatable :: mlcn(:, :, :), mlq(:, :, :), mlcn_local(:, :, :)
    real(wp), allocatable :: mlq_local(:, :, :), wcapa(:), wcna(:), wqa(:)
-   real(wp) :: sk_ij(3, 3), sk_ji(3, 3), sq_ij(3, 3), sq_ji(3, 3)
-   real(wp) :: tvec(3), d2c(3, 3), dgc(3), dsc(3, 3), field(3)
-   integer :: itr
-   integer :: iat, jat, izp, jzp, ii, jj
-   real(wp) :: rij(3), norm_cn_i, radi, dradi, d2radi, capi, capj, rvdw
+   real(wp) :: dgc(3), dsc(3, 3), field(3)
+   integer :: iat, jat, izp, jzp, ii, jj, itr, fintrl
+   logical :: periodic
+   real(wp) :: vec(3), rij(3), r1, norm_cn_i, radi, dradi, d2radi, capi, capj
+   real(wp) :: rvdw, rmax, cpair
    real(wp) :: tqeta, hardi, dhdcni, d2hdcni2, detai, d2etai, ctmp
    real(wp) :: W_ii, aWij, wcap_sum, cij, wcni, wcnj, wqloci, wqlocj
    real(wp) :: cni, cnj, kii, kjj, kij
@@ -2373,7 +2366,7 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
    allocate(dcnacc(3, mol%nat, mol%nat), dqlocacc(3, mol%nat, mol%nat), &
       & source=0.0_wp)
    allocate(mlcn(3, 3, mol%nat), mlq(3, 3, mol%nat), source=0.0_wp)
-   el4(:, :, :, :) = 0.0_wp
+   sigma(:, :) = 0.0_wp
    allocate(diagonal(3, 3, mol%nat), dcndiag(3, mol%nat), &
       & dqlocdiag(3, mol%nat), source=0.0_wp)
    allocate(d2cnacc(mol%nat, mol%nat), d2cndiag(mol%nat), d2qlocacc(mol%nat), &
@@ -2382,11 +2375,16 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
       & wcn(mol%nat), wqloc(mol%nat), source=0.0_wp)
    allocate(wcapa(mol%nat), wcna(mol%nat), wqa(mol%nat), source=0.0_wp)
 
+   periodic = any(mol%periodic)
+   fintrl = 1
+   if (periodic) fintrl = size(cache%trans, 2)
+
    ! Precompute atomic radii, hardness derivatives, and diagonal weights
    !$omp parallel do default(none) schedule(runtime) &
    !$omp shared(cache, mol, self, p, v, alpha, beta, cnacc, qlocacc, d2cndiag) &
    !$omp shared(d2qlocacc, radius, rdrad, drdrad, wcap, wcn, wqloc) &
-   !$omp shared(wcapa, wcna, wqa) &
+   !$omp shared(wcapa, wcna, wqa, periodic, fintrl) &
+   !$omp private(itr, vec, r1, rmax, cpair) &
    !$omp private(iat, izp, norm_cn_i, radi, dradi, d2radi, tqeta, hardi, dhdcni) &
    !$omp private(d2hdcni2, detai, d2etai, W_ii, cij, capi, rvdw, ctmp)
    do iat = 1, mol%nat
@@ -2407,7 +2405,16 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
       ! The capacitance to the own images cancels in the electronegativity term
       capi = self%cap(izp)
       rvdw = self%rvdw(izp, izp)
-      call get_cpair_dir(self%kbc, zero, cache%dtrans, rvdw, capi, capi, ctmp)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      ctmp = 0.0_wp
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, itr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         ctmp = ctmp + cpair
+      end do
       v(iat) = v(iat) - ctmp * p(iat)
 
       W_ii = p(iat) * cache%vrhs(iat)
@@ -2435,20 +2442,21 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
    !$omp parallel default(none) &
    !$omp shared(cache, mol, self, p, alpha, beta, radius, rdrad, drdrad, wcap) &
    !$omp shared(wcn, wqloc, hessian, dcnacc, dqlocacc, d2cnacc) &
-   !$omp private(iat, jat, izp, jzp, ii, jj, rij, capi, capj, rvdw) &
+   !$omp private(iat, jat, izp, jzp, ii, jj, itr, vec, rij, r1, capi, capj) &
+   !$omp private(rvdw, rmax, cpair, dgc, dsc, field) shared(v, periodic, fintrl) &
    !$omp private(W_ii, aWij, wcap_sum, wcni, wcnj, wqloci, wqlocj, cni, cnj) &
    !$omp private(gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, d2pair) &
    !$omp shared(diagonal, dcndiag, dqlocdiag, cnacc, d2cndiag) &
    !$omp private(diagonal_local, dcndiag_local, dqlocdiag_local) &
    !$omp private(cnacc_local, d2cndiag_local) &
-   !$omp shared(el4, mlcn, mlq, wcapa, wcna, wqa) &
-   !$omp private(elst_local, mlcn_local, mlq_local, sk_ij, sk_ji, sq_ij, sq_ji) &
-   !$omp private(itr, tvec, d2c, dgc, dsc, field)
+   !$omp shared(dsigmadL, sigma, mlcn, mlq, wcapa, wcna, wqa) &
+   !$omp private(dsigmadL_local, sigma_local, mlcn_local, mlq_local)
    allocate(diagonal_local(3, 3, mol%nat), dcndiag_local(3, mol%nat), &
       & dqlocdiag_local(3, mol%nat), source=0.0_wp)
    allocate(cnacc_local(mol%nat), d2cndiag_local(mol%nat), source=0.0_wp)
    allocate(mlcn_local(3, 3, mol%nat), mlq_local(3, 3, mol%nat), source=0.0_wp)
-   elst_local(:, :, :, :) = 0.0_wp
+   dsigmadL_local(:, :, :, :) = 0.0_wp
+   sigma_local(:, :) = 0.0_wp
    !$omp do schedule(runtime)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -2460,6 +2468,7 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
          jj = 3 * (jat - 1)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
 
          aWij = alpha * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
          wcap_sum = wcap(iat) + wcap(jat) &
@@ -2470,86 +2479,94 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
          wqlocj = wqloc(jat) - beta * self%kqchi(jzp) * p(iat)
 
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
-
-         call get_hessian_pair(rij, cache%dtrans, self%kbc, rvdw, capi, capj, &
-            & radius(iat), radius(jat), rdrad(iat), rdrad(jat), &
-            & drdrad(iat), drdrad(jat), cache%cmat(jat, iat), aWij, wcap_sum, &
-            & wcni, wcnj, wqloci, wqlocj, d2pair, &
-            & cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
-            & elst_local, sk_ij, sk_ji, sq_ij, sq_ji)
-
-         ! Capacitance derivative with the potential of the external field, which
-         ! depends on the pair vector in the reference cell
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -cache%cmat(jat, iat)
          if (allocated(cache%efield)) then
-            call get_dcpair_dir(self%kbc, rij, cache%dtrans, rvdw, capi, capj, &
-               & dgc, dsc)
             field(:) = beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield
-            d2pair(:, :) = d2pair + get_field_block(dgc, field)
-            call add_field_strain(dsc, outerprod(field, rij), elst_local)
          end if
 
-         mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + sk_ij
-         mlcn_local(:, :, jat) = mlcn_local(:, :, jat) + sk_ji
-         mlq_local(:, :, iat) = mlq_local(:, :, iat) + sq_ij
-         mlq_local(:, :, jat) = mlq_local(:, :, jat) + sq_ji
+         do itr = 1, fintrl
+            vec(:) = rij
+            if (periodic) vec(:) = vec + cache%trans(:, itr)
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            call get_hessian_pair(vec, self%kbc, rvdw, capi, capj, &
+               & radius(iat), radius(jat), rdrad(iat), rdrad(jat), &
+               & drdrad(iat), drdrad(jat), -cpair, aWij, wcap_sum, &
+               & wcni, wcnj, wqloci, wqlocj, &
+               & d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
+               & dsigmadL_local, sigma_local)
 
-         hessian(ii+1:ii+3, jj+1:jj+3) = hessian(ii+1:ii+3, jj+1:jj+3) - d2pair
-         hessian(jj+1:jj+3, ii+1:ii+3) = hessian(jj+1:jj+3, ii+1:ii+3) - d2pair
-         diagonal_local(:, :, iat) = diagonal_local(:, :, iat) + d2pair
-         diagonal_local(:, :, jat) = diagonal_local(:, :, jat) + d2pair
+            ! Capacitance derivative with the potential of the external field, which
+            ! depends on the pair vector in the reference cell
+            if (allocated(cache%efield)) then
+               call get_dcpair(self%kbc, vec, rvdw, capi, capj, dgc, dsc)
+               d2pair(:, :) = d2pair + outerprod(dgc, field) + outerprod(field, dgc)
+               call add_field_strain(dsc, outerprod(field, rij), dsigmadL_local)
+            end if
 
-         cnacc_local(iat) = cnacc_local(iat) + cni
-         cnacc_local(jat) = cnacc_local(jat) + cnj
+            mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + outerprod(gk_ij, vec)
+            mlcn_local(:, :, jat) = mlcn_local(:, :, jat) + outerprod(gk_ji, vec)
+            mlq_local(:, :, iat) = mlq_local(:, :, iat) + outerprod(gq_ij, vec)
+            mlq_local(:, :, jat) = mlq_local(:, :, jat) + outerprod(gq_ji, vec)
 
-         dcnacc(:, jat, iat) = dcnacc(:, jat, iat) + gk_ij
-         dcndiag_local(:, iat) = dcndiag_local(:, iat) - gk_ij
-         dcndiag_local(:, jat) = dcndiag_local(:, jat) + gk_ji
-         dcnacc(:, iat, jat) = dcnacc(:, iat, jat) - gk_ji
+            hessian(ii+1:ii+3, jj+1:jj+3) = hessian(ii+1:ii+3, jj+1:jj+3) - d2pair
+            hessian(jj+1:jj+3, ii+1:ii+3) = hessian(jj+1:jj+3, ii+1:ii+3) - d2pair
+            diagonal_local(:, :, iat) = diagonal_local(:, :, iat) + d2pair
+            diagonal_local(:, :, jat) = diagonal_local(:, :, jat) + d2pair
 
-         dqlocacc(:, jat, iat) = dqlocacc(:, jat, iat) + gq_ij
-         dqlocdiag_local(:, iat) = dqlocdiag_local(:, iat) - gq_ij
-         dqlocdiag_local(:, jat) = dqlocdiag_local(:, jat) + gq_ji
-         dqlocacc(:, iat, jat) = dqlocacc(:, iat, jat) - gq_ji
+            cnacc_local(iat) = cnacc_local(iat) + cni
+            cnacc_local(jat) = cnacc_local(jat) + cnj
 
-         d2cndiag_local(iat) = d2cndiag_local(iat) + kii
-         d2cndiag_local(jat) = d2cndiag_local(jat) + kjj
-         d2cnacc(iat, jat) = d2cnacc(iat, jat) + kij
-         d2cnacc(jat, iat) = d2cnacc(jat, iat) + kij
+            dcnacc(:, jat, iat) = dcnacc(:, jat, iat) + gk_ij
+            dcndiag_local(:, iat) = dcndiag_local(:, iat) - gk_ij
+            dcndiag_local(:, jat) = dcndiag_local(:, jat) + gk_ji
+            dcnacc(:, iat, jat) = dcnacc(:, iat, jat) - gk_ji
+
+            dqlocacc(:, jat, iat) = dqlocacc(:, jat, iat) + gq_ij
+            dqlocdiag_local(:, iat) = dqlocdiag_local(:, iat) - gq_ij
+            dqlocdiag_local(:, jat) = dqlocdiag_local(:, jat) + gq_ji
+            dqlocacc(:, iat, jat) = dqlocacc(:, iat, jat) - gq_ji
+
+            d2cndiag_local(iat) = d2cndiag_local(iat) + kii
+            d2cndiag_local(jat) = d2cndiag_local(jat) + kjj
+            d2cnacc(iat, jat) = d2cnacc(iat, jat) + kij
+            d2cnacc(jat, iat) = d2cnacc(jat, iat) + kij
+         end do
       end do
 
-      ! Coulomb interaction with the own images, it does not depend on the
-      ! positions but on the CN of i through both charge widths. A single image
-      ! is the atom itself
+      ! Coulomb interaction with the own images and their capacitance in the diagonal
+      ! of the Coulomb matrix, it does not depend on the positions but on the CN of
+      ! i through both charge widths
       W_ii = p(iat) * cache%vrhs(iat)
       rvdw = self%rvdw(izp, izp)
-      rij = zero
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, itr)
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         call get_hessian_pair(vec, self%kbc, rvdw, capi, capi, &
+            & radius(iat), radius(iat), rdrad(iat), rdrad(iat), &
+            & drdrad(iat), drdrad(iat), -cpair, alpha * W_ii, wcapa(iat), &
+            & wcna(iat), 0.0_wp, wqa(iat), 0.0_wp, &
+            & d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
+            & dsigmadL_local, sigma_local)
 
-      call get_hessian_pair(rij, cache%dtrans, self%kbc, rvdw, capi, capi, &
-         & radius(iat), radius(iat), rdrad(iat), rdrad(iat), &
-         & drdrad(iat), drdrad(iat), 0.0_wp, alpha * W_ii, 0.0_wp, &
-         & 0.0_wp, 0.0_wp, 0.0_wp, 0.0_wp, d2pair, &
-         & cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
-         & elst_local, sk_ij, sk_ji, sq_ij, sq_ji)
-
-      cnacc_local(iat) = cnacc_local(iat) + cni + cnj
-      d2cndiag_local(iat) = d2cndiag_local(iat) + kii + kjj + 2.0_wp * kij
-
-      ! The own images move with the strain only
-      mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + sk_ij + sk_ji
-      mlq_local(:, :, iat) = mlq_local(:, :, iat) + sq_ij + sq_ji
-
-      ! Capacitance to the own images in the diagonal of the Coulomb matrix
-      do itr = 1, size(cache%dtrans, 2)
-         tvec = rij + cache%dtrans(:, itr)
-         if (norm2(tvec) < eps) cycle
-         call get_d2cpair(self%kbc, tvec, rvdw, capi, capi, d2c)
-         call get_dcpair(self%kbc, tvec, rvdw, capi, capi, dgc, dsc)
-         call add_strain_block(wcapa(iat) * d2c, tvec, elst_local)
-         mlcn_local(:, :, iat) = mlcn_local(:, :, iat) &
-            & + wcna(iat) * outerprod(dgc, tvec)
-         mlq_local(:, :, iat) = mlq_local(:, :, iat) &
-            & + wqa(iat) * outerprod(dgc, tvec)
+         ! The own images move with the strain only
+         cnacc_local(iat) = cnacc_local(iat) + cni + cnj
+         d2cndiag_local(iat) = d2cndiag_local(iat) + kii + kjj + 2.0_wp * kij
+         mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + outerprod(gk_ij + gk_ji, vec)
+         mlq_local(:, :, iat) = mlq_local(:, :, iat) + outerprod(gq_ij + gq_ji, vec)
       end do
+
+      ! External electric field acting on the position of the atom
+      if (allocated(cache%efield)) then
+         sigma_local(:, :) = sigma_local + beta * self%efield_scale * v(iat) &
+            & * outerprod(cache%efield, mol%xyz(:, iat))
+      end if
    end do
    !$omp end do
 
@@ -2559,7 +2576,8 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
    dqlocdiag(:, :) = dqlocdiag + dqlocdiag_local
    cnacc(:) = cnacc + cnacc_local
    d2cndiag(:) = d2cndiag + d2cndiag_local
-   el4(:, :, :, :) = el4 + elst_local
+   dsigmadL(:, :, :, :) = dsigmadL + dsigmadL_local
+   sigma(:, :) = sigma + sigma_local
    mlcn(:, :, :) = mlcn + mlcn_local
    mlq(:, :, :) = mlq + mlq_local
    !$omp end critical (add_explicit_hessian_)
@@ -2593,22 +2611,17 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
    ! Products of the CN and local charge derivatives with their vector weights
    call add_chain_products(cache%dcndr, dcnacc, hessian)
    call add_chain_products(cache%dqlocdr, dqlocacc, hessian)
-   el9(:, :) = 0.0_wp
-   call add_chain_products(cache%dcndL, mlcn, el9)
-   call add_chain_products(cache%dqlocdL, mlq, el9)
-   el4(:, :, :, :) = el4 + reshape(el9, [3, 3, 3, 3])
+   hess9(:, :) = 0.0_wp
+   call add_chain_products(cache%dcndL, mlcn, hess9)
+   call add_chain_products(cache%dqlocdL, mlq, hess9)
+   dsigmadL(:, :, :, :) = dsigmadL + reshape(hess9, [3, 3, 3, 3])
 
-   call self%ncoord%add_coordination_number_hessian(mol, cache%cntrans, cnacc, &
-      & hessian, el4)
-   call self%ncoord_en%add_coordination_number_hessian(mol, cache%cntrans, qlocacc, &
-      & hessian, el4)
-   if (present(elst)) then
-      call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, error, &
-         & cnacc, qlocacc)
-      if (allocated(error)) return
-
-      elst(:, :, :, :) = elst + el4
-   end if
+   call self%ncoord%add_coordination_number_hessian(mol, cache%trans, cnacc, &
+      & hessian, dsigmadL)
+   call self%ncoord_en%add_coordination_number_hessian(mol, cache%trans, qlocacc, &
+      & hessian, dsigmadL)
+   ! Virial of the pairs, the one of the CN is part of the CN Hessian
+   call add_strain_virial(sigma, dsigmadL)
 
    deallocate(qlocacc, cnacc, dcnacc, dqlocacc, d2cnacc, d2cndiag, d2qlocacc, &
       & diagonal, dcndiag, dqlocdiag, v)
@@ -2616,25 +2629,8 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, error, &
 end subroutine add_explicit_hessian
 
 
-!> Pair block of a capacitance derivative and the external field, dC v + v dC
-pure function get_field_block(dgc, field) result(box)
-
-   !> Derivative of the pair capacitance w.r.t. the position of the first atom
-   real(wp), intent(in) :: dgc(3)
-
-   !> External electric field with the weight of the pair
-   real(wp), intent(in) :: field(3)
-
-   !> Second derivative block w.r.t. the pair vector
-   real(wp) :: box(3, 3)
-
-   box(:, :) = outerprod(dgc, field) + outerprod(field, dgc)
-
-end function get_field_block
-
-
 !> Strain counterpart of the field block for lattice sums of the capacitance
-pure subroutine add_field_strain(dsc, sfield, elst)
+pure subroutine add_field_strain(dsc, sfield, dsigmadL)
 
    !> Strain derivative of the pair capacitance
    real(wp), intent(in) :: dsc(3, 3)
@@ -2642,14 +2638,14 @@ pure subroutine add_field_strain(dsc, sfield, elst)
    !> Strain derivative of the weighted field potential of the pair
    real(wp), intent(in) :: sfield(3, 3)
 
-   !> Strain Hessian
-   real(wp), intent(inout) :: elst(3, 3, 3, 3)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(3, 3, 3, 3)
 
    integer :: ic, id
 
    do id = 1, 3
       do ic = 1, 3
-         elst(:, :, ic, id) = elst(:, :, ic, id) + dsc * sfield(ic, id) &
+         dsigmadL(:, :, ic, id) = dsigmadL(:, :, ic, id) + dsc * sfield(ic, id) &
             & + sfield * dsc(ic, id)
       end do
    end do
@@ -2657,68 +2653,11 @@ pure subroutine add_field_strain(dsc, sfield, elst)
 end subroutine add_field_strain
 
 
-!> Virial term of the explicit strain Hessian, the CN part is set by the CN Hessian
-subroutine add_explicit_virial(self, mol, cache, p, alpha, beta, elst, error, &
-   & cnacc, qlocacc, list)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Cache with the capacitance derivatives
-   type(mchrg_cache), intent(in) :: cache
-
-   !> Charge-like contraction vector
-   real(wp), intent(in) :: p(:)
-
-   !> Coulomb matrix prefactor
-   real(wp), intent(in) :: alpha
-
-   !> Electronegativity prefactor
-   real(wp), intent(in) :: beta
-
-   !> Strain Hessian
-   real(wp), intent(inout) :: elst(3, 3, 3, 3)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Optional weights of the CN, their virial is set by the CN Hessian
-   real(wp), intent(in), optional :: cnacc(:)
-
-   !> Optional weights of the local charges, their virial is set by the CN Hessian
-   real(wp), intent(in), optional :: qlocacc(:)
-
-   !> Optional sorted neighborlist of the update
-   type(csr_list), intent(in), optional :: list
-
-   integer :: iat
-   real(wp) :: sigma(3, 3)
-   real(wp), allocatable :: gtmp(:, :)
-
-   allocate(gtmp(3, mol%nat), source=0.0_wp)
-   sigma(:, :) = 0.0_wp
-   call self%get_grad(mol, cache, p, gtmp, sigma, error, alpha=alpha, &
-      & beta=beta, list=list)
-   if (allocated(error)) return
-
-   if (present(cnacc) .and. present(qlocacc)) then
-      do iat = 1, mol%nat
-         sigma(:, :) = sigma - cnacc(iat) * cache%dcndL(:, :, iat) &
-            & - qlocacc(iat) * cache%dqlocdL(:, :, iat)
-      end do
-   end if
-   call add_strain_virial(sigma, elst)
-
-end subroutine add_explicit_virial
-
-
-!> Pairwise radial Coulomb and bond-capacitance second-derivative quantities
-pure subroutine get_hessian_pair_image(vec, kbc, rvdw, capi, capj, radi, radj, &
-   & rdradi, rdradj, drdradi, drdradj, cij, aWij, wcap_sum, wcni, wcnj, &
-   & wqloci, wqlocj, d2pair, cni, cnj, wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij)
+!> Second derivatives of the Coulomb and bond-capacitance terms of an atom pair
+pure subroutine get_hessian_pair(vec, kbc, rvdw, capi, capj, radi, radj, &
+   & rdradi, rdradj, drdradi, drdradj, cij, aWij, wcap_sum, wcni, wcnj, wqloci, &
+   & wqlocj, d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
+   & dsigmadL, sigma)
 
    !> Distance vector R_j - R_i
    real(wp), intent(in) :: vec(3)
@@ -2762,18 +2701,24 @@ pure subroutine get_hessian_pair_image(vec, kbc, rvdw, capi, capj, radi, radj, &
    !> Pair contributions to the scalar CN weights of i and j
    real(wp), intent(out) :: cni, cnj
 
-   !> Directed mixed position-CN weights along R_j - R_i
-   real(wp), intent(out) :: wk_ij, wk_ji
+   !> Directed mixed position-CN vector weights
+   real(wp), intent(out) :: gk_ij(3), gk_ji(3)
 
-   !> Directed mixed position-qloc weights along R_j - R_i
-   real(wp), intent(out) :: wq_ij, wq_ji
+   !> Directed mixed position-qloc vector weights
+   real(wp), intent(out) :: gq_ij(3), gq_ji(3)
 
    !> Second derivatives w.r.t. CN_i^2, CN_j^2, and CN_i * CN_j
    real(wp), intent(out) :: kii, kjj, kij
 
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(3, 3, 3, 3)
+
+   !> Virial of the pair at fixed CN and local charge, added to
+   real(wp), intent(inout) :: sigma(3, 3)
+
    integer :: ic
    real(wp) :: r2, r1, evec(3), gam, arg, gtmp, dgdgam, dgdr, d2gdr2
-   real(wp) :: d2gdrdgam, d2gdgam2, dc_dr, dcdr, d2cdr2, wcap_ij, d2iso, d2rad
+   real(wp) :: d2gdrdgam, d2gdgam2, dc_dr, dcdr, d2cdr2, wcap_ij, d2rad, d2iso
    real(wp) :: dgamdcni, dgamdcnj, dvdr
 
    r2 = dot_product(vec, vec)
@@ -2804,6 +2749,8 @@ pure subroutine get_hessian_pair_image(vec, kbc, rvdw, capi, capj, radi, radj, &
       d2pair(:, ic) = d2rad * evec * evec(ic)
       d2pair(ic, ic) = d2pair(ic, ic) + d2iso
    end do
+   call add_strain_block(d2pair, vec, dsigmadL)
+   sigma(:, :) = sigma + d2iso * outerprod(vec, vec)
 
    ! Derivatives of gam w.r.t. the CNs of i and j
    dgamdcni = -rdradi * gam**3
@@ -2815,10 +2762,10 @@ pure subroutine get_hessian_pair_image(vec, kbc, rvdw, capi, capj, radi, radj, &
 
    ! Directed mixed position-CN and position-qloc weights along R_j - R_i
    dvdr = aWij * (cij * d2gdrdgam / r1 - dgdgam * dcdr)
-   wk_ij = dgamdcni * dvdr + wcni * dcdr
-   wk_ji = dgamdcnj * dvdr + wcnj * dcdr
-   wq_ij = wqloci * dcdr
-   wq_ji = wqlocj * dcdr
+   gk_ij(:) = (dgamdcni * dvdr + wcni * dcdr) * vec
+   gk_ji(:) = (dgamdcnj * dvdr + wcnj * dcdr) * vec
+   gq_ij(:) = wqloci * dcdr * vec
+   gq_ji(:) = wqlocj * dcdr * vec
 
    ! Second derivatives w.r.t. CN_i and CN_j
    kii = aWij * cij * (d2gdgam2 * dgamdcni**2 &
@@ -2828,136 +2775,12 @@ pure subroutine get_hessian_pair_image(vec, kbc, rvdw, capi, capj, radi, radj, &
    kij = aWij * cij * rdradi * rdradj * gam**5 &
       & * (gam * d2gdgam2 + 3.0_wp * dgdgam)
 
-end subroutine get_hessian_pair_image
-
-
-!> Lattice sum of the pairwise second-derivative quantities, the mixed
-!> position-CN and position-qloc weights are returned as vectors
-subroutine get_hessian_pair(rij, trans, kbc, rvdw, capi, capj, radi, radj, &
-   & rdradi, rdradj, drdradi, drdradj, cij, aWij, wcap_sum, wcni, wcnj, wqloci, &
-   & wqlocj, d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
-   & elst, sk_ij, sk_ji, sq_ij, sq_ji)
-
-   !> Distance vector R_j - R_i in the reference cell
-   real(wp), intent(in) :: rij(3)
-
-   !> Direct lattice translation vectors (3 × N)
-   real(wp), intent(in) :: trans(:, :)
-
-   !> Bond capacitance exponent
-   real(wp), intent(in) :: kbc
-
-   !> Van der Waals distance of the pair
-   real(wp), intent(in) :: rvdw
-
-   !> Bond capacitance parameters of atom i and j
-   real(wp), intent(in) :: capi, capj
-
-   !> Effective charge radii of atom i and j
-   real(wp), intent(in) :: radi, radj
-
-   !> Product R_a * dR_a/dCN_a for atom i and j
-   real(wp), intent(in) :: rdradi, rdradj
-
-   !> Second derivative (dR_a/dCN_a)^2 + R_a * d^2R_a/dCN_a^2 for atom i and j
-   real(wp), intent(in) :: drdradi, drdradj
-
-   !> Capacitance matrix element of the pair, used if it has a single image
-   real(wp), intent(in) :: cij
-
-   !> Scaled pair charge weight alpha * W_ij
-   real(wp), intent(in) :: aWij
-
-   !> Combined capacitance weight wcap(i) + wcap(j) - pchi
-   real(wp), intent(in) :: wcap_sum
-
-   !> Pairwise CN weights for i -> j and j -> i
-   real(wp), intent(in) :: wcni, wcnj
-
-   !> Pairwise local-charge weights for i -> j and j -> i
-   real(wp), intent(in) :: wqloci, wqlocj
-
-   !> Explicit 3x3 second-derivative block at fixed CN and local charge
-   real(wp), intent(out) :: d2pair(3, 3)
-
-   !> Pair contributions to the scalar CN weights of i and j
-   real(wp), intent(out) :: cni, cnj
-
-   !> Directed mixed position-CN vector weights
-   real(wp), intent(out) :: gk_ij(3), gk_ji(3)
-
-   !> Directed mixed position-qloc vector weights
-   real(wp), intent(out) :: gq_ij(3), gq_ji(3)
-
-   !> Second derivatives w.r.t. CN_i^2, CN_j^2, and CN_i * CN_j
-   real(wp), intent(out) :: kii, kjj, kij
-
-   !> Strain Hessian, the pair blocks are added to it
-   real(wp), intent(inout) :: elst(3, 3, 3, 3)
-
-   !> Mixed strain-CN weights of i and j
-   real(wp), intent(out) :: sk_ij(3, 3), sk_ji(3, 3)
-
-   !> Mixed strain-qloc weights of i and j
-   real(wp), intent(out) :: sq_ij(3, 3), sq_ji(3, 3)
-
-   integer :: itr
-   logical :: single
-   real(wp) :: vec(3), r1, cpair, d2tmp(3, 3), cnitmp, cnjtmp
-   real(wp) :: wk_ij, wk_ji, wq_ij, wq_ji, kiitmp, kjjtmp, kijtmp
-
-   single = size(trans, 2) == 1
-   cpair = -cij
-   d2pair(:, :) = 0.0_wp
-   cni = 0.0_wp
-   cnj = 0.0_wp
-   gk_ij(:) = 0.0_wp
-   gk_ji(:) = 0.0_wp
-   gq_ij(:) = 0.0_wp
-   gq_ji(:) = 0.0_wp
-   kii = 0.0_wp
-   kjj = 0.0_wp
-   kij = 0.0_wp
-   sk_ij(:, :) = 0.0_wp
-   sk_ji(:, :) = 0.0_wp
-   sq_ij(:, :) = 0.0_wp
-   sq_ji(:, :) = 0.0_wp
-
-   do itr = 1, size(trans, 2)
-      vec(:) = rij + trans(:, itr)
-      r1 = norm2(vec)
-      if (r1 < eps) cycle
-
-      ! Off-diagonal capacitance matrix element of this lattice image
-      if (.not. single) call get_cpair(kbc, cpair, r1, rvdw, capi, capj)
-      call get_hessian_pair_image(vec, kbc, rvdw, capi, capj, radi, radj, &
-         & rdradi, rdradj, drdradi, drdradj, -cpair, aWij, wcap_sum, &
-         & wcni, wcnj, wqloci, wqlocj, d2tmp, cnitmp, cnjtmp, &
-         & wk_ij, wk_ji, wq_ij, wq_ji, kiitmp, kjjtmp, kijtmp)
-
-      d2pair(:, :) = d2pair + d2tmp
-      cni = cni + cnitmp
-      cnj = cnj + cnjtmp
-      gk_ij(:) = gk_ij + wk_ij * vec
-      gk_ji(:) = gk_ji + wk_ji * vec
-      gq_ij(:) = gq_ij + wq_ij * vec
-      gq_ji(:) = gq_ji + wq_ji * vec
-      kii = kii + kiitmp
-      kjj = kjj + kjjtmp
-      kij = kij + kijtmp
-      call add_strain_block(d2tmp, vec, elst)
-      sk_ij(:, :) = sk_ij + wk_ij * outerprod(vec, vec)
-      sk_ji(:, :) = sk_ji + wk_ji * outerprod(vec, vec)
-      sq_ij(:, :) = sq_ij + wq_ij * outerprod(vec, vec)
-      sq_ji(:, :) = sq_ji + wq_ji * outerprod(vec, vec)
-   end do
-
 end subroutine get_hessian_pair
 
 
 !> Explicit part of the molecular nuclear Hessian on a neighborlist
-subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, error, &
-   & elst, alphain, betain)
+subroutine add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
+   & dsigmadL, error, alphain, betain)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -2978,11 +2801,11 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    !> the rows cache%hinl of the pair arrays
    type(mchrg_hessian), intent(inout) :: hessian
 
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
-
-   !> Strain Hessian
-   real(wp), intent(inout), optional :: elst(:, :, :, :)
 
    !> Alpha parameter
    real(wp), intent(in), optional :: alphain
@@ -2991,15 +2814,17 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    real(wp), intent(in), optional :: betain
 
    real(wp) :: alpha, beta
-   integer :: iat, jat, kkat, xat, izp, jzp, ic, it, ntouch
+   integer :: iat, jat, kkat, xat, izp, jzp, ic, it, itr, ntouch, fintrl
    integer(i8) :: kat, tat, hat, cat, cent, nfin, hoff, pat
-   real(wp) :: vec(3), norm_cn_i, radi, dradi, d2radi, capi, capj, rvdw
+   logical :: periodic
+   real(wp) :: vec(3), rij(3), r1, norm_cn_i, radi, dradi, d2radi, capi, capj
+   real(wp) :: rvdw, rmax, cpair
    real(wp) :: tqeta, hardi, dhdcni, d2hdcni2, detai, d2etai
    real(wp) :: W_ii, aWij, wcap_sum, cij, wcni, wcnj, wqloci, wqlocj
-   real(wp) :: cni, cnj, wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij
-   real(wp) :: d2pair(3, 3), dgc(3), dsc(3, 3)
-   real(wp) :: dcn(3), dqloc(3), dx(3)
-   real(wp), parameter :: dtrans(3, 1) = 0.0_wp
+   real(wp) :: cni, cnj, kii, kjj, kij, ctmp
+   real(wp) :: gk_ij(3), gk_ji(3), gq_ij(3), gq_ji(3)
+   real(wp) :: d2pair(3, 3), dgc(3), dsc(3, 3), field(3)
+   real(wp) :: dcn(3), dqloc(3)
    integer, allocatable :: touch(:)
    integer(i8), allocatable :: hmap(:), tpos(:)
    logical, allocatable :: mark(:)
@@ -3010,9 +2835,9 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    real(wp), allocatable :: diagonal_local(:, :, :), dcndiag_local(:, :)
    real(wp), allocatable :: dqlocdiag_local(:, :), cnacc_local(:)
    real(wp), allocatable :: d2cndiag_local(:)
-   real(wp) :: el4(3, 3, 3, 3), el9(9, 9), elst_local(3, 3, 3, 3)
+   real(wp) :: hess9(9, 9), dsigmadL_local(3, 3, 3, 3), sigma(3, 3), sigma_local(3, 3)
    real(wp), allocatable :: mlcn(:, :, :), mlq(:, :, :), mlcn_local(:, :, :)
-   real(wp), allocatable :: mlq_local(:, :, :)
+   real(wp), allocatable :: mlq_local(:, :, :), wcapa(:), wcna(:), wqa(:)
 
    alpha = 1.0_wp
    if (present(alphain)) alpha = alphain
@@ -3020,7 +2845,8 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    if (present(betain)) beta = betain
 
    allocate(v(mol%nat))
-   call csr_matvec(mol%nat, cache%clist, hessian%list, p, v)
+   call spsymv_csr(mol%nat, cache%clist, hessian%list%inl, hessian%list%nlat, p, v, &
+      & uplo="u")
 
    allocate(cnacc(mol%nat), qlocacc(mol%nat), dcndiag(3, mol%nat), &
       & dqlocdiag(3, mol%nat), d2cndiag(mol%nat), d2qlocacc(mol%nat), &
@@ -3029,17 +2855,21 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    allocate(radius(mol%nat), drdrad(mol%nat), wcap(mol%nat), &
       & diagonal(3, 3, mol%nat), source=0.0_wp)
 
-   allocate(wpair(3, size(list%nlat, kind=i8)), source=0.0_wp)
+   allocate(wcapa(mol%nat), wcna(mol%nat), wqa(mol%nat), source=0.0_wp)
+   allocate(wpair(7, size(list%nlat, kind=i8)), source=0.0_wp)
    allocate(mlcn(3, 3, mol%nat), mlq(3, 3, mol%nat), source=0.0_wp)
-   el4(:, :, :, :) = 0.0_wp
+   sigma(:, :) = 0.0_wp
    call get_transposed_positions(list, tpos)
+   periodic = allocated(list%inltr)
 
    ! Precompute atomic radii, hardness derivatives, and diagonal weights
    !$omp parallel do default(none) schedule(static) &
    !$omp shared(cache, mol, self, p, v, alpha, beta, cnacc, qlocacc, d2cndiag) &
    !$omp shared(d2qlocacc, rdrad, wcn, wqloc, radius, drdrad, wcap, list) &
+   !$omp shared(wcapa, wcna, wqa, periodic) &
    !$omp private(iat, izp, norm_cn_i, radi, dradi, d2radi, tqeta, hardi, dhdcni) &
-   !$omp private(d2hdcni2, detai, d2etai, W_ii, cij)
+   !$omp private(d2hdcni2, detai, d2etai, W_ii, cij, capi, rvdw, ctmp) &
+   !$omp private(kat, itr, fintrl, vec, r1, rmax, cpair)
    do iat = 1, mol%nat
       izp = mol%id(iat)
       norm_cn_i = 1.0_wp / self%avg_cn(izp)
@@ -3055,7 +2885,28 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
       detai = self%kqeta_pre * self%kqeta(izp) * (1.0_wp - tqeta**2)
       d2etai = -2.0_wp * self%kqeta(izp) * tqeta * detai
 
+      ! The capacitance to the own images cancels in the electronegativity term
+      capi = self%cap(izp)
+      rvdw = self%rvdw(izp, izp)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      kat = list%inl(iat)
+      ctmp = 0.0_wp
+      fintrl = 1
+      if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, list%nltr(list%inltr(kat) + itr - 1))
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         ctmp = ctmp + cpair
+      end do
+      v(iat) = v(iat) - ctmp * p(iat)
+
       W_ii = p(iat) * cache%vrhs(iat)
+      wcapa(iat) = alpha * W_ii * hardi
+      wcna(iat) = alpha * W_ii * dhdcni
+      wqa(iat) = alpha * W_ii * detai
 
       radius(iat) = radi
       rdrad(iat) = radi * dradi
@@ -3076,19 +2927,24 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    ! blocks and the pair arrays of the cache share the rows cache%hinl
    !$omp parallel default(none) &
    !$omp shared(cache, mol, self, list, p, alpha, beta, hessian, rdrad, wcn) &
-   !$omp shared(wqloc, radius, drdrad, wcap, wpair, tpos) &
-   !$omp private(iat, jat, izp, jzp, kat, tat, nfin, hoff, vec, capi, capj, rvdw) &
-   !$omp private(aWij, wcap_sum, cij, wcni, wcnj, wqloci, wqlocj, cni, cnj) &
-   !$omp private(wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij, d2pair, dgc, dsc) &
+   !$omp shared(wqloc, radius, drdrad, wcap, wpair, tpos, wcapa, wcna, wqa) &
+   !$omp shared(v, d2qlocacc, periodic) &
+   !$omp private(iat, jat, izp, jzp, kat, tat, nfin, hoff, vec, rij, capi, capj) &
+   !$omp private(rvdw, rmax, r1, aWij, wcap_sum, cpair, wcni, wcnj, wqloci) &
+   !$omp private(wqlocj, cni, cnj) &
+   !$omp private(gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, d2pair, dgc, dsc) &
+   !$omp private(field, W_ii, itr, fintrl) &
    !$omp shared(diagonal, dcndiag, dqlocdiag, cnacc, d2cndiag) &
    !$omp private(diagonal_local, dcndiag_local, dqlocdiag_local) &
    !$omp private(cnacc_local, d2cndiag_local) &
-   !$omp shared(el4, mlcn, mlq) private(elst_local, mlcn_local, mlq_local)
+   !$omp shared(dsigmadL, sigma, mlcn, mlq) &
+   !$omp private(dsigmadL_local, sigma_local, mlcn_local, mlq_local)
    allocate(diagonal_local(3, 3, mol%nat), dcndiag_local(3, mol%nat), &
       & dqlocdiag_local(3, mol%nat), source=0.0_wp)
    allocate(cnacc_local(mol%nat), d2cndiag_local(mol%nat), source=0.0_wp)
    allocate(mlcn_local(3, 3, mol%nat), mlq_local(3, 3, mol%nat), source=0.0_wp)
-   elst_local(:, :, :, :) = 0.0_wp
+   dsigmadL_local(:, :, :, :) = 0.0_wp
+   sigma_local(:, :) = 0.0_wp
    !$omp do schedule(runtime)
    do iat = 1, mol%nat
       izp = mol%id(iat)
@@ -3099,77 +2955,138 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
       do kat = list%inl(iat) + 1, nfin
          jat = list%nlat(kat)
          jzp = mol%id(jat)
-         vec = mol%xyz(:, jat) - mol%xyz(:, iat)
+         rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          capj = self%cap(jzp)
          rvdw = self%rvdw(izp, jzp)
+         rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
 
          aWij = alpha * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
          wcap_sum = wcap(iat) + wcap(jat) &
             & - beta * (p(iat) * cache%xtmp(jat) + p(jat) * cache%xtmp(iat))
-         cij = cache%clist(kat - hoff)
          wcni = wcn(iat) - beta * self%kcnchi(izp) * p(jat)
          wcnj = wcn(jat) - beta * self%kcnchi(jzp) * p(iat)
          wqloci = wqloc(iat) - beta * self%kqchi(izp) * p(jat)
          wqlocj = wqloc(jat) - beta * self%kqchi(jzp) * p(iat)
-
-         call get_hessian_pair_image(vec, self%kbc, rvdw, capi, capj, &
-            & radius(iat), radius(jat), rdrad(iat), rdrad(jat), &
-            & drdrad(iat), drdrad(jat), cij, aWij, wcap_sum, &
-            & wcni, wcnj, wqloci, wqlocj, d2pair, cni, cnj, &
-            & wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij)
-
-         ! Capacitance derivative with the potential of the external field
+         ! A single image keeps the element of the capacitance matrix
+         cpair = -cache%clist(kat - hoff)
+         tat = tpos(kat)
          if (allocated(cache%efield)) then
-            call get_dcpair(self%kbc, vec, rvdw, capi, capj, dgc, dsc)
-            d2pair(:, :) = d2pair + get_field_block(dgc, &
-               & beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield)
+            field(:) = beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield
          end if
 
-         diagonal_local(:, :, iat) = diagonal_local(:, :, iat) + d2pair
-         diagonal_local(:, :, jat) = diagonal_local(:, :, jat) + d2pair
-         hessian%hesslist(:, :, kat - hoff) = hessian%hesslist(:, :, kat - hoff) &
-            & - d2pair
+         fintrl = 1
+         if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+         do itr = 1, fintrl
+            vec(:) = rij
+            if (periodic) vec(:) = vec &
+               & + cache%trans(:, list%nltr(list%inltr(kat) + itr - 1))
+            r1 = sqrt(dot_product(vec, vec))
+            if (r1 < eps .or. r1 > rmax) cycle
+            if (fintrl > 1) call get_cpair(self%kbc, cpair, r1, rvdw, capi, capj)
+            call get_hessian_pair(vec, self%kbc, rvdw, capi, capj, &
+               & radius(iat), radius(jat), rdrad(iat), rdrad(jat), &
+               & drdrad(iat), drdrad(jat), -cpair, aWij, wcap_sum, &
+               & wcni, wcnj, wqloci, wqlocj, &
+               & d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
+               & dsigmadL_local, sigma_local)
 
-         cnacc_local(iat) = cnacc_local(iat) + cni
-         cnacc_local(jat) = cnacc_local(jat) + cnj
+            ! Capacitance derivative with the potential of the external field, which
+            ! depends on the pair vector in the reference cell
+            if (allocated(cache%efield)) then
+               call get_dcpair(self%kbc, vec, rvdw, capi, capj, dgc, dsc)
+               d2pair(:, :) = d2pair + outerprod(dgc, field) + outerprod(field, dgc)
+               call add_field_strain(dsc, outerprod(field, rij), dsigmadL_local)
+            end if
 
-         dcndiag_local(:, iat) = dcndiag_local(:, iat) - wk_ij * vec
-         dcndiag_local(:, jat) = dcndiag_local(:, jat) + wk_ji * vec
-         dqlocdiag_local(:, iat) = dqlocdiag_local(:, iat) - wq_ij * vec
-         dqlocdiag_local(:, jat) = dqlocdiag_local(:, jat) + wq_ji * vec
+            diagonal_local(:, :, iat) = diagonal_local(:, :, iat) + d2pair
+            diagonal_local(:, :, jat) = diagonal_local(:, :, jat) + d2pair
+            hessian%hesslist(:, :, kat - hoff) = hessian%hesslist(:, :, kat - hoff) &
+               & - d2pair
 
-         d2cndiag_local(iat) = d2cndiag_local(iat) + kii
-         d2cndiag_local(jat) = d2cndiag_local(jat) + kjj
+            cnacc_local(iat) = cnacc_local(iat) + cni
+            cnacc_local(jat) = cnacc_local(jat) + cnj
 
-         ! Store directed pair weights on both triangles (kat: i -> j, tat: j -> i)
-         tat = tpos(kat)
-         wpair(1, kat) = wk_ij
-         wpair(2, kat) = wq_ij
-         wpair(3, kat) = kij
-         wpair(1, tat) = wk_ji
-         wpair(2, tat) = wq_ji
-         wpair(3, tat) = kij
+            dcndiag_local(:, iat) = dcndiag_local(:, iat) - gk_ij
+            dcndiag_local(:, jat) = dcndiag_local(:, jat) + gk_ji
+            dqlocdiag_local(:, iat) = dqlocdiag_local(:, iat) - gq_ij
+            dqlocdiag_local(:, jat) = dqlocdiag_local(:, jat) + gq_ji
 
-         ! Strain counterparts of the pair block and the mixed CN weights
-         call add_strain_block(d2pair, vec, elst_local)
-         mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + wk_ij * outerprod(vec, vec)
-         mlcn_local(:, :, jat) = mlcn_local(:, :, jat) + wk_ji * outerprod(vec, vec)
-         mlq_local(:, :, iat) = mlq_local(:, :, iat) + wq_ij * outerprod(vec, vec)
-         mlq_local(:, :, jat) = mlq_local(:, :, jat) + wq_ji * outerprod(vec, vec)
+            d2cndiag_local(iat) = d2cndiag_local(iat) + kii
+            d2cndiag_local(jat) = d2cndiag_local(jat) + kjj
+
+            ! Directed pair weights on both triangles (kat: i -> j, tat: j -> i)
+            wpair(1:3, kat) = wpair(1:3, kat) + gk_ij
+            wpair(4:6, kat) = wpair(4:6, kat) + gq_ij
+            wpair(7, kat) = wpair(7, kat) + kij
+            wpair(1:3, tat) = wpair(1:3, tat) - gk_ji
+            wpair(4:6, tat) = wpair(4:6, tat) - gq_ji
+            wpair(7, tat) = wpair(7, tat) + kij
+
+            ! Strain counterparts of the mixed CN weights and the CN-CN couplings
+            mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + outerprod(gk_ij, vec) &
+               & + 0.5_wp * (kii * cache%dcndL(:, :, iat) + kij * cache%dcndL(:, :, jat))
+            mlcn_local(:, :, jat) = mlcn_local(:, :, jat) + outerprod(gk_ji, vec) &
+               & + 0.5_wp * (kjj * cache%dcndL(:, :, jat) + kij * cache%dcndL(:, :, iat))
+            mlq_local(:, :, iat) = mlq_local(:, :, iat) + outerprod(gq_ij, vec)
+            mlq_local(:, :, jat) = mlq_local(:, :, jat) + outerprod(gq_ji, vec)
+         end do
       end do
+
+      ! Coulomb interaction with the own images and their capacitance in the diagonal
+      ! of the Coulomb matrix, it does not depend on the positions but on the CN of
+      ! i through both charge widths
+      W_ii = p(iat) * cache%vrhs(iat)
+      rvdw = self%rvdw(izp, izp)
+      rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
+      kat = list%inl(iat)
+      fintrl = 1
+      if (periodic) fintrl = int(list%inltr(kat + 1) - list%inltr(kat))
+      do itr = 1, fintrl
+         vec(:) = zero
+         if (periodic) vec(:) = cache%trans(:, list%nltr(list%inltr(kat) + itr - 1))
+         r1 = sqrt(dot_product(vec, vec))
+         if (r1 < eps .or. r1 > rmax) cycle
+         call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
+         call get_hessian_pair(vec, self%kbc, rvdw, capi, capi, &
+            & radius(iat), radius(iat), rdrad(iat), rdrad(iat), &
+            & drdrad(iat), drdrad(iat), -cpair, alpha * W_ii, wcapa(iat), &
+            & wcna(iat), 0.0_wp, wqa(iat), 0.0_wp, &
+            & d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
+            & dsigmadL_local, sigma_local)
+
+         ! The own images move with the strain only
+         cnacc_local(iat) = cnacc_local(iat) + cni + cnj
+         d2cndiag_local(iat) = d2cndiag_local(iat) + kii + kjj + 2.0_wp * kij
+         mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + outerprod(gk_ij + gk_ji, vec) &
+            & + 0.5_wp * (kii + kjj + 2.0_wp * kij) * cache%dcndL(:, :, iat)
+         mlq_local(:, :, iat) = mlq_local(:, :, iat) + outerprod(gq_ij + gq_ji, vec)
+      end do
+
+      ! Strain counterparts of the second derivatives of the hardness
+      mlcn_local(:, :, iat) = mlcn_local(:, :, iat) &
+         & + 0.5_wp * d2cndiag(iat) * cache%dcndL(:, :, iat)
+      mlq_local(:, :, iat) = mlq_local(:, :, iat) &
+         & + 0.5_wp * d2qlocacc(iat) * cache%dqlocdL(:, :, iat)
+
+      ! External electric field acting on the position of the atom
+      if (allocated(cache%efield)) then
+         sigma_local(:, :) = sigma_local + beta * self%efield_scale * v(iat) &
+            & * outerprod(cache%efield, mol%xyz(:, iat))
+      end if
    end do
    !$omp end do
 
-   !$omp critical (get_explicit_hessian_0d_list_)
+   !$omp critical (add_explicit_hessian_list_)
    diagonal(:, :, :) = diagonal + diagonal_local
    dcndiag(:, :) = dcndiag + dcndiag_local
    dqlocdiag(:, :) = dqlocdiag + dqlocdiag_local
    cnacc(:) = cnacc + cnacc_local
    d2cndiag(:) = d2cndiag + d2cndiag_local
-   el4(:, :, :, :) = el4 + elst_local
+   dsigmadL(:, :, :, :) = dsigmadL + dsigmadL_local
+   sigma(:, :) = sigma + sigma_local
    mlcn(:, :, :) = mlcn + mlcn_local
    mlq(:, :, :) = mlq + mlq_local
-   !$omp end critical (get_explicit_hessian_0d_list_)
+   !$omp end critical (add_explicit_hessian_list_)
    deallocate(diagonal_local, dcndiag_local, dqlocdiag_local, cnacc_local, &
       & d2cndiag_local, mlcn_local, mlq_local)
    !$omp end parallel
@@ -3183,7 +3100,7 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
       hessian%hesslist(:, :, hat) = hessian%hesslist(:, :, hat) + diagonal(:, :, iat)
    end do
    !$omp end parallel do
-   deallocate(radius, rdrad, drdrad, wcap, wcn, wqloc, diagonal)
+   deallocate(radius, rdrad, drdrad, wcap, wcn, wqloc, wcapa, wcna, wqa, diagonal)
 
    ! Assemble chain-rule products of CN and local-charge derivatives per column jat
    !$omp parallel default(none) &
@@ -3191,7 +3108,7 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    !$omp shared(d2cndiag, d2qlocacc, wpair, tpos) &
    !$omp private(iat, jat, kkat, xat, ic, it, ntouch, nfin, kat, tat, hat, cat, cent) &
    !$omp private(hoff, pat) &
-   !$omp private(dcn, dqloc, dx, gcn, gqloc, mark, touch, hmap)
+   !$omp private(dcn, dqloc, gcn, gqloc, mark, touch, hmap)
    allocate(gcn(3, mol%nat), gqloc(3, mol%nat), source=0.0_wp)
    allocate(mark(mol%nat), source=.false.)
    allocate(touch(mol%nat), hmap(mol%nat))
@@ -3242,14 +3159,13 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
                ntouch = ntouch + 1
                touch(ntouch) = kkat
             end if
-            gcn(:, kkat) = gcn(:, kkat) + wpair(3, kat) * dcn
+            gcn(:, kkat) = gcn(:, kkat) + wpair(7, kat) * dcn
 
             hat = hmap(kkat)
             if (hat > 0) then
-               dx = mol%xyz(:, kkat) - mol%xyz(:, iat)
                do ic = 1, 3
                   hessian%hesslist(:, ic, hat) = hessian%hesslist(:, ic, hat) &
-                     & + (wpair(1, kat) * dcn(ic) + wpair(2, kat) * dqloc(ic)) * dx
+                     & + wpair(1:3, kat) * dcn(ic) + wpair(4:6, kat) * dqloc(ic)
                end do
             end if
          end do
@@ -3262,15 +3178,14 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
       do kat = list%inl(jat) + 1, list%inl(jat + 1) - 1
          kkat = list%nlat(kat)
          tat = tpos(kat)
-         dx = mol%xyz(:, jat) - mol%xyz(:, kkat)
-         gcn(:, kkat) = gcn(:, kkat) + wpair(1, tat) * dx
+         gcn(:, kkat) = gcn(:, kkat) + wpair(1:3, tat)
          ! dqloc_k/dR_j in the row of j, or mirrored from the row of k
          if (kkat >= jat) then
             pat = kat - hoff
          else
             pat = tat - list%inl(kkat) + cache%hinl(kkat)
          end if
-         gqloc(:, kkat) = wpair(2, tat) * dx &
+         gqloc(:, kkat) = wpair(4:6, tat) &
             & + d2qlocacc(kkat) * cache%dqlocdrlist(:, cache%cnmap(pat))
       end do
 
@@ -3310,44 +3225,28 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    deallocate(gcn, gqloc, mark, touch, hmap)
    !$omp end parallel
 
-   ! Strain counterparts of the CN-CN and qloc-qloc couplings
-   do iat = 1, mol%nat
-      mlcn(:, :, iat) = mlcn(:, :, iat) + 0.5_wp * d2cndiag(iat) * cache%dcndL(:, :, iat)
-      mlq(:, :, iat) = mlq(:, :, iat) + 0.5_wp * d2qlocacc(iat) * cache%dqlocdL(:, :, iat)
-      do kat = list%inl(iat) + 1, find_lower_start(list, iat) - 1
-         jat = list%nlat(kat)
-         mlcn(:, :, iat) = mlcn(:, :, iat) &
-            & + 0.5_wp * wpair(3, kat) * cache%dcndL(:, :, jat)
-         mlcn(:, :, jat) = mlcn(:, :, jat) &
-            & + 0.5_wp * wpair(3, kat) * cache%dcndL(:, :, iat)
-      end do
-   end do
-   el9(:, :) = 0.0_wp
-   call add_chain_products(cache%dcndL, mlcn, el9)
-   call add_chain_products(cache%dqlocdL, mlq, el9)
-   el4(:, :, :, :) = el4 + reshape(el9, [3, 3, 3, 3])
+   ! Products of the CN and local charge strain derivatives with their weights
+   hess9(:, :) = 0.0_wp
+   call add_chain_products(cache%dcndL, mlcn, hess9)
+   call add_chain_products(cache%dqlocdL, mlq, hess9)
+   dsigmadL(:, :, :, :) = dsigmadL + reshape(hess9, [3, 3, 3, 3])
 
-   deallocate(v, dcndiag, dqlocdiag, d2cndiag, d2qlocacc, wpair, tpos)
+   deallocate(dcndiag, dqlocdiag, d2cndiag, d2qlocacc, wpair, tpos)
 
-   call self%ncoord%add_coordination_number_hessian_list(mol, dtrans, cnacc, &
-      & hessian%list, hessian%list, hessian%hesslist, el4, error)
+   call self%ncoord%add_coordination_number_hessian_list(mol, cache%trans, cnacc, &
+      & hessian%list, hessian%list, hessian%hesslist, dsigmadL, error)
    if (allocated(error)) return
 
-   call self%ncoord_en%add_coordination_number_hessian_list(mol, dtrans, &
-      & qlocacc, hessian%list, hessian%list, hessian%hesslist, el4, error)
+   call self%ncoord_en%add_coordination_number_hessian_list(mol, cache%trans, &
+      & qlocacc, hessian%list, hessian%list, hessian%hesslist, dsigmadL, error)
    if (allocated(error)) return
 
-   if (present(elst)) then
-      call add_explicit_virial(self, mol, cache, p, alpha, beta, el4, error, &
-         & cnacc, qlocacc, hessian%list)
-      if (allocated(error)) return
+   ! Virial of the pairs, the one of the CN is part of the CN Hessian
+   call add_strain_virial(sigma, dsigmadL)
 
-      elst(:, :, :, :) = elst + el4
-   end if
+   deallocate(cnacc, qlocacc, v)
 
-   deallocate(cnacc, qlocacc)
-
-end subroutine get_explicit_hessian_0d_list
+end subroutine add_explicit_hessian_list
 
 
 end module multicharge_model_eeqbc

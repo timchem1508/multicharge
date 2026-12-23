@@ -56,10 +56,7 @@ Evaluate molecular energy gradient and virial.
 Evaluate molecular charge gradient and virial.
 
 *-hess, --hess*::
-Evaluate the analytical Hessian and strain Hessian (periodic systems only without neighbour list)
-
-*-numhess, --numhess*::
-Evaluate the semi-numerical Hessian and pressure tensor
+Evaluate the analytical Hessian and strain derivative of the virial
 
 *-v, -verbose, --verbose*::
 Show more

@@ -227,7 +227,7 @@ end subroutine get_hess_rec_1d
 !> phase G.r, and the squared distance from the wire. All reciprocal vectors are
 !> parallel to the wire, G is inversely proportional to the length, and the sum over
 !> them reduces to scalars.
-pure subroutine get_strain_hess_rec_1d(rij, alpha, len1, u_hat, trans, elst)
+pure subroutine get_strain_hess_rec_1d(rij, alpha, len1, u_hat, trans, dsigmadL)
 
    !> Interatomic displacement vector
    real(wp), intent(in) :: rij(3)
@@ -244,8 +244,8 @@ pure subroutine get_strain_hess_rec_1d(rij, alpha, len1, u_hat, trans, elst)
    !> Half-space reciprocal lattice vectors
    real(wp), intent(in) :: trans(:, :)
 
-   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
-   real(wp), intent(out) :: elst(3, 3, 3, 3)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(out) :: dsigmadL(3, 3, 3, 3)
 
    integer :: itr, ia, ib, ic, id
    real(wp) :: r_perp(3), alp2, inv_len, x, y, g_par, gv, cos_gv, sin_gv
@@ -320,7 +320,7 @@ pure subroutine get_strain_hess_rec_1d(rij, alpha, len1, u_hat, trans, elst)
                   & - uu(ic, id) * pu(ia, ib)
                d2q(3) = 2.0_wp * alp2 * (dp(ia, ic, id) * r_perp(ib) &
                   & + r_perp(ia) * dp(ib, ic, id))
-               elst(ia, ib, ic, id) = inv_len * ( &
+               dsigmadL(ia, ib, ic, id) = inv_len * ( &
                   & dot_product(dq(ia, ib, :), matmul(d2, dq(ic, id, :))) &
                   & + dot_product(d1, d2q))
             end do

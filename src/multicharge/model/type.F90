@@ -31,7 +31,7 @@ module multicharge_model_type
    use mctc_io_structure_atomsort, only : get_spatial_order
    use mctc_ncoord, only : ncoord_type
    use multicharge_blas, only : gemv, gemm
-   use multicharge_hessian, only : mchrg_hessian, new_hessian_blocks, hess_index
+   use multicharge_hessian, only : mchrg_hessian
    use multicharge_linal, only : max_group, add_transposed_product, &
       & gather_group_list, multiply_group_list
    use multicharge_model_cache, only : mchrg_cache, clear_solve_derivs
@@ -42,13 +42,12 @@ module multicharge_model_type
    implicit none
    private
 
-   public :: mchrg_model_type, mchrg_hessian, check_list, csr_matvec, hess_index, &
-      & get_dqdr_row, new_partial_derivs, new_hessian_blocks
+   public :: mchrg_model_type, mchrg_hessian, check_list, get_dqdr_row, &
+      & new_partial_derivs
 
    ! Used by the Hessian submodule, gfortran does not link private procedures
    public :: get_inverse_list, get_constraint_factors, get_group_dqdr, &
-      & get_max_neighbors, get_adjoint_vector, print_stage_time, &
-      & ensure_partial_derivs, get_dqdL_list, new_trialprod
+      & get_adjoint_vector, ensure_partial_derivs, get_dqdL_list, new_trialprod
 
 
    !> Abstract multicharge model type
@@ -136,17 +135,11 @@ module multicharge_model_type
       generic :: get_implicit_hessian => get_implicit_hessian_dense, &
          & get_implicit_hessian_list
 
-      !> Calculate semi-numerical Hessian in packed lower-triangle storage
-      procedure, private :: get_numhess_packed
-
-      !> Calculate semi-numerical Hessian in dense symmetric storage
-      procedure, private :: get_numhess_dense
-
-      !> Calculate semi-numerical Hessian and pressure tensor
-      generic :: get_numhess => get_numhess_packed, get_numhess_dense
-
       !> Calculate local charges from electronegativity weighted CN
       procedure :: local_charge
+
+      !> Lattice translations of the lattice sums
+      procedure :: get_trans
 
       !> Whether the model supports the CSR neighbour list representation
       procedure :: supports_list
@@ -342,8 +335,8 @@ module multicharge_model_type
       end subroutine get_grad
 
       !> Explicit part of the molecular nuclear Hessian at fixed p and charges q
-      subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, &
-         & elst, alpha, beta)
+      subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, &
+         & dsigmadL, error, alpha, beta)
          import :: mchrg_model_type, structure_type, mchrg_cache, error_type, wp
 
          !> Multicharge model type
@@ -361,11 +354,12 @@ module multicharge_model_type
          !> Molecular nuclear Hessian
          real(wp), intent(inout) :: hessian(:, :)
 
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d),
+         !> added to
+         real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
          !> Error handling
          type(error_type), allocatable, intent(out) :: error
-
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional Coulomb matrix prefactor
          real(wp), intent(in), optional :: alpha
@@ -375,8 +369,8 @@ module multicharge_model_type
       end subroutine get_explicit_hessian_dense
 
       !> Explicit part of the molecular nuclear Hessian on a sorted complete list
-      subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, error, &
-         & list, elst, alpha, beta)
+      subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, &
+         & dsigmadL, error, list, alpha, beta)
          import :: mchrg_model_type, structure_type, mchrg_cache, csr_list, &
             & mchrg_hessian, error_type, wp
 
@@ -395,14 +389,15 @@ module multicharge_model_type
          !> Molecular nuclear Hessian in compressed storage
          type(mchrg_hessian), intent(inout) :: hessian
 
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d),
+         !> added to
+         real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
          !> Error handling
          type(error_type), allocatable, intent(out) :: error
 
          !> Multicharge neighborlist type (sorted complete)
          type(csr_list), intent(in) :: list
-
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional Coulomb matrix prefactor
          real(wp), intent(in), optional :: alpha
@@ -416,7 +411,7 @@ module multicharge_model_type
    interface
       !> Compute the nuclear Hessian of the electrostatic energy
       module subroutine get_electrostatic_hessian_dense(self, mol, solver, cache, &
-         & error, hessian, elst, gradient, sigma, unit, verbosity)
+         & error, hessian, dsigmadL, gradient, sigma, unit, verbosity)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -436,8 +431,8 @@ module multicharge_model_type
          !> Molecular nuclear Hessian
          real(wp), intent(out) :: hessian(:, :)
 
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+         real(wp), intent(out) :: dsigmadL(:, :, :, :)
 
          !> Optional gradient of the energy, added to
          real(wp), intent(inout), optional, contiguous :: gradient(:, :)
@@ -454,7 +449,7 @@ module multicharge_model_type
 
       !> Compute the molecular nuclear Hessian of the electrostatic energy on a list
       module subroutine get_electrostatic_hessian_list(self, mol, solver, cache, &
-         & error, hessian, list, elst, half, gradient, sigma, unit, verbosity)
+         & error, hessian, dsigmadL, list, half, gradient, sigma, unit, verbosity)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -475,11 +470,11 @@ module multicharge_model_type
          !> half (if given), on hessian%list (if already set), or on list
          type(mchrg_hessian), intent(inout) :: hessian
 
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+         real(wp), intent(out) :: dsigmadL(:, :, :, :)
+
          !> Sorted complete neighborlist, walked along the complete rows
          type(csr_list), intent(in) :: list
-
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional sorted half list of the update holding the pair arrays and blocks
          type(csr_list), intent(in), optional :: half
@@ -499,7 +494,7 @@ module multicharge_model_type
 
       !> Compute the implicit Hessian of the electrostatic energy
       module subroutine get_implicit_hessian_dense(self, mol, cache, hessian, &
-         & dqdr, elst, dqdL)
+         & dsigmadL, dqdr, dqdL)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -513,19 +508,20 @@ module multicharge_model_type
          !> Molecular nuclear Hessian
          real(wp), intent(inout) :: hessian(:, :)
 
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d),
+         !> added to
+         real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
          !> Derivatives of the charges w.r.t. positions, dqdr(:, x, b) = dq_b/dR_x
          real(wp), intent(in) :: dqdr(:, :, :)
 
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
-
-         !> Optional derivatives of the charges w.r.t. strain (required when elst is given)
-         real(wp), intent(in), optional :: dqdL(:, :, :)
+         !> Derivatives of the charges w.r.t. strain
+         real(wp), intent(in) :: dqdL(:, :, :)
       end subroutine get_implicit_hessian_dense
 
       !> Compute the implicit Hessian of the electrostatic energy on a list
       module subroutine get_implicit_hessian_list(self, mol, cache, hessian, &
-         & list, elst, times)
+         & dsigmadL, list, times)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -539,11 +535,12 @@ module multicharge_model_type
          !> Molecular nuclear Hessian in compressed storage
          type(mchrg_hessian), intent(inout) :: hessian
 
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d),
+         !> added to
+         real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
          !> Multicharge neighborlist type (sorted complete)
          type(csr_list), intent(in) :: list
-
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Times of the group derivatives and their contraction
          real(wp), intent(out), optional :: times(2)
@@ -551,7 +548,7 @@ module multicharge_model_type
 
       !> Compute the nuclear Hessian of an external function of the charges
       module subroutine get_external_hessian_dense(self, mol, solver, cache, &
-         & error, dfdq, hessian, d2fdq2, dfdrdq, elst, gradient, sigma, unit, &
+         & error, dfdq, hessian, dsigmadL, d2fdq2, dfdrdq, gradient, sigma, unit, &
          & verbosity)
 
          !> Electronegativity-equilibration model
@@ -575,14 +572,14 @@ module multicharge_model_type
          !> Nuclear Hessian of the external function without d2f/dR2
          real(wp), intent(out) :: hessian(:, :)
 
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+         real(wp), intent(out) :: dsigmadL(:, :, :, :)
+
          !> Optional second derivative of the external function w.r.t. atomic charges
          real(wp), intent(in), optional :: d2fdq2(:, :)
 
          !> Optional mixed derivative of the external function w.r.t. positions and charges
          real(wp), intent(in), optional :: dfdrdq(:, :, :)
-
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional gradient of the external function, added to
          real(wp), intent(inout), optional, contiguous :: gradient(:, :)
@@ -599,8 +596,8 @@ module multicharge_model_type
 
       !> Compute the nuclear Hessian of an external function on a list
       module subroutine get_external_hessian_list(self, mol, solver, cache, &
-         & error, dfdq, hessian, list, d2fdq2, d2fdq2_list, dfdrdq, &
-         & dfdrdq_list, elst, half, gradient, sigma, unit, verbosity)
+         & error, dfdq, hessian, dsigmadL, list, d2fdq2, d2fdq2_list, &
+         & dfdrdq, dfdrdq_list, half, gradient, sigma, unit, verbosity)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -623,6 +620,9 @@ module multicharge_model_type
          !> Molecular nuclear Hessian in compressed storage
          type(mchrg_hessian), intent(inout) :: hessian
 
+         !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+         real(wp), intent(out) :: dsigmadL(:, :, :, :)
+
          !> Neighborlist type (sorted complete)
          type(csr_list), intent(in) :: list
 
@@ -637,9 +637,6 @@ module multicharge_model_type
 
          !> Sorted complete list of the mixed derivative w.r.t. positions and charges
          type(csr_list), intent(in), optional :: dfdrdq_list
-
-         !> Optional strain Hessian x -> (1 + eps) x, element (a, b, c, d) is eps_ab, eps_cd
-         real(wp), intent(inout), optional :: elst(:, :, :, :)
 
          !> Optional sorted half list of the update holding the pair arrays and blocks
          type(csr_list), intent(in), optional :: half
@@ -656,108 +653,6 @@ module multicharge_model_type
          !> Verbosity level
          integer, intent(in), optional :: verbosity
       end subroutine get_external_hessian_list
-
-      !> Semi-numerical Hessian and pressure tensor
-      module subroutine get_numhess_packed(self, mol, solver, cache, error, &
-         & qvec, energy, grad, sigma, hess, press, list, unit, verbosity, &
-         & efield)
-
-         !> Electronegativity-equilibration model
-         class(mchrg_model_type), intent(in) :: self
-
-         !> Molecular structure data
-         type(structure_type), intent(in) :: mol
-
-         !> The solver instance
-         class(mchrg_solver_type), intent(in) :: solver
-
-         !> Cache handling for the unperturbed system
-         type(mchrg_cache), intent(inout) :: cache
-
-         !> Error handling
-         type(error_type), allocatable, intent(out) :: error
-
-         !> Atomic partial charges of the unperturbed system
-         real(wp), intent(out), contiguous :: qvec(:)
-
-         !> Electrostatic energy of the unperturbed system
-         real(wp), intent(inout), contiguous :: energy(:)
-
-         !> Energy gradient of the unperturbed system
-         real(wp), intent(inout), contiguous :: grad(:, :)
-
-         !> Virial of the unperturbed system
-         real(wp), intent(inout), contiguous :: sigma(:, :)
-
-         !> Hessian matrix d2E/dR2 in packed lower-triangle storage
-         real(wp), intent(out) :: hess(:)
-
-         !> Virial derivatives w.r.t. strain (3, 3, 3, 3)
-         real(wp), intent(out) :: press(:, :, :, :)
-
-         !> neighborlist optional type
-         type(csr_list), intent(in), optional :: list
-
-         !> Output unit
-         integer, intent(in), optional :: unit
-
-         !> Verbosity level
-         integer, intent(in), optional :: verbosity
-
-         !> Optional external electric field
-         real(wp), intent(in), optional :: efield(:)
-      end subroutine get_numhess_packed
-
-      !> Semi-numerical Hessian in dense symmetric storage
-      module subroutine get_numhess_dense(self, mol, solver, cache, error, &
-         & qvec, energy, grad, sigma, hess, press, list, unit, verbosity, &
-         & efield)
-
-         !> Electronegativity-equilibration model
-         class(mchrg_model_type), intent(in) :: self
-
-         !> Molecular structure data
-         type(structure_type), intent(in) :: mol
-
-         !> The solver instance
-         class(mchrg_solver_type), intent(in) :: solver
-
-         !> Cache handling for the unperturbed system
-         type(mchrg_cache), intent(inout) :: cache
-
-         !> Error handling
-         type(error_type), allocatable, intent(out) :: error
-
-         !> Atomic partial charges of the unperturbed system
-         real(wp), intent(out), contiguous :: qvec(:)
-
-         !> Electrostatic energy of the unperturbed system
-         real(wp), intent(inout), contiguous :: energy(:)
-
-         !> Energy gradient of the unperturbed system
-         real(wp), intent(inout), contiguous :: grad(:, :)
-
-         !> Virial of the unperturbed system
-         real(wp), intent(inout), contiguous :: sigma(:, :)
-
-         !> Hessian matrix d2E/dR2
-         real(wp), intent(out) :: hess(:, :)
-
-         !> Virial derivatives w.r.t. positions (3, 3, 3, nat) or strain (3, 3, 3, 3)
-         real(wp), intent(out) :: press(:, :, :, :)
-
-         !> neighborlist optional type
-         type(csr_list), intent(in), optional :: list
-
-         !> Output unit
-         integer, intent(in), optional :: unit
-
-         !> Verbosity level
-         integer, intent(in), optional :: verbosity
-
-         !> Optional external electric field
-         real(wp), intent(in), optional :: efield(:)
-      end subroutine get_numhess_dense
    end interface
 
    !> Smallest positive working-precision number
@@ -1037,10 +932,10 @@ subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL, &
       if (present(dlambdadr)) dlambdadr = cache%dlambdadr
 
       if (verbosity_q > 0) then
-         call print_stage_time(print_unit, "Inverse on the neighborlist", &
-            & timer%get("inverse"))
-         call print_stage_time(print_unit, "Charge derivatives S*dB/dR", &
-            & timer%get("product"))
+         write(print_unit, '(a, t34, ":", a)') &
+            & "Inverse on the neighborlist", format_time(timer%get("inverse"))
+         write(print_unit, '(a, t34, ":", a)') &
+            & "Charge derivatives S*dB/dR", format_time(timer%get("product"))
          write(print_unit, "(a)") ''
       end if
    else
@@ -1237,7 +1132,8 @@ subroutine get_dqdr_list(mol, cache, list)
 
    call get_spatial_order(mol%xyz, order)
    ngrp = (mol%nat + max_group - 1) / max_group
-   nbmax = min(mol%nat, max_group * get_max_neighbors(mol%nat, list))
+   nbmax = min(mol%nat, max_group &
+      & * int(maxval(list%inl(2:mol%nat + 1) - list%inl(:mol%nat))))
 
    allocate(ufin(mol%nat))
    do i = 1, mol%nat
@@ -1384,24 +1280,6 @@ subroutine get_group_dqdr(cache, list, half, hfin, group, nb, bloc, blist, qpos,
    end do
 
 end subroutine get_group_dqdr
-
-
-!> Largest number of entries of a row of a complete neighborlist
-function get_max_neighbors(nat, list) result(kmax)
-
-   !> Number of atoms
-   integer, intent(in) :: nat
-
-   !> Complete neighborlist
-   type(csr_list), intent(in) :: list
-
-   !> Largest number of neighbors
-   integer :: kmax
-
-   kmax = 0
-   if (nat > 0) kmax = int(maxval(list%inl(2:nat + 1) - list%inl(:nat)))
-
-end function get_max_neighbors
 
 
 !> Allocate the partial derivatives in the cache and set them to zero
@@ -1738,6 +1616,37 @@ subroutine check_list(self, mol, list, error)
 end subroutine check_list
 
 
+!> Lattice translations of the lattice sums, a neighbour list already holds them
+subroutine get_trans(self, mol, trans, error, list)
+
+   !> Electronegativity-equilibration model
+   class(mchrg_model_type), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Lattice translations, only the origin for molecules
+   real(wp), allocatable, intent(out) :: trans(:, :)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Optional CSR neighbour list
+   type(csr_list), intent(in), optional :: list
+
+   if (present(list)) then
+      if (allocated(list%trans)) then
+         trans = list%trans
+         return
+      end if
+   end if
+
+   call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, trans, &
+      & error)
+
+end subroutine get_trans
+
+
 !> Whether each row holds its diagonal followed by the neighbors in descending
 !> order, i.e. the upper triangle precedes the lower one
 pure function is_sorted_list(nat, list) result(sorted)
@@ -1764,29 +1673,6 @@ pure function is_sorted_list(nat, list) result(sorted)
    end do
 
 end function is_sorted_list
-
-
-!> Product of a symmetric matrix in the CSR list layout with a vector
-subroutine csr_matvec(nat, mat, list, xvec, yvec)
-
-   !> Number of rows
-   integer, intent(in) :: nat
-
-   !> Matrix values on the upper triangle of the CSR list
-   real(wp), intent(in) :: mat(:)
-
-   !> CSR neighbour list, half or sorted complete
-   type(csr_list), intent(in) :: list
-
-   !> Input vector
-   real(wp), intent(in) :: xvec(:)
-
-   !> Matrix-vector product
-   real(wp), intent(inout) :: yvec(:)
-
-   call spsymv_csr(nat, mat, list%inl, list%nlat, xvec, yvec, uplo="u")
-
-end subroutine csr_matvec
 
 
 !> Local charges from the electronegativity weighted CN
@@ -1870,8 +1756,6 @@ subroutine print_gradient_header(unit, verbosity, timer)
 end subroutine print_gradient_header
 
 
-
-
 !> Print gradient calculation time
 subroutine print_gradient_time(unit, verbosity, timer)
    !> Output unit
@@ -1888,23 +1772,6 @@ subroutine print_gradient_time(unit, verbosity, timer)
       write(unit, "(a)") ''
    end if
 end subroutine print_gradient_time
-
-
-
-
-!> Print the elapsed time of a stage of a calculation
-subroutine print_stage_time(unit, label, time)
-   !> Output unit
-   integer, intent(in) :: unit
-
-   !> Name of the stage
-   character(len=*), intent(in) :: label
-
-   !> Elapsed time in seconds
-   real(wp), intent(in) :: time
-
-   write(unit, '(a, t34, ":", a)') label, format_time(time)
-end subroutine print_stage_time
 
 
 end module multicharge_model_type

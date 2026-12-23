@@ -291,7 +291,7 @@ end subroutine get_hess_rec
 
 !> Second strain derivative of the reciprocal-space part of sum_ij left_i A_ij right_j,
 !> including the terms i = j
-subroutine add_strain_hess_rec(ewald, xyz, left, right, elst)
+subroutine add_strain_hess_rec(ewald, xyz, left, right, dsigmadL)
 
    !> Prepared periodic Ewald geometry and lattice translations
    type(ewald_data), intent(in) :: ewald
@@ -305,24 +305,24 @@ subroutine add_strain_hess_rec(ewald, xyz, left, right, elst)
    !> Right atomic weights
    real(wp), intent(in) :: right(:)
 
-   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
-   real(wp), intent(inout) :: elst(:, :, :, :)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
 
    integer :: iat, jat, nat
-   real(wp) :: weight, rij(3), tmp(3, 3, 3, 3), elst_local(3, 3, 3, 3)
+   real(wp) :: weight, rij(3), tmp(3, 3, 3, 3), dsigmadL_local(3, 3, 3, 3)
 
    if (ewald%ndim == 3) then
       call add_strain_hess_rec_3d(xyz, ewald%covolume, ewald%alpha, ewald%rtrans, &
-         & left, right, elst)
+         & left, right, dsigmadL)
       return
    end if
    if (ewald%ndim == 0) return
 
    nat = size(xyz, 2)
-   elst_local(:, :, :, :) = 0.0_wp
+   dsigmadL_local(:, :, :, :) = 0.0_wp
    !$omp parallel do default(none) schedule(runtime) &
    !$omp shared(ewald, xyz, left, right, nat) private(iat, jat, weight, rij, tmp) &
-   !$omp reduction(+:elst_local)
+   !$omp reduction(+:dsigmadL_local)
    do iat = 1, nat
       do jat = 1, iat
          rij = xyz(:, jat) - xyz(:, iat)
@@ -336,11 +336,11 @@ subroutine add_strain_hess_rec(ewald, xyz, left, right, elst)
             call get_strain_hess_rec_2d(rij, ewald%alpha, ewald%covolume, &
                & ewald%axis_vec, ewald%rtrans, tmp)
          end select
-         elst_local(:, :, :, :) = elst_local + weight * tmp
+         dsigmadL_local(:, :, :, :) = dsigmadL_local + weight * tmp
       end do
    end do
    !$omp end parallel do
-   elst(:, :, :, :) = elst + elst_local
+   dsigmadL(:, :, :, :) = dsigmadL + dsigmadL_local
 
 end subroutine add_strain_hess_rec
 

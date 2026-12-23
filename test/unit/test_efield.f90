@@ -90,6 +90,7 @@ subroutine collect_efield(testsuite)
       & new_unittest("eeqbc-hessian-2d", test_eeqbc_hessian_2d), &
       & new_unittest("eeqbc-hessian-3d", test_eeqbc_hessian_3d), &
       & new_unittest("eeqbc-hessian-list", test_eeqbc_hessian_list), &
+      & new_unittest("eeqbc-hessian-list-co2", test_eeqbc_hessian_list_co2), &
       & new_unittest("field-of-last-solve", test_field_of_last_solve) &
       & ]
 
@@ -378,75 +379,79 @@ subroutine check_hessian(error, mol, model_id)
 
    real(wp), parameter :: step = 1.0e-5_wp
    class(mchrg_model_type), allocatable :: model
-   type(direct_solver) :: solver
-   type(mchrg_cache) :: cache
    type(structure_type) :: moved
-   integer :: iat, ic, jc, ndim, col
-   real(wp) :: elst(3, 3, 3, 3), numelst(3, 3, 3, 3), sigma(3, 3), sp(3, 3), sm(3, 3)
-   real(wp), allocatable :: hessian(:, :), numhess(:, :), gradient(:, :)
-   real(wp), allocatable :: gp(:, :), gm(:, :), qvec(:), energy(:), weights(:)
+   integer :: iat, ic, jc, ndim, col, side
+   real(wp) :: dsigmadL(3, 3, 3, 3), numdsigmadL(3, 3, 3, 3), sigma(3, 3)
+   real(wp) :: extdsigmadL(3, 3, 3, 3), numextdsigmadL(3, 3, 3, 3)
+   real(wp), allocatable :: hessian(:, :), numhess(:, :), exthess(:, :)
+   real(wp), allocatable :: numexthess(:, :), gradient(:, :), weights(:)
 
    call get_model(mol, model_id, model, error)
    if (allocated(error)) return
 
    ndim = 3 * mol%nat
-   allocate(hessian(ndim, ndim), numhess(ndim, ndim), gradient(3, mol%nat), &
-      & gp(3, mol%nat), gm(3, mol%nat), qvec(mol%nat), energy(mol%nat), &
-      & source=0.0_wp)
+   allocate(hessian(ndim, ndim), numhess(ndim, ndim), exthess(ndim, ndim), &
+      & numexthess(ndim, ndim), gradient(3, mol%nat), source=0.0_wp)
    weights = [(sin(real(2 * iat, wp)), iat = 1, mol%nat)]
-   sigma(:, :) = 0.0_wp
 
    ! Hessian of the electrostatic energy
-   call new_direct_solver(solver, direct_input())
-   call model%get_numhess(mol, solver, cache, error, qvec, energy, gradient, sigma, &
-      & numhess, numelst, efield=efield)
-   if (allocated(error)) return
-
-   elst(:, :, :, :) = 0.0_wp
-   call get_electrostatic_hessian(model, mol, error, hessian, elst, efield=efield)
-   if (allocated(error)) return
-
-   call check_values(error, "Hessian", [hessian], [numhess], thr_hess)
-   call check_values(error, "Strain Hessian", [elst], [numelst], thr_hess)
+   dsigmadL(:, :, :, :) = 0.0_wp
+   call get_electrostatic_hessian(model, mol, error, hessian, dsigmadL, efield=efield)
    if (allocated(error)) return
 
    ! Hessian of a function of the charges
-   hessian(:, :) = 0.0_wp
-   elst(:, :, :, :) = 0.0_wp
-   call add_charge_hessian(model, mol, error, weights, hessian, elst=elst, &
+   extdsigmadL(:, :, :, :) = 0.0_wp
+   call add_charge_hessian(model, mol, error, weights, exthess, extdsigmadL, &
       & efield=efield)
    if (allocated(error)) return
 
+   ! Central differences w.r.t. the strain (iat = 0) and the positions
+   numdsigmadL(:, :, :, :) = 0.0_wp
+   numextdsigmadL(:, :, :, :) = 0.0_wp
    moved = mol
    do iat = 0, mol%nat
       do ic = 1, 3
          do jc = 1, merge(3, 1, iat == 0)
-            gp(:, :) = 0.0_wp
-            gm(:, :) = 0.0_wp
-            sp(:, :) = 0.0_wp
-            sm(:, :) = 0.0_wp
-            call displace(moved, mol, ic, jc, iat, step)
-            call add_charge_gradient(model, moved, error, weights, gp, sp, &
-               & efield=efield)
-            if (allocated(error)) return
-
-            call displace(moved, mol, ic, jc, iat, -step)
-            call add_charge_gradient(model, moved, error, weights, gm, sm, &
-               & efield=efield)
-            if (allocated(error)) return
-
-            if (iat == 0) then
-               numelst(:, :, ic, jc) = 0.5_wp * (sp - sm) / step
-            else
+            do side = -1, 1, 2
+               call displace(moved, mol, ic, jc, iat, side * step)
                col = 3 * (iat - 1) + ic
-               numhess(:, col) = 0.5_wp * [gp - gm] / step
-            end if
+
+               gradient(:, :) = 0.0_wp
+               sigma(:, :) = 0.0_wp
+               call get_electrostatic_gradient(model, moved, error, gradient, sigma, &
+                  & efield=efield)
+               if (allocated(error)) return
+
+               if (iat == 0) then
+                  numdsigmadL(:, :, ic, jc) = numdsigmadL(:, :, ic, jc) &
+                     & + side * 0.5_wp * sigma / step
+               else
+                  numhess(:, col) = numhess(:, col) + side * 0.5_wp * [gradient] / step
+               end if
+
+               gradient(:, :) = 0.0_wp
+               sigma(:, :) = 0.0_wp
+               call add_charge_gradient(model, moved, error, weights, gradient, sigma, &
+                  & efield=efield)
+               if (allocated(error)) return
+
+               if (iat == 0) then
+                  numextdsigmadL(:, :, ic, jc) = numextdsigmadL(:, :, ic, jc) &
+                     & + side * 0.5_wp * sigma / step
+               else
+                  numexthess(:, col) = numexthess(:, col) &
+                     & + side * 0.5_wp * [gradient] / step
+               end if
+            end do
          end do
       end do
    end do
 
-   call check_values(error, "External Hessian", [hessian], [numhess], thr_hess)
-   call check_values(error, "External strain Hessian", [elst], [numelst], thr_hess)
+   call check_values(error, "Hessian", [hessian], [numhess], thr_hess)
+   call check_values(error, "Strain derivative", [dsigmadL], [numdsigmadL], thr_hess)
+   call check_values(error, "External Hessian", [exthess], [numexthess], thr_hess)
+   call check_values(error, "External strain derivative", [extdsigmadL], &
+      & [numextdsigmadL], thr_hess)
 
 end subroutine check_hessian
 
@@ -647,23 +652,52 @@ subroutine test_eeqbc_hessian_3d(error)
 end subroutine test_eeqbc_hessian_3d
 
 
-!> EEQBC Hessians of a molecule in the field on a list against the dense ones
+!> EEQBC Hessians of a molecule in the field on a list
 subroutine test_eeqbc_hessian_list(error)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
    type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "05")
+   call check_hessian_list(error, mol)
+
+end subroutine test_eeqbc_hessian_list
+
+
+!> EEQBC Hessians of a crystal in the field on a list
+subroutine test_eeqbc_hessian_list_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call check_hessian_list(error, mol)
+
+end subroutine test_eeqbc_hessian_list_co2
+
+
+!> Compare EEQBC Hessians in the field on a list against the dense ones
+subroutine check_hessian_list(error, mol)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
    class(mchrg_model_type), allocatable :: model
    type(cg_solver) :: solver
    type(csr_list) :: list
    type(distance_screening) :: screen
    type(mchrg_hessian) :: blocks
    integer :: iat, ndim
-   real(wp) :: elst(3, 3, 3, 3), refelst(3, 3, 3, 3)
+   real(wp) :: dsigmadL(3, 3, 3, 3), dsigmadL_ref(3, 3, 3, 3)
    real(wp), allocatable :: hessian(:, :), refhess(:, :), weights(:)
 
-   call get_structure(mol, "MB16-43", "05")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
 
@@ -679,36 +713,37 @@ subroutine test_eeqbc_hessian_list(error)
    allocate(hessian(ndim, ndim), refhess(ndim, ndim))
    weights = [(sin(real(2 * iat, wp)), iat = 1, mol%nat)]
 
-   elst(:, :, :, :) = 0.0_wp
-   refelst(:, :, :, :) = 0.0_wp
-   call get_electrostatic_hessian(model, mol, error, refhess, refelst, efield=efield)
+   dsigmadL(:, :, :, :) = 0.0_wp
+   dsigmadL_ref(:, :, :, :) = 0.0_wp
+   call get_electrostatic_hessian(model, mol, error, refhess, dsigmadL_ref, efield=efield)
    if (allocated(error)) return
 
-   call get_electrostatic_hessian(model, mol, error, blocks, list, elst=elst, &
+   call get_electrostatic_hessian(model, mol, error, blocks, dsigmadL, list, &
       & solver=solver, efield=efield)
    if (allocated(error)) return
 
    call blocks%expand(hessian)
    call check_values(error, "Hessian", [hessian], [refhess], thr_list)
-   call check_values(error, "Strain Hessian", [elst], [refelst], thr_list)
+   call check_values(error, "Strain derivative", [dsigmadL], [dsigmadL_ref], thr_list)
    if (allocated(error)) return
 
    refhess(:, :) = 0.0_wp
-   elst(:, :, :, :) = 0.0_wp
-   refelst(:, :, :, :) = 0.0_wp
-   call add_charge_hessian(model, mol, error, weights, refhess, elst=refelst, &
+   dsigmadL(:, :, :, :) = 0.0_wp
+   dsigmadL_ref(:, :, :, :) = 0.0_wp
+   call add_charge_hessian(model, mol, error, weights, refhess, dsigmadL_ref, &
       & efield=efield)
    if (allocated(error)) return
 
-   call add_charge_hessian(model, mol, error, weights, blocks, list, elst=elst, &
+   call add_charge_hessian(model, mol, error, weights, blocks, dsigmadL, list, &
       & solver=solver, efield=efield)
    if (allocated(error)) return
 
    call blocks%expand(hessian)
    call check_values(error, "External Hessian", [hessian], [refhess], thr_list)
-   call check_values(error, "External strain Hessian", [elst], [refelst], thr_list)
+   call check_values(error, "External strain derivative", [dsigmadL], [dsigmadL_ref], &
+      & thr_list)
 
-end subroutine test_eeqbc_hessian_list
+end subroutine check_hessian_list
 
 
 !> The derivatives use the field of the last solve in the cache

@@ -235,8 +235,8 @@ subroutine get_transposed_positions(list, tpos)
 end subroutine get_transposed_positions
 
 
-!> Add the strain Hessian of a pair block, elst(a, b, c, d) += box(a, c) r_b r_d
-pure subroutine add_strain_block(box, vec, elst)
+!> Add the strain derivative of a pair block, dsigmadL(a, b, c, d) += box(a, c) r_b r_d
+pure subroutine add_strain_block(box, vec, dsigmadL)
 
    !> Second derivative block w.r.t. the pair vector
    real(wp), intent(in) :: box(3, 3)
@@ -244,15 +244,16 @@ pure subroutine add_strain_block(box, vec, elst)
    !> Pair vector
    real(wp), intent(in) :: vec(3)
 
-   !> Strain Hessian
-   real(wp), intent(inout) :: elst(3, 3, 3, 3)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(3, 3, 3, 3)
 
    integer :: ib, ic, id
 
    do id = 1, 3
       do ic = 1, 3
          do ib = 1, 3
-            elst(:, ib, ic, id) = elst(:, ib, ic, id) + box(:, ic) * vec(ib) * vec(id)
+            dsigmadL(:, ib, ic, id) = dsigmadL(:, ib, ic, id) &
+               & + box(:, ic) * vec(ib) * vec(id)
          end do
       end do
    end do
@@ -260,19 +261,19 @@ pure subroutine add_strain_block(box, vec, elst)
 end subroutine add_strain_block
 
 
-!> Add the virial term of the strain Hessian, elst(a, c, c, d) += sigma(a, d)
-pure subroutine add_strain_virial(sigma, elst)
+!> Add the virial term of the strain derivative, dsigmadL(a, c, c, d) += sigma(a, d)
+pure subroutine add_strain_virial(sigma, dsigmadL)
 
    !> Virial
    real(wp), intent(in) :: sigma(3, 3)
 
-   !> Strain Hessian
-   real(wp), intent(inout) :: elst(3, 3, 3, 3)
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(3, 3, 3, 3)
 
    integer :: ic
 
    do ic = 1, 3
-      elst(:, ic, ic, :) = elst(:, ic, ic, :) + sigma
+      dsigmadL(:, ic, ic, :) = dsigmadL(:, ic, ic, :) + sigma
    end do
 
 end subroutine add_strain_virial

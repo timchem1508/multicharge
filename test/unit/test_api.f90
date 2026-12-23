@@ -109,6 +109,7 @@ subroutine test_hessian_methods_el(error)
    class(mchrg_model_type), allocatable :: model
    type(csr_list) :: list, half
    type(mchrg_hessian) :: sphess, hlhess
+   real(wp) :: dsigmadL1(3, 3, 3, 3), dsigmadL2(3, 3, 3, 3), dsigmadL3(3, 3, 3, 3)
    integer :: ndim, iat, ic
    real(wp), allocatable :: refhess(:, :), dense(:, :), hdense(:, :)
    real(wp), allocatable :: xxyz(:, :), yxyz(:, :), xvec(:), yvec(:), yref(:)
@@ -128,14 +129,24 @@ subroutine test_hessian_methods_el(error)
    allocate(xxyz(3, mol%nat), yxyz(3, mol%nat), xvec(ndim), yvec(ndim), &
       & yref(ndim))
 
-   call get_electrostatic_hessian(model, mol, error, refhess)
+   dsigmadL1 = 0.0_wp
+   dsigmadL2 = 0.0_wp
+   dsigmadL3 = 0.0_wp
+   call get_electrostatic_hessian(model, mol, error, refhess, dsigmadL1)
    if (allocated(error)) return
 
-   call get_electrostatic_hessian(model, mol, error, sphess, list)
+   call get_electrostatic_hessian(model, mol, error, sphess, dsigmadL2, list)
    if (allocated(error)) return
 
-   call get_electrostatic_hessian(model, mol, error, hlhess, list, half=half)
+   call get_electrostatic_hessian(model, mol, error, hlhess, dsigmadL3, list, half=half)
    if (allocated(error)) return
+
+   if (any(abs(dsigmadL2 - dsigmadL1) > thr1) &
+      & .or. any(abs(dsigmadL3 - dsigmadL1) > thr1)) then
+      call test_failed(error, &
+         & "Strain derivative of the virial on the list does not match")
+      return
+   end if
 
    call sphess%to_dense(dense)
    call hlhess%expand(hdense)
@@ -194,6 +205,7 @@ subroutine test_hessian_methods_ext(error)
    class(mchrg_model_type), allocatable :: model
    type(csr_list) :: list, half
    type(mchrg_hessian) :: sphess
+   real(wp) :: dsigmadL1(3, 3, 3, 3), dsigmadL2(3, 3, 3, 3)
    integer :: ndim, iat, jat, ic
    integer(i8) :: hat, nfin
    real(wp), allocatable :: dfdq(:), d2fdq2(:, :), dfdrdq(:, :, :)
@@ -234,13 +246,21 @@ subroutine test_hessian_methods_ext(error)
       end do
    end do
 
-   call add_charge_hessian(model, mol, error, dfdq, refhess, d2fdq2=d2fdq2, &
+   dsigmadL1 = 0.0_wp
+   dsigmadL2 = 0.0_wp
+   call add_charge_hessian(model, mol, error, dfdq, refhess, dsigmadL1, d2fdq2=d2fdq2, &
       & dfdrdq=dfdrdq)
    if (allocated(error)) return
 
-   call add_charge_hessian(model, mol, error, dfdq, sphess, list, &
+   call add_charge_hessian(model, mol, error, dfdq, sphess, dsigmadL2, list, &
       & d2fdq2=qval, d2fdq2_list=list, dfdrdq=rval, dfdrdq_list=list, half=half)
    if (allocated(error)) return
+
+   if (any(abs(dsigmadL2 - dsigmadL1) > thr1)) then
+      call test_failed(error, &
+         & "Strain derivative of the virial on the list does not match")
+      return
+   end if
 
    call sphess%expand(dense)
    if (any(abs(dense - refhess) > thr1)) then
@@ -274,6 +294,8 @@ subroutine test_api_cache_reuse(error)
    type(structure_type) :: mol
    class(mchrg_model_type), allocatable :: model
    type(mchrg_cache) :: cache
+   real(wp) :: dsigmadL1(3, 3, 3, 3), dsigmadL2(3, 3, 3, 3)
+   real(wp) :: dsigmadL_ext1(3, 3, 3, 3), dsigmadL_ext2(3, 3, 3, 3)
    integer :: ndim, iat
    real(wp), allocatable :: q1(:), q2(:), e1(:), e2(:), dfdq(:)
    real(wp), allocatable :: g1(:, :), g2(:, :), gext1(:, :), gext2(:, :)
@@ -304,6 +326,8 @@ subroutine test_api_cache_reuse(error)
    gext1 = 0.0_wp
    sext1 = 0.0_wp
    h_ext1 = 0.0_wp
+   dsigmadL_ext1 = 0.0_wp
+   dsigmadL1 = 0.0_wp
 
    call get_charges(model, mol, error, q1, energy=e1, cache=cache)
    if (allocated(error)) return
@@ -322,10 +346,10 @@ subroutine test_api_cache_reuse(error)
    call add_charge_gradient(model, mol, error, dfdq, gext1, sext1, cache=cache)
    if (allocated(error)) return
 
-   call add_charge_hessian(model, mol, error, dfdq, h_ext1, cache=cache)
+   call add_charge_hessian(model, mol, error, dfdq, h_ext1, dsigmadL_ext1, cache=cache)
    if (allocated(error)) return
 
-   call get_electrostatic_hessian(model, mol, error, h_el1, cache=cache)
+   call get_electrostatic_hessian(model, mol, error, h_el1, dsigmadL1, cache=cache)
    if (allocated(error)) return
 
    ! Independent standalone calls as reference
@@ -335,6 +359,8 @@ subroutine test_api_cache_reuse(error)
    gext2 = 0.0_wp
    sext2 = 0.0_wp
    h_ext2 = 0.0_wp
+   dsigmadL_ext2 = 0.0_wp
+   dsigmadL2 = 0.0_wp
 
    call get_electrostatic_gradient(model, mol, error, g2, s2, energy=e2)
    if (allocated(error)) return
@@ -342,12 +368,17 @@ subroutine test_api_cache_reuse(error)
    call gemv(dqdr, dfdq, gext2)
    call gemv(dqdL, dfdq, sext2)
 
-   call add_charge_hessian(model, mol, error, dfdq, h_ext2)
+   call add_charge_hessian(model, mol, error, dfdq, h_ext2, dsigmadL_ext2)
    if (allocated(error)) return
 
-   call get_electrostatic_hessian(model, mol, error, h_el2)
+   call get_electrostatic_hessian(model, mol, error, h_el2, dsigmadL2)
    if (allocated(error)) return
 
+   if (any(abs(dsigmadL1 - dsigmadL2) > thr1) &
+      & .or. any(abs(dsigmadL_ext1 - dsigmadL_ext2) > thr1)) then
+      call test_failed(error, "Cached strain derivatives disagree with standalone")
+      return
+   end if
    if (any(abs(q1 - q2) > thr) .or. any(abs(e1 - e2) > thr)) then
       call test_failed(error, "Cached charges or energy disagree with standalone")
       return
@@ -422,7 +453,8 @@ subroutine test_api_el_hessian(error)
    integer :: ndim
    real(wp), allocatable :: h1(:, :), h2(:, :), h3(:, :), h4(:, :)
    real(wp), allocatable :: g1(:, :), g2(:, :)
-   real(wp) :: el1(3, 3, 3, 3), el2(3, 3, 3, 3), el3(3, 3, 3, 3)
+   real(wp) :: dsigmadL1(3, 3, 3, 3), dsigmadL2(3, 3, 3, 3), dsigmadL3(3, 3, 3, 3)
+   real(wp) :: dsigmadL4(3, 3, 3, 3)
    real(wp) :: s1(3, 3), s2(3, 3)
 
    call get_structure(mol, "MB16-43", "05")
@@ -438,43 +470,45 @@ subroutine test_api_el_hessian(error)
    ndim = 3 * mol%nat
    allocate(h1(ndim, ndim), h2(ndim, ndim), h3(ndim, ndim), h4(ndim, ndim))
    allocate(g1(3, mol%nat), g2(3, mol%nat), source=0.0_wp)
-   el1 = 0.0_wp
-   el2 = 0.0_wp
-   el3 = 0.0_wp
    s1 = 0.0_wp
    s2 = 0.0_wp
 
-   ! Dense with elst + gradient
-   call get_electrostatic_hessian(model, mol, error, h1, elst=el1, &
+   ! Dense with gradient
+   call get_electrostatic_hessian(model, mol, error, h1, dsigmadL1, &
       & gradient=g1, sigma=s1)
    if (allocated(error)) return
 
-   ! Dense without elst
-   call get_electrostatic_hessian(model, mol, error, h2)
+   ! Dense without gradient, Hessian and strain derivative are overwritten
+   h2 = 2.0_wp
+   dsigmadL4 = 2.0_wp
+   call get_electrostatic_hessian(model, mol, error, h2, dsigmadL4)
    if (allocated(error)) return
 
-   ! Complete list with elst
-   call get_electrostatic_hessian(model, mol, error, sphess, list, elst=el2)
+   ! Complete list
+   dsigmadL2 = 2.0_wp
+   call get_electrostatic_hessian(model, mol, error, sphess, dsigmadL2, list)
    if (allocated(error)) return
 
-   ! Half list with elst + gradient
-   call get_electrostatic_hessian(model, mol, error, hlhess, list, elst=el3, &
+   ! Half list with gradient
+   dsigmadL3 = 2.0_wp
+   call get_electrostatic_hessian(model, mol, error, hlhess, dsigmadL3, list, &
       & half=half, gradient=g2, sigma=s2)
    if (allocated(error)) return
 
    call sphess%expand(h3)
    call hlhess%expand(h4)
 
-   if (any(abs(h1 - h2) > thr)) then
-      call test_failed(error, "Dense Hessian with and without elst disagree")
+   if (any(abs(h1 - h2) > thr) .or. any(abs(dsigmadL1 - dsigmadL4) > thr)) then
+      call test_failed(error, "Dense Hessian with and without gradient disagree")
       return
    end if
    if (any(abs(h3 - h1) > thr1) .or. any(abs(h4 - h1) > thr1)) then
       call test_failed(error, "List API electrostatic Hessian disagrees with dense")
       return
    end if
-   if (any(abs(el2 - el1) > thr1) .or. any(abs(el3 - el1) > thr1)) then
-      call test_failed(error, "List API strain Hessian disagrees with dense")
+   if (any(abs(dsigmadL2 - dsigmadL1) > thr1) &
+      & .or. any(abs(dsigmadL3 - dsigmadL1) > thr1)) then
+      call test_failed(error, "List API strain derivative disagrees with dense")
       return
    end if
    if (any(abs(g2 - g1) > thr1) .or. any(abs(s2 - s1) > thr1)) then
@@ -497,6 +531,8 @@ subroutine test_api_charge_hessian(error)
    type(csr_list) :: list, half
    type(mchrg_hessian) :: sphess, hlhess
    integer :: ndim, iat
+   real(wp) :: dsigmadL1(3, 3, 3, 3), dsigmadL2(3, 3, 3, 3), dsigmadL3(3, 3, 3, 3)
+   real(wp) :: dsigmadL4(3, 3, 3, 3)
    real(wp), allocatable :: qvec(:), weights(:)
    real(wp), allocatable :: h1(:, :), h2(:, :), h3(:, :), h4(:, :)
 
@@ -517,23 +553,27 @@ subroutine test_api_charge_hessian(error)
       weights(iat) = 0.5_wp - 0.2_wp * sin(real(iat, wp))
    end do
 
-   ! Standalone dense linear f(q) = w^T q (no cache, no d2fdq2/dfdrdq/elst)
+   ! Standalone dense linear f(q) = w^T q (no cache, no d2fdq2/dfdrdq)
    h1(:, :) = 0.0_wp
-   call add_charge_hessian(model, mol, error, weights, h1)
+   dsigmadL1 = 0.0_wp
+   call add_charge_hessian(model, mol, error, weights, h1, dsigmadL1)
    if (allocated(error)) return
 
-   ! Cached dense add_charge_hessian (accumulates into non-zero hessian)
+   ! Cached dense add_charge_hessian (accumulates into non-zero arrays)
    h2(:, :) = 2.0_wp
+   dsigmadL2 = 2.0_wp
    call get_charges(model, mol, error, qvec, cache=cache)
    if (allocated(error)) return
 
-   call add_charge_hessian(model, mol, error, weights, h2, cache)
+   call add_charge_hessian(model, mol, error, weights, h2, dsigmadL2, cache)
    if (allocated(error)) return
 
    h2(:, :) = h2 - 2.0_wp
+   dsigmadL2 = dsigmadL2 - 2.0_wp
 
-   ! Standalone complete-list add_charge_hessian
-   call add_charge_hessian(model, mol, error, weights, sphess, list)
+   ! Standalone complete-list add_charge_hessian (replaces the strain derivative)
+   dsigmadL3 = 2.0_wp
+   call add_charge_hessian(model, mol, error, weights, sphess, dsigmadL3, list)
    if (allocated(error)) return
 
    call sphess%expand(h3)
@@ -542,12 +582,19 @@ subroutine test_api_charge_hessian(error)
    call get_charges(model, mol, error, qvec, list=half, cache=hcache)
    if (allocated(error)) return
 
-   call add_charge_hessian(model, mol, error, weights, hlhess, list, &
+   dsigmadL4 = 2.0_wp
+   call add_charge_hessian(model, mol, error, weights, hlhess, dsigmadL4, list, &
       & cache=hcache, half=half)
    if (allocated(error)) return
 
    call hlhess%expand(h4)
 
+   if (any(abs(dsigmadL2 - dsigmadL1) > thr1) &
+      & .or. any(abs(dsigmadL3 - dsigmadL1) > thr1) &
+      & .or. any(abs(dsigmadL4 - dsigmadL1) > thr1)) then
+      call test_failed(error, "Strain derivatives of add_charge_hessian disagree")
+      return
+   end if
    if (any(abs(h1 - h2) > thr)) then
       call test_failed(error, "Standalone and cached add_charge_hessian disagree")
       return
@@ -629,6 +676,7 @@ subroutine check_legacy_api(error, mol, model)
    type(cache_container) :: lcache, lcache2
    type(mchrg_cache) :: ncache
    integer :: ndim, iat
+   real(wp) :: dsigmadL(3, 3, 3, 3)
    real(wp), allocatable :: q_new(:), q_leg(:), q_leg2(:)
    real(wp), allocatable :: dqdr_new(:, :, :), dqdr_leg(:, :, :)
    real(wp), allocatable :: dqdL_new(:, :, :), dqdL_leg(:, :, :)
@@ -652,10 +700,11 @@ subroutine check_legacy_api(error, mol, model)
    if (allocated(error)) return
 
    h_new(:, :) = 0.0_wp
-   call add_charge_hessian(model, mol, error, w1, h_new, ncache)
+   dsigmadL(:, :, :, :) = 0.0_wp
+   call add_charge_hessian(model, mol, error, w1, h_new, dsigmadL, ncache)
    if (allocated(error)) return
 
-   call add_charge_hessian(model, mol, error, w2, h_new, ncache)
+   call add_charge_hessian(model, mol, error, w2, h_new, dsigmadL, ncache)
    if (allocated(error)) return
 
    ! Legacy generic dispatch (exact grimme-lab HEAD call pattern)
