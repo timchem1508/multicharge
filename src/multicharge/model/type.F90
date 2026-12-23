@@ -141,9 +141,6 @@ module multicharge_model_type
       !> Lattice translations of the lattice sums
       procedure :: get_trans
 
-      !> Whether the model supports the CSR neighbour list representation
-      procedure :: supports_list
-
       !> Update cache
       procedure(update), deferred :: update
 
@@ -711,9 +708,6 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, &
    if (present(unit)) print_unit = unit
 
    if (present(list)) then
-      call check_list(self, mol, list, error)
-      if (allocated(error)) return
-
       if (.not. solver%need_uncons) then
          call fatal_error(error, "The neighbour list representation requires "//&
             & "the iterative CG solver")
@@ -826,11 +820,6 @@ subroutine get_electrostatic_gradient(self, mol, cache, error, gradient, sigma, 
    integer :: print_unit, verbosity_grad
    type(timer_type) :: timer
 
-   if (.not. allocated(cache%vrhs)) then
-      call fatal_error(error, "Charges are not in the cache, solve first")
-      return
-   end if
-
    verbosity_grad = 0
    if (present(verbosity)) verbosity_grad = verbosity
    print_unit = output_unit
@@ -893,8 +882,13 @@ subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL, &
    type(dense_trialprod) :: tprod
    type(timer_type) :: timer
 
-   call check_charge_derivs(mol, solver, cache, error, list)
-   if (allocated(error)) return
+   if (present(list)) then
+      if (.not. list%complete) then
+         call fatal_error(error, "The charge derivatives require a sorted "// &
+            & "complete list, see sort_neighborlist")
+         return
+      end if
+   end if
    if (present(list) .and. present(dqdr)) then
       call fatal_error(error, "Dense charge derivatives require dense matrices, "// &
          & "use dqdrlist on a neighborlist")
@@ -977,69 +971,6 @@ subroutine get_charge_derivs(self, mol, solver, cache, error, dqdr, dqdL, &
    call print_gradient_time(print_unit, verbosity_q, timer%get("total"))
 
 end subroutine get_charge_derivs
-
-
-!> Check the cache and the setup of the charge derivatives
-subroutine check_charge_derivs(mol, solver, cache, error, list)
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> The solver instance
-   class(mchrg_solver_type), intent(in) :: solver
-
-   !> Cache handling
-   type(mchrg_cache), intent(in) :: cache
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Optional sorted complete neighborlist of the update
-   type(csr_list), intent(in), optional :: list
-
-   logical :: same_list
-
-   if (.not. allocated(cache%vrhs)) then
-      call fatal_error(error, "Charges are not in the cache, solve first")
-      return
-   end if
-
-   if (.not. present(list)) then
-      if (.not. allocated(cache%dcndr)) then
-         call fatal_error(error, "Charge derivatives require the CN derivatives, "// &
-            & "update the cache with qcp")
-      end if
-      return
-   end if
-
-   if (.not. list%complete) then
-      call fatal_error(error, "The charge derivatives require a sorted "// &
-         & "complete list, see sort_neighborlist")
-      return
-   end if
-   select type (solver)
-   class is (cg_solver)
-   class default
-      call fatal_error(error, "Charge derivatives on a neighborlist require "// &
-         & "the CG solver")
-      return
-   end select
-   if (.not. allocated(cache%dcndrlist)) then
-      call fatal_error(error, "Charge derivatives require the CN derivatives "// &
-         & "on the neighborlist, update the cache with qcp")
-      return
-   end if
-   same_list = size(cache%hinl) == size(list%inl)
-   if (same_list) same_list = all(cache%hinl == list%inl)
-   if (.not. same_list) then
-      call fatal_error(error, "The cache was updated with a different neighborlist")
-      return
-   end if
-   if (size(list%inl) /= mol%nat + 1) then
-      call fatal_error(error, "The neighborlist does not match the structure")
-   end if
-
-end subroutine check_charge_derivs
 
 
 !> Partial derivatives dX/dR - dA/dR*q, formed only if not in the cache
@@ -1412,20 +1343,6 @@ subroutine get_external_gradient(self, mol, solver, cache, error, &
    print_unit = output_unit
    if (present(unit)) print_unit = unit
 
-   if (size(dfdq) /= mol%nat) then
-      call fatal_error(error, "External partial derivative is wrong size")
-      return
-   end if
-   if (present(list)) then
-      call check_list(self, mol, list, error)
-      if (allocated(error)) return
-   end if
-
-   if (.not. allocated(cache%vrhs)) then
-      call fatal_error(error, "Charges are not in the cache, solve first")
-      return
-   end if
-
    call timer%push("external_gradient")
    call get_adjoint_vector(mol, solver, cache, error, dfdq, padj, list)
    if (allocated(error)) return
@@ -1480,21 +1397,6 @@ subroutine get_adjoint_vector(mol, solver, cache, error, dfdq, padj, list)
       return
    end if
 
-   if (present(list)) then
-      if (.not. allocated(cache%alist)) then
-         call fatal_error(error, "External gradient requires a cache from a "//&
-            & "previous solve with the neighbour list")
-         return
-      end if
-      if (size(cache%alist) /= size(list%nlat)) then
-         call fatal_error(error, &
-            & "Coulomb matrix in the cache was built for a different neighbour list")
-         return
-      end if
-   else if (.not. allocated(cache%amat)) then
-      call fatal_error(error, "Coefficient matrix is not in the cache, solve again")
-      return
-   end if
    call new_trialprod(tprod, cache, list)
 
    ! One bordered solve, the atomic block alone may be singular
@@ -1555,26 +1457,8 @@ subroutine new_trialprod(tprod, cache, list)
 end subroutine new_trialprod
 
 
-!> Whether the model implements the CSR neighbour list representation of the
-!> linear system, not supported by default
-pure function supports_list(self) result(supported)
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: self
-
-   !> Neighbour list support
-   logical :: supported
-
-   supported = .false.
-
-end function supports_list
-
-
-!> Check that a CSR neighbour list can be used with the model and the structure
-subroutine check_list(self, mol, list, error)
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: self
+!> Check that a CSR neighbour list is sorted and holds the images of its pairs
+subroutine check_list(mol, list, error)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -1585,19 +1469,6 @@ subroutine check_list(self, mol, list, error)
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   if (.not. self%supports_list()) then
-      call fatal_error(error, "The neighbour list representation is not "//&
-         & "supported by this charge model")
-      return
-   end if
-   if (.not. allocated(list%inl) .or. .not. allocated(list%nlat)) then
-      call fatal_error(error, "Neighbour list is not initialized")
-      return
-   end if
-   if (size(list%inl) /= mol%nat + 1) then
-      call fatal_error(error, "Neighbour list was built for a different structure")
-      return
-   end if
    if (list%complete .and. .not. is_sorted_list(mol%nat, list)) then
       call fatal_error(error, "The charge model requires an upper triangular or a "//&
          & "sorted complete neighbour list, see sort_neighborlist")

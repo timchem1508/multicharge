@@ -84,9 +84,6 @@ module multicharge_model_eeqbc
       !> Contract the explicit derivatives with a charge-like vector
       procedure :: get_grad
 
-      !> Neighbour list support of the model
-      procedure :: supports_list
-
       !> Explicit Hessian at fixed adjoint and charges
       procedure :: get_explicit_hessian_dense
 
@@ -235,20 +232,6 @@ subroutine new_eeqbc_model(self, mol, error, chi, rad, &
 end subroutine new_eeqbc_model
 
 
-!> Neighbour list support of the bond capacitor model
-pure function supports_list(self) result(supported)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Neighbour list support
-   logical :: supported
-
-   supported = .true.
-
-end function supports_list
-
-
 !> Update the model cache
 subroutine update(self, mol, error, cache, trans, qcp, list)
 
@@ -347,7 +330,7 @@ subroutine update_list(self, mol, error, cache, trans, qcp, list)
    !> CSR neighbour list, half or sorted complete, diagonal first in each row
    type(csr_list), intent(in) :: list
 
-   call check_list(self, mol, list, error)
+   call check_list(mol, list, error)
    if (allocated(error)) return
 
    ! The images of the pairs refer to the translations of the list
@@ -1770,19 +1753,6 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta,
    !> Optional CSR neighbour list, selects the sparse matrix representation
    type(csr_list), intent(in), optional :: list
 
-   if (present(list)) then
-      if (.not. allocated(cache%clist)) then
-         call fatal_error(error, "Gradient requires a cache updated with the "//&
-            & "neighbour list")
-         return
-      end if
-      if (size(cache%clist) /= size(list%nlat)) then
-         call fatal_error(error, "Capacitance matrix in the cache was built for "//&
-            & "a different neighbour list")
-         return
-      end if
-   end if
-
    ! The derivatives of the capacitance matrix are formed in the pair loops
    if (present(list)) then
       call get_grad_list(self, mol, list, cache, pvec, gradient, sigma, alpha, beta)
@@ -2200,138 +2170,7 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, &
    !> Optional electronegativity prefactor
    real(wp), intent(in), optional :: beta
 
-   if (.not. allocated(cache%vrhs) .or. .not. allocated(cache%dcndr)) then
-      call fatal_error(error, "Charges and CN derivatives are not in the cache, "// &
-         & "solve and update the cache with qcp first")
-      return
-   end if
-
-   call add_explicit_hessian(self, mol, cache, p, hessian, dsigmadL, &
-      & alphain=alpha, betain=beta)
-
-end subroutine get_explicit_hessian_dense
-
-
-!> Explicit part of the molecular nuclear Hessian on a neighborlist
-subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, &
-   & dsigmadL, error, list, alpha, beta)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Cache for the charge model
-   type(mchrg_cache), intent(inout) :: cache
-
-   !> Charge-like contraction vector
-   real(wp), intent(in) :: p(:)
-
-   !> Molecular nuclear Hessian in compressed storage with allocated blocks
-   type(mchrg_hessian), intent(inout) :: hessian
-
-   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
-   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Sorted complete CSR neighbour list
-   type(csr_list), intent(in) :: list
-
-   !> Optional Coulomb matrix prefactor
-   real(wp), intent(in), optional :: alpha
-
-   !> Optional electronegativity prefactor
-   real(wp), intent(in), optional :: beta
-
-   integer(i8), allocatable :: tpos(:)
-
-   ! The list needs the images of its pairs for periodic systems
-   call check_list(self, mol, list, error)
-   if (allocated(error)) return
-
-   if (.not. list%complete) then
-      call fatal_error(error, "The Hessian on a neighborlist requires a sorted "// &
-         & "complete list, see sort_neighborlist")
-      return
-   end if
-   if (.not. allocated(hessian%hesslist) .or. .not. allocated(hessian%list)) then
-      call fatal_error(error, "The blocks of the Hessian on the list are not "// &
-         & "allocated")
-      return
-   end if
-   if (size(hessian%hesslist, 3, kind=i8) /= size(hessian%list%nlat, kind=i8)) then
-      call fatal_error(error, "The blocks of the Hessian are not on its list")
-      return
-   end if
-   if (.not. allocated(cache%hinl)) then
-      call fatal_error(error, "The cache was not updated on a neighborlist")
-      return
-   end if
-   if (size(cache%hinl) /= size(hessian%list%inl)) then
-      call fatal_error(error, "The blocks of the Hessian are not on the list "// &
-         & "of the update")
-      return
-   end if
-   if (any(cache%hinl /= hessian%list%inl)) then
-      call fatal_error(error, "The blocks of the Hessian are not on the list "// &
-         & "of the update")
-      return
-   end if
-   ! The pair arrays hold each pair once, the mirrored CN derivative is exact
-   ! only without CN cap
-   if (self%ncoord%cut > 0.0_wp .or. self%ncoord_en%cut > 0.0_wp) then
-      call fatal_error(error, "The Hessian on a neighborlist requires the "// &
-         & "coordination numbers without cap")
-      return
-   end if
-   if (.not. allocated(cache%cninl)) then
-      if (allocated(cache%tpos)) then
-         call get_cn_entries_list(mol, list, cache, cache%tpos, cache%cninl, &
-            & cache%cnpos)
-      else
-         call get_transposed_positions(list, tpos)
-         call get_cn_entries_list(mol, list, cache, tpos, cache%cninl, cache%cnpos)
-      end if
-   end if
-
-   call add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
-      & dsigmadL, error, alphain=alpha, betain=beta)
-
-end subroutine get_explicit_hessian_list
-
-
-!> Explicit part of the nuclear Hessian summed over the images of each pair
-subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
-   & dsigmadL, alphain, betain)
-
-   !> Bond capacitor electronegativity equilibration model
-   class(eeqbc_model), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Cache for intermediate quantities with the lattice translations
-   type(mchrg_cache), intent(in) :: cache
-
-   !> Charge-like contraction vector
-   real(wp), intent(in) :: p(:)
-
-   !> Nuclear Hessian
-   real(wp), intent(inout) :: hessian(:,:)
-
-   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
-   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
-
-   !> Alpha parameter
-   real(wp), intent(in), optional :: alphain
-
-   !> Beta parameter
-   real(wp), intent(in), optional :: betain
-
-   real(wp) :: alpha, beta
+   real(wp) :: alp, bet
    real(wp) :: hess9(9, 9), dsigmadL_local(3, 3, 3, 3), sigma(3, 3), sigma_local(3, 3)
    real(wp), allocatable :: mlcn(:, :, :), mlq(:, :, :), mlcn_local(:, :, :)
    real(wp), allocatable :: mlq_local(:, :, :), wcapa(:), wcna(:), wqa(:)
@@ -2353,10 +2192,10 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
    real(wp), allocatable :: dqlocdiag_local(:, :), cnacc_local(:)
    real(wp), allocatable :: d2cndiag_local(:)
 
-   alpha = 1.0_wp
-   if (present(alphain)) alpha = alphain
-   beta = 1.0_wp
-   if (present(betain)) beta = betain
+   alp = 1.0_wp
+   if (present(alpha)) alp = alpha
+   bet = 1.0_wp
+   if (present(beta)) bet = beta
 
    allocate(qlocacc(mol%nat), cnacc(mol%nat), source=0.0_wp)
 
@@ -2381,7 +2220,7 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
 
    ! Precompute atomic radii, hardness derivatives, and diagonal weights
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp shared(cache, mol, self, p, v, alpha, beta, cnacc, qlocacc, d2cndiag) &
+   !$omp shared(cache, mol, self, p, v, alp, bet, cnacc, qlocacc, d2cndiag) &
    !$omp shared(d2qlocacc, radius, rdrad, drdrad, wcap, wcn, wqloc) &
    !$omp shared(wcapa, wcna, wqa, periodic, fintrl) &
    !$omp private(itr, vec, r1, rmax, cpair) &
@@ -2418,29 +2257,29 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
       v(iat) = v(iat) - ctmp * p(iat)
 
       W_ii = p(iat) * cache%vrhs(iat)
-      wcapa(iat) = alpha * W_ii * hardi
-      wcna(iat) = alpha * W_ii * dhdcni
-      wqa(iat) = alpha * W_ii * detai
+      wcapa(iat) = alp * W_ii * hardi
+      wcna(iat) = alp * W_ii * dhdcni
+      wqa(iat) = alp * W_ii * detai
 
       radius(iat) = radi
       rdrad(iat) = radi * dradi
       drdrad(iat) = dradi**2 + radi * d2radi
-      wcap(iat) = alpha * W_ii * hardi + beta * p(iat) * cache%xtmp(iat)
-      wcn(iat) = alpha * W_ii * dhdcni + beta * p(iat) * self%kcnchi(izp)
-      wqloc(iat) = alpha * W_ii * detai + beta * p(iat) * self%kqchi(izp)
+      wcap(iat) = alp * W_ii * hardi + bet * p(iat) * cache%xtmp(iat)
+      wcn(iat) = alp * W_ii * dhdcni + bet * p(iat) * self%kcnchi(izp)
+      wqloc(iat) = alp * W_ii * detai + bet * p(iat) * self%kqchi(izp)
 
       ! The diagonal capacitance includes the capacitance to the own images
       cij = cache%cmat(iat, iat)
-      cnacc(iat) = alpha * W_ii * cij * dhdcni + beta * self%kcnchi(izp) * v(iat)
-      qlocacc(iat) = alpha * W_ii * cij * detai + beta * self%kqchi(izp) * v(iat)
-      d2cndiag(iat) = alpha * W_ii * cij * d2hdcni2
-      d2qlocacc(iat) = alpha * W_ii * cij * d2etai
+      cnacc(iat) = alp * W_ii * cij * dhdcni + bet * self%kcnchi(izp) * v(iat)
+      qlocacc(iat) = alp * W_ii * cij * detai + bet * self%kqchi(izp) * v(iat)
+      d2cndiag(iat) = alp * W_ii * cij * d2hdcni2
+      d2qlocacc(iat) = alp * W_ii * cij * d2etai
    end do
    !$omp end parallel do
 
    ! Pairwise contributions and their lattice sums
    !$omp parallel default(none) &
-   !$omp shared(cache, mol, self, p, alpha, beta, radius, rdrad, drdrad, wcap) &
+   !$omp shared(cache, mol, self, p, alp, bet, radius, rdrad, drdrad, wcap) &
    !$omp shared(wcn, wqloc, hessian, dcnacc, dqlocacc, d2cnacc) &
    !$omp private(iat, jat, izp, jzp, ii, jj, itr, vec, rij, r1, capi, capj) &
    !$omp private(rvdw, rmax, cpair, dgc, dsc, field) shared(v, periodic, fintrl) &
@@ -2470,19 +2309,19 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
          rvdw = self%rvdw(izp, jzp)
          rmax = rvdw * (1.0_wp + cap_cutoff / self%kbc)
 
-         aWij = alpha * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
+         aWij = alp * (p(iat) * cache%vrhs(jat) + p(jat) * cache%vrhs(iat))
          wcap_sum = wcap(iat) + wcap(jat) &
-            & - beta * (p(iat) * cache%xtmp(jat) + p(jat) * cache%xtmp(iat))
-         wcni = wcn(iat) - beta * self%kcnchi(izp) * p(jat)
-         wcnj = wcn(jat) - beta * self%kcnchi(jzp) * p(iat)
-         wqloci = wqloc(iat) - beta * self%kqchi(izp) * p(jat)
-         wqlocj = wqloc(jat) - beta * self%kqchi(jzp) * p(iat)
+            & - bet * (p(iat) * cache%xtmp(jat) + p(jat) * cache%xtmp(iat))
+         wcni = wcn(iat) - bet * self%kcnchi(izp) * p(jat)
+         wcnj = wcn(jat) - bet * self%kcnchi(jzp) * p(iat)
+         wqloci = wqloc(iat) - bet * self%kqchi(izp) * p(jat)
+         wqlocj = wqloc(jat) - bet * self%kqchi(jzp) * p(iat)
 
          rij = mol%xyz(:, jat) - mol%xyz(:, iat)
          ! A single image keeps the element of the capacitance matrix
          cpair = -cache%cmat(jat, iat)
          if (allocated(cache%efield)) then
-            field(:) = beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield
+            field(:) = bet * self%efield_scale * (p(jat) - p(iat)) * cache%efield
          end if
 
          do itr = 1, fintrl
@@ -2550,7 +2389,7 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
          call get_cpair(self%kbc, cpair, r1, rvdw, capi, capi)
          call get_hessian_pair(vec, self%kbc, rvdw, capi, capi, &
             & radius(iat), radius(iat), rdrad(iat), rdrad(iat), &
-            & drdrad(iat), drdrad(iat), -cpair, alpha * W_ii, wcapa(iat), &
+            & drdrad(iat), drdrad(iat), -cpair, alp * W_ii, wcapa(iat), &
             & wcna(iat), 0.0_wp, wqa(iat), 0.0_wp, &
             & d2pair, cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
             & dsigmadL_local, sigma_local)
@@ -2564,7 +2403,7 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
 
       ! External electric field acting on the position of the atom
       if (allocated(cache%efield)) then
-         sigma_local(:, :) = sigma_local + beta * self%efield_scale * v(iat) &
+         sigma_local(:, :) = sigma_local + bet * self%efield_scale * v(iat) &
             & * outerprod(cache%efield, mol%xyz(:, iat))
       end if
    end do
@@ -2626,7 +2465,59 @@ subroutine add_explicit_hessian(self, mol, cache, p, hessian, &
    deallocate(qlocacc, cnacc, dcnacc, dqlocacc, d2cnacc, d2cndiag, d2qlocacc, &
       & diagonal, dcndiag, dqlocdiag, v)
 
-end subroutine add_explicit_hessian
+end subroutine get_explicit_hessian_dense
+
+
+!> Explicit part of the molecular nuclear Hessian on a neighborlist
+subroutine get_explicit_hessian_list(self, mol, cache, p, hessian, &
+   & dsigmadL, error, list, alpha, beta)
+
+   !> Bond capacitor electronegativity equilibration model
+   class(eeqbc_model), intent(in) :: self
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Cache for the charge model
+   type(mchrg_cache), intent(inout) :: cache
+
+   !> Charge-like contraction vector
+   real(wp), intent(in) :: p(:)
+
+   !> Molecular nuclear Hessian in compressed storage with allocated blocks
+   type(mchrg_hessian), intent(inout) :: hessian
+
+   !> Strain derivative dsigma_ab/deps_cd of the virial as element (a, b, c, d)
+   real(wp), intent(inout) :: dsigmadL(:, :, :, :)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Sorted complete CSR neighbour list
+   type(csr_list), intent(in) :: list
+
+   !> Optional Coulomb matrix prefactor
+   real(wp), intent(in), optional :: alpha
+
+   !> Optional electronegativity prefactor
+   real(wp), intent(in), optional :: beta
+
+   integer(i8), allocatable :: tpos(:)
+
+   if (.not. allocated(cache%cninl)) then
+      if (allocated(cache%tpos)) then
+         call get_cn_entries_list(mol, list, cache, cache%tpos, cache%cninl, &
+            & cache%cnpos)
+      else
+         call get_transposed_positions(list, tpos)
+         call get_cn_entries_list(mol, list, cache, tpos, cache%cninl, cache%cnpos)
+      end if
+   end if
+
+   call add_explicit_hessian_list(self, mol, list, cache, p, hessian, &
+      & dsigmadL, error, alphain=alpha, betain=beta)
+
+end subroutine get_explicit_hessian_list
 
 
 !> Strain counterpart of the field block for lattice sums of the capacitance

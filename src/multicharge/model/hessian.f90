@@ -29,17 +29,6 @@ module procedure get_electrostatic_hessian_dense
 
    real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
 
-   if (any(shape(dsigmadL) /= [3, 3, 3, 3])) then
-      call fatal_error(error, "Strain derivative dsigmadL has wrong shape")
-      return
-   end if
-
-   if (.not. allocated(cache%vrhs) .or. .not. allocated(cache%dcndr)) then
-      call fatal_error(error, "Charges and CN derivatives are not in the cache, "// &
-         & "solve and update the cache with qcp first")
-      return
-   end if
-
    if (present(gradient) .and. present(sigma)) then
       call self%get_electrostatic_gradient(mol, cache, error, gradient, sigma, &
          & unit=unit, verbosity=verbosity)
@@ -71,18 +60,13 @@ module procedure get_electrostatic_hessian_list
    type(timer_type) :: timer
    integer :: print_unit, verbosity_hess
 
-   if (any(shape(dsigmadL) /= [3, 3, 3, 3])) then
-      call fatal_error(error, "Strain derivative dsigmadL has wrong shape")
-      return
-   end if
-
    ! Select the block list: explicit half list, pre-assigned list, or complete list
    if (present(half)) then
       hessian%list = half
    else if (.not. allocated(hessian%list)) then
       hessian%list = list
    end if
-   call check_hessian_setup(self, mol, solver, cache, hessian, list, error)
+   call check_hessian_setup(self, mol, list, error)
    if (allocated(error)) return
 
    print_unit = output_unit
@@ -137,8 +121,8 @@ module procedure get_electrostatic_hessian_list
 end procedure get_electrostatic_hessian_list
 
 
-!> Check the setup of the Hessian on a neighborlist
-subroutine check_hessian_setup(self, mol, solver, cache, hessian, list, error)
+!> Check that the complete list and the model suit the Hessian on a neighborlist
+subroutine check_hessian_setup(self, mol, list, error)
 
    !> Electronegativity-equilibration model
    class(mchrg_model_type), intent(in) :: self
@@ -146,27 +130,14 @@ subroutine check_hessian_setup(self, mol, solver, cache, hessian, list, error)
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
 
-   !> Solver instance
-   class(mchrg_solver_type), intent(in) :: solver
-
-   !> Cache updated with the list of the Hessian
-   type(mchrg_cache), intent(in) :: cache
-
-   !> Molecular nuclear Hessian with its list
-   type(mchrg_hessian), intent(in) :: hessian
-
    !> Sorted complete neighborlist
    type(csr_list), intent(in) :: list
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   integer :: iat
-   integer(i8) :: nup
-   logical :: same
-
-   ! The complete list needs the images of its pairs for periodic systems
-   call check_list(self, mol, list, error)
+   ! With a half list for the update, the complete list was not checked before
+   call check_list(mol, list, error)
    if (allocated(error)) return
 
    if (.not. list%complete) then
@@ -174,78 +145,11 @@ subroutine check_hessian_setup(self, mol, solver, cache, hessian, list, error)
          & "complete list, see sort_neighborlist")
       return
    end if
-   select type (solver)
-   class is (cg_solver)
-   class default
-      call fatal_error(error, "The Hessian on a neighborlist requires the CG solver")
-      return
-   end select
-   if (.not. allocated(cache%vrhs) .or. .not. allocated(cache%dcndrlist)) then
-      call fatal_error(error, "Charges and CN derivatives on the list are not "// &
-         & "in the cache, solve and update the cache with qcp first")
-      return
-   end if
 
    ! The mirrored CN derivatives of the pair arrays hold only without CN cap
-   if (self%ncoord%cut > 0.0_wp) then
+   if (self%ncoord%cut > 0.0_wp .or. self%ncoord_en%cut > 0.0_wp) then
       call fatal_error(error, "The Hessian on a neighborlist requires the "// &
          & "coordination numbers without cap")
-      return
-   end if
-   if (allocated(self%ncoord_en)) then
-      if (self%ncoord_en%cut > 0.0_wp) then
-         call fatal_error(error, "The Hessian on a neighborlist requires the "// &
-            & "local charges without cap")
-         return
-      end if
-   end if
-
-   ! The cache holds the pair arrays on the rows of the list of the Hessian
-   if (size(list%inl) /= mol%nat + 1 .or. .not. allocated(cache%hinl)) then
-      call fatal_error(error, "The cache was updated with a different neighborlist")
-      return
-   end if
-   if (size(hessian%list%inl) /= mol%nat + 1 .or. size(cache%hinl) /= mol%nat + 1) then
-      call fatal_error(error, "The cache was updated with a different neighborlist")
-      return
-   end if
-   if (any(cache%hinl /= hessian%list%inl) &
-      & .or. size(cache%cnmap, kind=i8) /= size(hessian%list%nlat, kind=i8)) &
-      & then
-      call fatal_error(error, "The cache was updated with a different neighborlist")
-      return
-   end if
-
-   ! Each row of the list of the Hessian starts with the upper triangle of the
-   ! same row of the complete list, a half list holds nothing else
-   same = .true.
-   !$omp parallel do default(none) schedule(runtime) reduction(.and.:same) &
-   !$omp shared(mol, list, hessian) private(iat, nup)
-   do iat = 1, mol%nat
-      nup = find_lower_start(list, iat) - list%inl(iat)
-      if (find_lower_start(hessian%list, iat) - hessian%list%inl(iat) /= nup) then
-         same = .false.
-      else
-         same = same .and. all(hessian%list%nlat(hessian%list%inl(iat): &
-            & hessian%list%inl(iat) + nup - 1) &
-            & == list%nlat(list%inl(iat):list%inl(iat) + nup - 1))
-      end if
-   end do
-   if (.not. same) then
-      call fatal_error(error, "The list of the Hessian is not the upper triangle "// &
-         & "of the complete neighborlist")
-      return
-   end if
-
-   ! Both lists have to sum over the same images as the update
-   if (.not. any(mol%periodic)) return
-
-   same = size(cache%trans, 2) == size(list%trans, 2)
-   if (same) same = all(abs(cache%trans - list%trans) < sqrt(epsilon(1.0_wp)))
-   if (.not. same) then
-      call fatal_error(error, "The complete neighborlist and the update of the "// &
-         & "cache use different lattice translations")
-      return
    end if
 
 end subroutine check_hessian_setup
@@ -665,32 +569,6 @@ module procedure get_external_hessian_dense
    integer :: ndim
 
    ndim = 3 * mol%nat
-   if (size(dfdq) /= mol%nat .or. any(shape(hessian) /= [ndim, ndim])) then
-      call fatal_error(error, "External partial derivatives are wrong size")
-      return
-   end if
-   if (present(d2fdq2)) then
-      if (any(shape(d2fdq2) /= [mol%nat, mol%nat])) then
-         call fatal_error(error, "External partial derivatives are wrong size")
-         return
-      end if
-   end if
-   if (present(dfdrdq)) then
-      if (any(shape(dfdrdq) /= [3, mol%nat, mol%nat])) then
-         call fatal_error(error, "External partial derivatives are wrong size")
-         return
-      end if
-   end if
-   if (any(shape(dsigmadL) /= [3, 3, 3, 3])) then
-      call fatal_error(error, "External partial derivatives are wrong size")
-      return
-   end if
-
-   if (.not. allocated(cache%vrhs) .or. .not. allocated(cache%dcndr)) then
-      call fatal_error(error, "Charges and CN derivatives are not in the cache, "// &
-         & "solve and update the cache with qcp first")
-      return
-   end if
 
    call get_adjoint_vector(mol, solver, cache, error, dfdq, padj)
    if (allocated(error)) return
@@ -751,22 +629,13 @@ module procedure get_external_hessian_list
    type(timer_type) :: timer
    logical :: has_d2f, has_dfdr
 
-   if (any(shape(dsigmadL) /= [3, 3, 3, 3])) then
-      call fatal_error(error, "Strain derivative dsigmadL has wrong shape")
-      return
-   end if
-
    ! Select the block list: explicit half list, pre-assigned list, or complete list
    if (present(half)) then
       hessian%list = half
    else if (.not. allocated(hessian%list)) then
       hessian%list = list
    end if
-   call check_hessian_setup(self, mol, solver, cache, hessian, list, error)
-   if (allocated(error)) return
-
-   call check_external_derivs(mol, dfdq, error, d2fdq2, d2fdq2_list, dfdrdq, &
-      & dfdrdq_list)
+   call check_hessian_setup(self, mol, list, error)
    if (allocated(error)) return
 
    has_d2f = present(d2fdq2)
@@ -870,73 +739,6 @@ module procedure get_external_hessian_list
       & adjoint=.true.)
 
 end procedure get_external_hessian_list
-
-
-!> Check the derivatives of an external function on their lists
-subroutine check_external_derivs(mol, dfdq, error, d2fdq2, d2fdq2_list, &
-   & dfdrdq, dfdrdq_list)
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Derivative of the external function w.r.t. atomic charges
-   real(wp), intent(in) :: dfdq(:)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Optional second derivative w.r.t. atomic charges on the upper triangle of its list
-   real(wp), intent(in), optional :: d2fdq2(:)
-
-   !> Optional sorted complete list of the second derivative w.r.t. atomic charges
-   type(csr_list), intent(in), optional :: d2fdq2_list
-
-   !> Optional mixed derivative w.r.t. positions and charges on its list
-   real(wp), intent(in), optional :: dfdrdq(:, :)
-
-   !> Optional sorted complete list of the mixed derivative w.r.t. positions and charges
-   type(csr_list), intent(in), optional :: dfdrdq_list
-
-   if (size(dfdq) /= mol%nat) then
-      call fatal_error(error, "External partial derivatives are wrong size")
-      return
-   end if
-
-   if (present(d2fdq2) .neqv. present(d2fdq2_list)) then
-      call fatal_error(error, "d2fdq2 and d2fdq2_list must be passed together")
-      return
-   end if
-   if (present(dfdrdq) .neqv. present(dfdrdq_list)) then
-      call fatal_error(error, "dfdrdq and dfdrdq_list must be passed together")
-      return
-   end if
-
-   if (present(d2fdq2)) then
-      if (.not. d2fdq2_list%complete) then
-         call fatal_error(error, "The external Hessian on a neighborlist requires "// &
-            & "sorted complete lists")
-         return
-      end if
-      if (size(d2fdq2, kind=i8) /= size(d2fdq2_list%nlat, kind=i8)) then
-         call fatal_error(error, "External partial derivatives are wrong size")
-         return
-      end if
-   end if
-
-   if (present(dfdrdq)) then
-      if (.not. dfdrdq_list%complete) then
-         call fatal_error(error, "The external Hessian on a neighborlist requires "// &
-            & "sorted complete lists")
-         return
-      end if
-      if (size(dfdrdq, 1) /= 3 &
-         & .or. size(dfdrdq, 2, kind=i8) /= size(dfdrdq_list%nlat, kind=i8)) then
-         call fatal_error(error, "External partial derivatives are wrong size")
-         return
-      end if
-   end if
-
-end subroutine check_external_derivs
 
 
 !> Add partial derivatives on another sorted complete list

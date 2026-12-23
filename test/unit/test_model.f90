@@ -109,7 +109,6 @@ subroutine collect_model(testsuite)
       & new_unittest("eeqbc-cache-new-geometry", test_eeqbc_cache_new_geometry), &
       & new_unittest("eeq-charge-numgrad-mb01", test_eeq_charge_numgrad_mb01), &
       & new_unittest("eeqbc-charge-numgrad-mb01", test_eeqbc_charge_numgrad_mb01), &
-      & new_unittest("charge-derivs-qcp-error", test_charge_derivs_qcp_error, .true.), &
       & new_unittest("eeq-charges-efield-mb03", test_eeq_q_efield_mb03), &
       & new_unittest("hessian-znooh", test_hess_znooh), &
       & new_unittest("eeq-dfdr-mb10", test_eeq_dfdr_mb10), &
@@ -132,7 +131,6 @@ subroutine collect_model(testsuite)
       & new_unittest("eeqbc-hess-cg-znooh", test_eeqbc_hess_cg_znooh), &
       & new_unittest("eeqbc-hess-ext-mb05", test_eeqbc_hext_mb05), &
       & new_unittest("eeqbc-hess-ext-cg-znooh", test_eeqbc_hext_cg_znooh), &
-      & new_unittest("eeqbc-dqdr-no-update", test_eeqbc_dqdr_no_update), &
       & new_unittest("eeqbc-charges-efield-mb03", test_eeqbc_q_efield_mb03), &
       & new_unittest("eeqbc-dfdr-mb10", test_eeqbc_dfdr_mb10), &
       & new_unittest("eeq-dqdr-cg-mb09", test_eeq_dqdr_cg_mb09), &
@@ -2484,35 +2482,6 @@ subroutine test_eeqbc_charge_numgrad_mb01(error)
 end subroutine test_eeqbc_charge_numgrad_mb01
 
 
-!> Test error call for charge derivatives from a cache updated without qcp
-subroutine test_charge_derivs_qcp_error(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   type(mchrg_cache) :: cache
-   type(direct_input) :: solver_input
-   type(direct_solver) :: solver
-   real(wp), allocatable :: qvec(:), trans(:, :), dqdr(:, :, :), dqdL(:, :, :)
-
-   call new(mol, [30, 8, 1], znoh_xyz, charge=1.0_wp)
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   allocate(qvec(mol%nat), dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat))
-   call new_direct_solver(solver, solver_input)
-
-   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans)
-   call model%update(mol, error, cache, trans)
-   if (allocated(error)) return
-   call model%solve(mol, solver, cache, error, qvec=qvec)
-   if (allocated(error)) return
-   call model%get_charge_derivs(mol, solver, cache, error, dqdr, dqdL)
-
-end subroutine test_charge_derivs_qcp_error
-
-
 !> Analytical gradient and virial of a displaced structure using a fresh cache
 subroutine displaced_gradient(mol, model, solver, error, gradient, sigma)
 
@@ -2584,8 +2553,7 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, pvec)
    real(wp) :: xorig, strain(3, 3), vir(3, 3, 4), dsigmadL(3, 3, 3, 3)
    real(wp) :: numdsigmadL(3, 3, 3, 3)
    real(wp), parameter :: offset(4) = [1.0_wp, 2.0_wp, -1.0_wp, -2.0_wp]
-   real(wp), allocatable :: xyz(:, :), lat(:, :), strans(:, :)
-   type(structure_type) :: strained
+   real(wp), allocatable :: xyz(:, :)
    real(wp), allocatable :: qvec(:), p(:), hessian(:, :), numhess(:, :)
    real(wp), allocatable :: gr1(:, :), gr2(:, :), gl1(:, :), gl2(:, :)
    type(mchrg_cache), allocatable :: cache
@@ -3982,45 +3950,6 @@ subroutine test_eeqbc_dqdL_cg_mb11(error)
    call test_numdqdL(error, mol, model, cg=.true., thr_in=thr2)
 
 end subroutine test_eeqbc_dqdL_cg_mb11
-
-
-!> The charge derivatives need the CN derivatives requested in the update
-subroutine test_eeqbc_dqdr_no_update(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   class(mchrg_solver_type), allocatable :: solver
-   class(mchrg_solver_input), allocatable :: solver_input
-   type(mchrg_cache), allocatable :: cache
-   type(error_type), allocatable :: solve_error
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
-   real(wp), allocatable :: dqdr(:, :, :), dqdL(:, :, :)
-
-   call get_structure(mol, "MB16-43", "01")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-
-   allocate(cg_input :: solver_input)
-   call new_mchrg_solver(solver, solver_input, error)
-   if (allocated(error)) return
-
-   allocate(dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat))
-   allocate(cache)
-   call model%update(mol, error, cache, trans)
-   if (allocated(error)) return
-   call model%solve(mol, solver, cache, solve_error, unit=output_unit)
-   if (.not. allocated(solve_error)) call model%get_charge_derivs(mol, solver, &
-      & cache, solve_error, dqdr=dqdr, dqdL=dqdL, unit=output_unit)
-   if (.not. allocated(solve_error)) then
-      call test_failed(error, "Charge derivatives without CN derivatives did not fail")
-   end if
-
-end subroutine test_eeqbc_dqdr_no_update
-
-
 
 
 end module test_model

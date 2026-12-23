@@ -346,23 +346,8 @@ subroutine solve_block(self, bmat, xmat, error, amat, alist, list, niter)
    nlist = .not. present(amat) .and. present(list) .and. present(alist)
    if (present(niter)) niter = 0
 
-   ! Dimensions check
    ndim = size(bmat, 1)
    nrhs = size(bmat, 2)
-   if (size(xmat, 1) /= ndim .or. size(xmat, 2) /= nrhs) then
-      call fatal_error(error, "Dimension mismatch between bmat and xmat.")
-      return
-   end if
-   if (.not. nlist) then
-      if (.not. present(amat)) then
-         call fatal_error(error, "No coefficient matrix provided.")
-         return
-      end if
-      if (size(amat, 1) /= ndim .or. size(amat, 2) /= ndim) then
-         call fatal_error(error, "dimension mismatch.")
-         return
-      end if
-   end if
    if (nrhs == 0) return
 
    tol = self%cgtol
@@ -555,16 +540,7 @@ subroutine invert(self, amat, ainv, error)
    real(wp), allocatable, target :: abuf(:)
    real(wp), pointer, contiguous :: asub(:, :)
 
-   ! Dimensions check
    ndim = size(ainv, 1)
-   if (size(ainv, 2) /= ndim) then
-      call fatal_error(error, "Inverse matrix must be square.")
-      return
-   end if
-   if (size(amat, 1) /= ndim .or. size(amat, 2) /= ndim) then
-      call fatal_error(error, "dimension mismatch.")
-      return
-   end if
    if (ndim == 0) return
 
    allocate(diag(ndim), xknown(ndim, block_size_def), &
@@ -654,32 +630,12 @@ subroutine invert_list(self, alist, list, ainvlist, error, xyz, half)
    type(cg_solver) :: blksolver
    logical :: failed, skip
 
-   if (.not. list%complete) then
-      call fatal_error(error, &
-         & "Inversion on a neighbour list requires a sorted complete list.")
-      return
-   end if
    if (present(half)) then
       hlist => half
    else
       hlist => list
    end if
    ndim = size(list%inl) - 1
-   if (size(hlist%inl) /= ndim + 1) then
-      call fatal_error(error, "Dimension mismatch between the lists of the inverse.")
-      return
-   end if
-   if (size(ainvlist, kind=i8) /= size(hlist%nlat, kind=i8) &
-      & .or. size(alist, kind=i8) < size(hlist%nlat, kind=i8)) then
-      call fatal_error(error, "Dimension mismatch between list and ainvlist.")
-      return
-   end if
-   if (present(xyz)) then
-      if (size(xyz, 1) /= 3 .or. size(xyz, 2) < ndim) then
-         call fatal_error(error, "Dimension mismatch between list and xyz.")
-         return
-      end if
-   end if
    if (ndim <= 0) return
    ainvlist(:) = 0.0_wp
 

@@ -744,12 +744,6 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta,
    real(wp) :: dG(3)
    real(wp), allocatable :: cnacc(:), gtmp(:, :), stmp(:, :)
 
-   if (present(list)) then
-      call fatal_error(error, "The neighbour list representation is not "//&
-         & "supported by the EEQ model")
-      return
-   end if
-
    ! Coulomb matrix derivatives
    if (any(mol%periodic)) then
       call get_grad_pbc(self, mol, cache%ewald, cache%vrhs, pvec, &
@@ -966,12 +960,6 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, dsigmadL, &
    if (present(alpha)) alp = alpha
    bet = 1.0_wp
    if (present(beta)) bet = beta
-
-   if (.not. allocated(cache%vrhs) .or. .not. allocated(cache%dcndr)) then
-      call fatal_error(error, "Charges and CN derivatives are not in the cache, "//&
-         & "solve and update the cache with qcp first")
-      return
-   end if
 
    ! Coordination number contribution through the electronegativity vector
    nat = mol%nat

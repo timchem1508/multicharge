@@ -161,7 +161,7 @@ subroutine write_ascii_results(unit, mol, energy, gradient, sigma, dqdr, dqdL, h
    type(csr_list), intent(in), optional :: list
 
    integer :: iat, jat, isp, jsp, ic, jc, kc
-   real(wp) :: hrow(3), hnorm, dqsum
+   real(wp) :: hrow(3), dqsum
    real(wp), allocatable :: dqrow(:, :)
    logical :: grad, qgrad, sparse
    character(len=1), parameter :: comp(3) = ["x", "y", "z"]

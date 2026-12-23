@@ -236,13 +236,6 @@ subroutine get_charges_new(mchrg_model, mol, error, qvec, dqdr, dqdL, energy, &
    if (present(unit)) print_unit = unit
 
    qderiv = present(dqdr) .or. present(dqdL)
-   if (present(list)) then
-      if (qderiv .and. .not. list%complete) then
-         call fatal_error(error, "Neighborlist must be sorted and complete "//&
-            & "when computing charge gradients")
-         return
-      end if
-   end if
 
    if (present(cache)) then
       work => cache
@@ -502,14 +495,6 @@ subroutine get_charge_derivatives(mchrg_model, mol, error, dqdr, dqdL, &
    type(mchrg_cache), pointer :: work
    class(mchrg_solver_type), allocatable :: active_solver
    integer :: print_unit
-
-   if (present(list)) then
-      if (.not. list%complete) then
-         call fatal_error(error, "Neighborlist must be sorted and complete "//&
-            & "when computing charge derivatives")
-         return
-      end if
-   end if
 
    print_unit = output_unit
    if (present(unit)) print_unit = unit
@@ -835,17 +820,8 @@ subroutine add_charge_hessian_legacy(mchrg_model, mol, error, weights, hessian, 
    real(wp), allocatable :: whess(:, :)
 
    nat = mol%nat
-   if (size(weights) /= nat .or. any(shape(hessian) /= 3 * nat)) then
-      call fatal_error(error, "Invalid dimensions for charge Hessian contraction")
-      return
-   end if
    if (.not. allocated(cache%cache%vrhs) .or. .not. allocated(cache%cache%dcndr)) then
       call fatal_error(error, "Charge Hessian requires a response cache from get_charges")
-      return
-   end if
-   if (size(cache%cache%vrhs) /= nat + 1 &
-      & .or. any(shape(cache%cache%dcndr) /= [3, nat, nat])) then
-      call fatal_error(error, "Charge response cache has incompatible dimensions")
       return
    end if
 
@@ -919,11 +895,6 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
    class(mchrg_solver_type), allocatable :: active_solver
    integer :: print_unit
 
-   if (any(shape(hessian) /= 3 * mol%nat) &
-      & .or. any(shape(dsigmadL) /= 3)) then
-      call fatal_error(error, "Invalid dimensions for charge Hessian contraction")
-      return
-   end if
    if (present(gradient) .neqv. present(sigma)) then
       call fatal_error(error, "gradient and sigma must be passed together")
       return
@@ -1034,14 +1005,6 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
       call fatal_error(error, "gradient and sigma must be passed together")
       return
    end if
-
-   select type (mchrg_model)
-   class is (eeqbc_model)
-   class default
-      call fatal_error(error, "Charge Hessian on a neighborlist is only "//&
-         & "available for the EEQBC model")
-      return
-   end select
 
    print_unit = output_unit
    if (present(unit)) print_unit = unit
