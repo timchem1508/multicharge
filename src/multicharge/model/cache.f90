@@ -114,6 +114,9 @@ module multicharge_model_cache
       !> Constraint response: jamt*uvec=1
       real(wp), allocatable :: uvec(:)
 
+      !> External electric field of the last solve
+      real(wp), allocatable :: efield(:)
+
       !> Derivative of Maxwell capacitance matrix w.r.t positions
       real(wp), allocatable :: dcdr(:, :, :)
 
@@ -148,6 +151,11 @@ module multicharge_model_cache
       !> Charge constraint factors of the position derivatives
       real(wp), allocatable :: dlambdadr(:, :)
 
+   contains
+
+      !> Deallocate all components of the cache
+      procedure :: reset => wipe_cache
+
    end type mchrg_cache
 
 
@@ -158,7 +166,7 @@ contains
 subroutine wipe_cache(cache)
 
    !> Cache for the charge model
-   type(mchrg_cache), intent(inout) :: cache
+   class(mchrg_cache), intent(inout) :: cache
 
    call clear_cache_derivs(cache)
 
@@ -182,12 +190,13 @@ end subroutine wipe_cache
 subroutine clear_cache_derivs(cache)
 
    !> Multicharge cache
-   type(mchrg_cache), intent(inout) :: cache
+   class(mchrg_cache), intent(inout) :: cache
 
    call clear_solve_derivs(cache)
 
    if (allocated(cache%vrhs)) deallocate(cache%vrhs)
    if (allocated(cache%uvec)) deallocate(cache%uvec)
+   if (allocated(cache%efield)) deallocate(cache%efield)
    if (allocated(cache%dcndr)) deallocate(cache%dcndr)
    if (allocated(cache%dcndL)) deallocate(cache%dcndL)
    if (allocated(cache%dcndrlist)) deallocate(cache%dcndrlist)
@@ -209,7 +218,7 @@ end subroutine clear_cache_derivs
 subroutine clear_solve_derivs(cache)
 
    !> Multicharge cache
-   type(mchrg_cache), intent(inout) :: cache
+   class(mchrg_cache), intent(inout) :: cache
 
    if (allocated(cache%ainv)) deallocate(cache%ainv)
    if (allocated(cache%ainvlist)) deallocate(cache%ainvlist)

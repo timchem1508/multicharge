@@ -214,7 +214,7 @@ subroutine get_charges_new(mchrg_model, mol, error, qvec, dqdr, dqdL, energy, &
    type(csr_list), intent(in), optional :: list
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional reusable cache; existing solve is reused unless cleared by the caller
    type(mchrg_cache), intent(inout), optional, target :: cache
@@ -407,7 +407,7 @@ subroutine get_electrostatic_gradient(mchrg_model, mol, error, gradient, sigma, 
    type(csr_list), intent(in), optional :: list
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional reusable cache; existing solve is reused unless cleared by the caller
    type(mchrg_cache), intent(inout), optional, target :: cache
@@ -490,7 +490,7 @@ subroutine get_charge_derivatives(mchrg_model, mol, error, dqdr, dqdL, &
    type(csr_list), intent(in), optional :: list
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional reusable cache; existing solve is reused unless cleared by the caller
    type(mchrg_cache), intent(inout), optional, target :: cache
@@ -576,7 +576,7 @@ subroutine add_charge_gradient(mchrg_model, mol, error, dfdq, dfdr, dfdL, &
    type(csr_list), intent(in), optional :: list
 
    !> Optional external electric field (used if solving fresh)
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional reusable cache; existing solve is reused unless cleared by the caller
    type(mchrg_cache), intent(inout), optional, target :: cache
@@ -654,7 +654,7 @@ subroutine get_electrostatic_hessian_dense_api(mchrg_model, mol, error, hessian,
    class(mchrg_solver_type), intent(in), optional :: solver
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional reusable cache; existing solve is reused unless cleared by the caller
    type(mchrg_cache), intent(inout), optional, target :: cache
@@ -749,7 +749,7 @@ subroutine get_electrostatic_hessian_list_api(mchrg_model, mol, error, hessian, 
    class(mchrg_solver_type), intent(in), optional :: solver
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional reusable cache; existing solve is reused unless cleared by the caller
    type(mchrg_cache), intent(inout), optional, target :: cache
@@ -905,7 +905,7 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
    class(mchrg_solver_type), intent(in), optional :: solver
 
    !> Optional external electric field (used if solving fresh)
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional output unit
    integer, intent(in), optional :: unit
@@ -1014,7 +1014,7 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
    class(mchrg_solver_type), intent(in), optional :: solver
 
    !> Optional external electric field (used if solving fresh)
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional output unit
    integer, intent(in), optional :: unit
@@ -1095,7 +1095,7 @@ subroutine get_eeq_charges(mol, error, qvec, dqdr, dqdL, efield)
    real(wp), intent(out), contiguous, optional :: dqdL(:, :, :)
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    class(mchrg_model_type), allocatable :: eeq_model
 
@@ -1129,7 +1129,7 @@ subroutine get_eeqbc_charges(mol, error, qvec, dqdr, dqdL, list, efield)
    type(csr_list), intent(in), optional :: list
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    class(mchrg_model_type), allocatable :: model
 

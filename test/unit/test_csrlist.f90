@@ -56,7 +56,7 @@ module test_csrlist
    real(wp), parameter :: thr2 = sqrt(epsilon(1.0_wp))
 
    !> Neighbour list cutoff
-   real(wp), parameter :: cutoff = 29.0_wp
+   real(wp), parameter :: cutoff = 35.0_wp
 
    !> Cutoff of the periodic lists that store their own images, the capacitances
    !> of all images beyond it are neglected

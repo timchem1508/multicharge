@@ -35,6 +35,7 @@ module multicharge_model_eeq
    use multicharge_hessian, only : mchrg_hessian, coulomb_kernel, &
       & radial_hessian, add_pair_hessian, add_pair_block, add_radial_strain, &
       & expand_strain
+   use multicharge_linal, only : add_strain_virial
    use multicharge_model_cache, only : mchrg_cache, clear_cache_derivs
    use multicharge_model_type, only : mchrg_model_type, new_partial_derivs
    implicit none
@@ -221,7 +222,7 @@ end subroutine update
 
 
 !> Evaluate the right-hand side (electronegativity vector)
-subroutine get_xvec(self, mol, cache, xvec, list, efield)
+subroutine get_xvec(self, mol, cache, xvec, list)
 
    !> Electronegativity equilibration model
    class(eeq_model), intent(in) :: self
@@ -238,9 +239,6 @@ subroutine get_xvec(self, mol, cache, xvec, list, efield)
    !> Optional CSR neighbour list, not supported by this model
    type(csr_list), intent(in), optional :: list
 
-   !> Optional external electric field
-   real(wp), intent(in), optional :: efield(:)
-
    integer :: iat, izp
    real(wp) :: tmp
 
@@ -254,12 +252,12 @@ subroutine get_xvec(self, mol, cache, xvec, list, efield)
    xvec(mol%nat + 1) = mol%charge
 
    ! Add the external electric field to the right-hand side if present
-   if (present(efield)) then
+   if (allocated(cache%efield)) then
       !$omp parallel do default(none) schedule(runtime) &
-      !$omp shared(mol, self, xvec, efield) private(iat)
+      !$omp shared(mol, self, xvec, cache) private(iat)
       do iat = 1, mol%nat
          xvec(iat) = xvec(iat) + self%efield_scale &
-            & * dot_product(mol%xyz(:, iat), efield)
+            & * dot_product(mol%xyz(:, iat), cache%efield)
       end do
    end if
 
@@ -285,7 +283,7 @@ subroutine get_xvec_derivs(self, mol, cache, beta, list)
    type(csr_list), intent(in), optional :: list
 
    integer :: iat, izp
-   real(wp) :: tmp
+   real(wp) :: tmp, field(3)
 
    if (.not. allocated(cache%dabdr)) call new_partial_derivs(mol, cache)
 
@@ -298,6 +296,16 @@ subroutine get_xvec_derivs(self, mol, cache, beta, list)
       cache%dabdr(:, :, iat) = cache%dabdr(:, :, iat) + tmp * cache%dcndr(:, :, iat)
       cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) + tmp * cache%dcndL(:, :, iat)
    end do
+
+   ! External electric field acting on the position of each atom
+   if (allocated(cache%efield)) then
+      field(:) = beta * self%efield_scale * cache%efield
+      do iat = 1, mol%nat
+         cache%dabdr(:, iat, iat) = cache%dabdr(:, iat, iat) + field
+         cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) &
+            & + outerprod(field, mol%xyz(:, iat))
+      end do
+   end if
 
 end subroutine get_xvec_derivs
 
@@ -757,6 +765,7 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta,
    type(csr_list), intent(in), optional :: list
 
    integer :: iat, izp
+   real(wp) :: dG(3)
    real(wp), allocatable :: cnacc(:), gtmp(:, :), stmp(:, :)
 
    if (present(list)) then
@@ -785,6 +794,15 @@ subroutine get_grad(self, mol, cache, pvec, gradient, sigma, error, alpha, beta,
       & gtmp, stmp)
    gradient(:, :) = gradient + beta * gtmp
    sigma(:, :) = sigma + beta * stmp
+
+   ! External electric field acting on the position of each atom
+   if (allocated(cache%efield)) then
+      do iat = 1, mol%nat
+         dG(:) = beta * self%efield_scale * pvec(iat) * cache%efield
+         gradient(:, iat) = gradient(:, iat) + dG
+         sigma(:, :) = sigma + outerprod(dG, mol%xyz(:, iat))
+      end do
+   end if
 
 end subroutine get_grad
 
@@ -971,7 +989,7 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, elst,
    real(wp), intent(in), optional :: beta
 
    integer :: iat, izp, nat, ii, ic, jc
-   real(wp) :: alp, bet, c, weight, elst_cn(3, 3, 3, 3)
+   real(wp) :: alp, bet, c, weight, elst_cn(3, 3, 3, 3), sigma(3, 3)
    real(wp), allocatable :: dEdcn(:), dcndr(:, :), work(:, :), diagonal(:, :, :)
 
    alp = 1.0_wp
@@ -1010,6 +1028,17 @@ subroutine get_explicit_hessian_dense(self, mol, cache, p, hessian, error, elst,
       & hessian, elst_cn)
    call gemm(work, dcndr, hessian, transb="t", beta=1.0_wp)
    if (present(elst)) elst(:, :, :, :) = elst + elst_cn
+
+   ! The external electric field is linear in the positions, only its virial
+   ! contributes to the strain Hessian
+   if (present(elst) .and. allocated(cache%efield)) then
+      sigma(:, :) = 0.0_wp
+      do iat = 1, nat
+         sigma(:, :) = sigma + bet * self%efield_scale * p(iat) &
+            & * outerprod(cache%efield, mol%xyz(:, iat))
+      end do
+      call add_strain_virial(sigma, elst)
+   end if
 
    ! Coulomb contribution, diagonal blocks are accumulated separately
    allocate(diagonal(3, 3, nat), source=0.0_wp)

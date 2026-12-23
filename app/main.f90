@@ -178,7 +178,8 @@ program main
       allocate(hess(3 * mol%nat * (3 * mol%nat + 1) / 2), press(3, 3, 3, 3))
       call timer%push("numhess")
       call model%get_numhess(mol, solver, cache, error, qvec, energy, gradient, sigma, &
-         & hess, press, list=list, unit=output_unit, verbosity=verbosity)
+         & hess, press, list=list, unit=output_unit, verbosity=verbosity, &
+         & efield=efield)
       call check_error(error)
       call timer%pop
       if (verbosity > 1) then
@@ -316,8 +317,7 @@ subroutine help(unit)
       "-list, -nlist, --nlist", &
       & "Use the sparse neighbour list with the cg solver (eeqbc only)", &
       "-cut, -cutoff, --cutoff <real>", &
-      & "Neighbour list cutoff in Bohr (default: 29.0,", &
-      "", "33.0 with charge gradient or Hessian)", &
+      & "Neighbour list cutoff in Bohr (default: 35.0)", &
       "-g, -eg, -grad, --grad, -egrad, --egrad", &
       & "Evaluate molecular energy gradient and virial.", &
       "-qg, -qgrad, --qgrad", "Evaluate molecular charge gradient and virial.", &
@@ -399,10 +399,7 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
    type(error_type), allocatable, intent(out) :: error
 
    !> Default neighbour list cutoff
-   real(wp), parameter :: cutoff_def = 29.0_wp
-
-   !> Default neighbour list cutoff for the response of the charges
-   real(wp), parameter :: cutoff_response_def = 33.0_wp
+   real(wp), parameter :: cutoff_def = 35.0_wp
 
    integer :: iarg, narg, iostat
    logical :: use_nlist
@@ -490,13 +487,17 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
       case("-numhess", "--numhess")
          numeric_hessian = .true.
       case("-e", "-efield", "--efield")
-         if (.not. allocated(efield)) allocate(efield(3))
+         if (allocated(efield)) then
+            call fatal_error(error, "Cannot use multiple electric fields")
+            exit
+         end if
          iarg = iarg + 1
          call get_argument(iarg, arg)
          if (.not. allocated(arg)) then
             call fatal_error(error, "Missing argument for electric field")
             exit
          end if
+         allocate(efield(3))
          read(arg, *, iostat=iostat) efield
          if (iostat /= 0) then
             call fatal_error(error, "Invalid electric field value")
@@ -604,11 +605,6 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
          & "combined.")
       return
    end if
-   if (numeric_hessian .and. allocated(efield)) then
-      call fatal_error(error, "Numerical Hessian is not available with an "//&
-         & "external electric field.")
-      return
-   end if
    if (allocated(tol) .and. allocated(accuracy)) then
       call fatal_error(error, "Tolerance and accuracy cannot be combined.")
       return
@@ -620,7 +616,7 @@ subroutine get_arguments(input, model_id, input_format, egrad, qgrad, &
       return
    end if
    if (use_nlist .and. .not. allocated(cutoff)) then
-      cutoff = merge(cutoff_response_def, cutoff_def, qgrad .or. analytic_hessian)
+      cutoff = cutoff_def
    end if
 
    ! Default solver is direct, the neighbour list requires the cg solver

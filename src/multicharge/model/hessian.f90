@@ -1117,7 +1117,7 @@ module procedure get_numhess_packed
    if (allocated(error)) return
 
    call self%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list, &
-      & unit=unit, verbosity=verbosity)
+      & efield=efield, unit=unit, verbosity=verbosity)
    if (allocated(error)) return
 
    call self%get_electrostatic_gradient(mol, cache, error, grad, sigma, list, &
@@ -1131,12 +1131,12 @@ module procedure get_numhess_packed
       do jc = 1, 3
          mol_work%xyz(jc, jat) = xyz_orig(jc, jat) + step
          call get_displaced_gradient(self, mol_work, solver, error, g_plus, s_plus, &
-            & list, unit, verbosity)
+            & list, efield, unit, verbosity)
          if (allocated(error)) return
 
          mol_work%xyz(jc, jat) = xyz_orig(jc, jat) - step
          call get_displaced_gradient(self, mol_work, solver, error, g_minus, s_minus, &
-            & list, unit, verbosity)
+            & list, efield, unit, verbosity)
          if (allocated(error)) return
 
          mol_work%xyz(jc, jat) = xyz_orig(jc, jat)
@@ -1162,14 +1162,14 @@ module procedure get_numhess_packed
             mol_work%xyz(:, :) = matmul(eps_mat, xyz_orig)
             if (periodic) mol_work%lattice(:, :) = matmul(eps_mat, lattice_orig)
             call get_displaced_gradient(self, mol_work, solver, error, g_plus, s_plus, &
-               & list, unit, verbosity)
+               & list, efield, unit, verbosity)
             if (allocated(error)) return
 
             eps_mat(lc, kc) = eps_mat(lc, kc) - 2.0_wp * step
             mol_work%xyz(:, :) = matmul(eps_mat, xyz_orig)
             if (periodic) mol_work%lattice(:, :) = matmul(eps_mat, lattice_orig)
             call get_displaced_gradient(self, mol_work, solver, error, g_minus, s_minus, &
-               & list, unit, verbosity)
+               & list, efield, unit, verbosity)
             if (allocated(error)) return
 
             eps_mat(lc, kc) = eps_mat(lc, kc) + step
@@ -1195,7 +1195,7 @@ module procedure get_numhess_dense
    ndim = 3 * mol%nat
    allocate(hess_packed(ndim * (ndim + 1) / 2))
    call self%get_numhess_packed(mol, solver, cache, error, qvec, energy, grad, sigma, &
-      & hess_packed, press, list, unit, verbosity)
+      & hess_packed, press, list, unit, verbosity, efield)
    if (allocated(error)) return
 
    ij = 0
@@ -1241,7 +1241,7 @@ end subroutine add_hess_column
 
 !> Energy gradient and virial for a displaced structure
 subroutine get_displaced_gradient(self, mol, solver, error, gradient, sigma, &
-   & list, unit, verbosity)
+   & list, efield, unit, verbosity)
 
    !> Electronegativity-equilibration model
    class(mchrg_model_type), intent(in) :: self
@@ -1263,6 +1263,9 @@ subroutine get_displaced_gradient(self, mol, solver, error, gradient, sigma, &
 
    !> Reference neighborlist
    type(csr_list), intent(in), optional :: list
+
+   !> External electric field
+   real(wp), intent(in), optional :: efield(:)
 
    !> Output unit
    integer, intent(in), optional :: unit
@@ -1302,8 +1305,8 @@ subroutine get_displaced_gradient(self, mol, solver, error, gradient, sigma, &
    call self%update(mol, error, cache, trans, list=list_work)
    if (allocated(error)) return
 
-   call self%solve(mol, solver, cache, error, list=list_work, unit=unit, &
-      & verbosity=verbosity)
+   call self%solve(mol, solver, cache, error, list=list_work, efield=efield, &
+      & unit=unit, verbosity=verbosity)
    if (allocated(error)) return
 
    call self%get_electrostatic_gradient(mol, cache, error, gradient, sigma, &

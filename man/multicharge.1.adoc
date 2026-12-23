@@ -47,7 +47,7 @@ Tolerance of the inverse on the neighbour list (default: 1.0e-11)
 Use the sparse neighbour list with the cg solver (eeqbc only)
 
 *-cut, -cutoff, --cutoff* _real_::
-Neighbour list cutoff in Bohr (default: 29.0, 33.0 with charge gradient or Hessian)
+Neighbour list cutoff in Bohr (default: 35.0)
 
 *-g, -eg, -grad, --grad, -egrad, --egrad*::
 Evaluate molecular energy gradient and virial.

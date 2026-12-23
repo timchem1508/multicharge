@@ -475,7 +475,7 @@ end function get_list_trans
 
 
 !> Evaluate the electronegativity vector
-subroutine get_xvec(self, mol, cache, xvec, list, efield)
+subroutine get_xvec(self, mol, cache, xvec, list)
 
    !> Bond capacitor electronegativity equilibration model
    class(eeqbc_model), intent(in) :: self
@@ -492,9 +492,6 @@ subroutine get_xvec(self, mol, cache, xvec, list, efield)
    !> Optional CSR neighbour list, selects the sparse matrix representation
    type(csr_list), intent(in), optional :: list
 
-   !> Optional external electric field
-   real(wp), intent(in), optional :: efield(:)
-
    integer :: iat, izp
    real(wp) :: ctmp, rvdw, capi
    real(wp), allocatable :: trans(:, :)
@@ -510,12 +507,12 @@ subroutine get_xvec(self, mol, cache, xvec, list, efield)
    !$omp end parallel do
 
    ! Add the external electric field to the electronegativity if present
-   if (present(efield)) then
+   if (allocated(cache%efield)) then
       !$omp parallel do default(none) schedule(runtime) &
-      !$omp shared(mol, self, cache, efield) private(iat)
+      !$omp shared(mol, self, cache) private(iat)
       do iat = 1, mol%nat
          cache%xtmp(iat) = cache%xtmp(iat) + self%efield_scale &
-            & * dot_product(mol%xyz(:, iat), efield)
+            & * dot_product(mol%xyz(:, iat), cache%efield)
       end do
       !$omp end parallel do
    end if
@@ -629,6 +626,11 @@ subroutine get_xvec_derivs_0d(self, mol, cache, beta)
          & + self%kqchi(izp) * cache%dqlocdr(:, :, iat)
       dtmpdL(:, :, iat) = self%kcnchi(izp) * cache%dcndL(:, :, iat) &
          & + self%kqchi(izp) * cache%dqlocdL(:, :, iat)
+      if (allocated(cache%efield)) then
+         dtmpdr(:, iat, iat) = dtmpdr(:, iat, iat) + self%efield_scale * cache%efield
+         dtmpdL(:, :, iat) = dtmpdL(:, :, iat) + self%efield_scale &
+            & * outerprod(cache%efield, mol%xyz(:, iat))
+      end if
    end do
    !$omp end parallel do
 
@@ -694,6 +696,11 @@ subroutine get_xvec_derivs_3d(self, mol, cache, beta)
          & + self%kqchi(izp) * cache%dqlocdr(:, :, iat)
       dtmpdL(:, :, iat) = self%kcnchi(izp) * cache%dcndL(:, :, iat) &
          & + self%kqchi(izp) * cache%dqlocdL(:, :, iat)
+      if (allocated(cache%efield)) then
+         dtmpdr(:, iat, iat) = dtmpdr(:, iat, iat) + self%efield_scale * cache%efield
+         dtmpdL(:, :, iat) = dtmpdL(:, :, iat) + self%efield_scale &
+            & * outerprod(cache%efield, mol%xyz(:, iat))
+      end if
    end do
    !$omp end parallel do
 
@@ -776,6 +783,10 @@ subroutine get_xvec_derivs_0d_list(self, mol, list, cache, beta)
       izp = mol%id(iat)
       dtmpdL(:, :, iat) = self%kcnchi(izp) * cache%dcndL(:, :, iat) &
          & + self%kqchi(izp) * cache%dqlocdL(:, :, iat)
+      if (allocated(cache%efield)) then
+         dtmpdL(:, :, iat) = dtmpdL(:, :, iat) + self%efield_scale &
+            & * outerprod(cache%efield, mol%xyz(:, iat))
+      end if
    end do
    !$omp end parallel do
    kmax = int(maxval(list%inl(2:mol%nat + 1) - list%inl(:mol%nat)))
@@ -827,6 +838,10 @@ subroutine get_xvec_derivs_0d_list(self, mol, list, cache, beta)
          end do
          cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) &
             & + beta * cij * dtmpdL(:, :, jat)
+         if (allocated(cache%efield)) then
+            drow(:, kat - ist + 1) = drow(:, kat - ist + 1) &
+               & + beta * cij * self%efield_scale * cache%efield
+         end if
       end do
 
       do kat = list%inl(iat) + 1, list%inl(iat + 1) - 1
@@ -901,6 +916,10 @@ subroutine get_xvec_derivs_3d_list(self, mol, list, cache, beta)
       izp = mol%id(iat)
       dtmpdL(:, :, iat) = self%kcnchi(izp) * cache%dcndL(:, :, iat) &
          & + self%kqchi(izp) * cache%dqlocdL(:, :, iat)
+      if (allocated(cache%efield)) then
+         dtmpdL(:, :, iat) = dtmpdL(:, :, iat) + self%efield_scale &
+            & * outerprod(cache%efield, mol%xyz(:, iat))
+      end if
    end do
    !$omp end parallel do
    kmax = int(maxval(list%inl(2:mol%nat + 1) - list%inl(:mol%nat)))
@@ -939,6 +958,10 @@ subroutine get_xvec_derivs_3d_list(self, mol, list, cache, beta)
          end do
          cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) &
             & + beta * cij * dtmpdL(:, :, jat)
+         if (allocated(cache%efield)) then
+            drow(:, kat - ist + 1) = drow(:, kat - ist + 1) &
+               & + beta * cij * self%efield_scale * cache%efield
+         end if
       end do
 
       capi = self%cap(izp)
@@ -985,6 +1008,9 @@ subroutine get_xvec_derivs_3d_list(self, mol, list, cache, beta)
       end do
       cache%dabdL(:, :, iat) = cache%dabdL(:, :, iat) &
          & - beta * cself * dtmpdL(:, :, iat)
+      if (allocated(cache%efield)) then
+         drow(:, 1) = drow(:, 1) - beta * cself * self%efield_scale * cache%efield
+      end if
 
       ! EN derivative: capacitance matrix derivative diagonal
       drow(:, 1) = drow(:, 1) + beta * cache%xtmp(iat) * cache%dcdrdiag(:, iat)
@@ -3143,6 +3169,13 @@ subroutine get_grad_0d(self, mol, cache, dcdiag, dcdL, p, gradient, sigma, &
       sigma_local(:, :)   = sigma_local(:, :)   + dtmp * dcdL(:, :, iat) &
          & * alpha &
          & + p(iat) * cache%xtmp(iat) * dcdL(:, :, iat) * beta
+
+      ! External electric field acting on the position of the atom
+      if (allocated(cache%efield)) then
+         dG = v(iat) * beta * self%efield_scale * cache%efield
+         gradient_local(:, iat) = gradient_local(:, iat) + dG
+         sigma_local(:, :) = sigma_local + outerprod(dG, mol%xyz(:, iat))
+      end if
    end do
    !$omp end parallel do
 
@@ -3331,6 +3364,13 @@ subroutine get_grad_3d(self, mol, cache, dcdiag, dcdL, p, gradient, sigma, &
       sigma_local(:, :)   = sigma_local(:, :)   + dtmp * dcdL(:, :, iat) &
          & * alpha &
          & + p(iat) * cache%xtmp(iat) * dcdL(:, :, iat) * beta
+
+      ! External electric field acting on the position of the atom
+      if (allocated(cache%efield)) then
+         dG = v(iat) * beta * self%efield_scale * cache%efield
+         gradient_local(:, iat) = gradient_local(:, iat) + dG
+         sigma_local(:, :) = sigma_local + outerprod(dG, mol%xyz(:, iat))
+      end if
    end do
    !$omp end parallel do
 
@@ -3509,6 +3549,13 @@ subroutine get_grad_0d_list(self, mol, list, cache, dcdiag, dcdL, p, gradient, &
       sigma_local(:, :) = sigma_local(:, :) + dtmp * dcdL(:, :, iat) &
          & * alpha &
          & + p(iat) * cache%xtmp(iat) * dcdL(:, :, iat) * beta
+
+      ! External electric field acting on the position of the atom
+      if (allocated(cache%efield)) then
+         dG = v(iat) * beta * self%efield_scale * cache%efield
+         gradient_local(:, iat) = gradient_local(:, iat) + dG
+         sigma_local(:, :) = sigma_local + outerprod(dG, mol%xyz(:, iat))
+      end if
    end do
    !$omp end do
    !$omp critical (get_grad_0d_list_)
@@ -3711,6 +3758,13 @@ subroutine get_grad_3d_list(self, mol, list, cache, dcdiag, dcdL, p, gradient, &
       sigma_local(:, :) = sigma_local(:, :) + dtmp * dcdL(:, :, iat) &
          & * alpha &
          & + p(iat) * cache%xtmp(iat) * dcdL(:, :, iat) * beta
+
+      ! External electric field acting on the position of the atom
+      if (allocated(cache%efield)) then
+         dG = v(iat) * beta * self%efield_scale * cache%efield
+         gradient_local(:, iat) = gradient_local(:, iat) + dG
+         sigma_local(:, :) = sigma_local + outerprod(dG, mol%xyz(:, iat))
+      end if
    end do
    !$omp end do
    !$omp critical (get_grad_3d_list_)
@@ -3950,7 +4004,7 @@ subroutine get_explicit_hessian_0d(self, mol, cache, p, hessian, error, &
    real(wp) :: tqeta, hardi, dhdcni, d2hdcni2, detai, d2etai
    real(wp) :: W_ii, aWij, wcap_sum, cij, wcni, wcnj, wqloci, wqlocj
    real(wp) :: cni, cnj, wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij
-   real(wp) :: d2pair(3, 3)
+   real(wp) :: d2pair(3, 3), dgc(3), dsc(3, 3)
    real(wp), allocatable :: v(:), qlocacc(:), cnacc(:)
    real(wp), allocatable :: dcnacc(:, :, :), dqlocacc(:, :, :)
    real(wp), allocatable :: d2cnacc(:, :), d2cndiag(:), d2qlocacc(:)
@@ -4025,7 +4079,7 @@ subroutine get_explicit_hessian_0d(self, mol, cache, p, hessian, error, &
    !$omp shared(wcn, wqloc, hessian, dcnacc, dqlocacc, d2cnacc) &
    !$omp private(iat, jat, izp, jzp, ii, jj, vec, capi, capj, rvdw, aWij, wcap_sum) &
    !$omp private(cij, wcni, wcnj, wqloci, wqlocj, cni, cnj, wk_ij, wk_ji) &
-   !$omp private(wq_ij, wq_ji, kii, kjj, kij, d2pair) &
+   !$omp private(wq_ij, wq_ji, kii, kjj, kij, d2pair, dgc, dsc) &
    !$omp shared(diagonal, dcndiag, dqlocdiag, cnacc, d2cndiag) &
    !$omp private(diagonal_local, dcndiag_local, dqlocdiag_local) &
    !$omp private(cnacc_local, d2cndiag_local) &
@@ -4062,6 +4116,13 @@ subroutine get_explicit_hessian_0d(self, mol, cache, p, hessian, error, &
             & drdrad(iat), drdrad(jat), cij, aWij, wcap_sum, &
             & wcni, wcnj, wqloci, wqlocj, d2pair, cni, cnj, &
             & wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij)
+
+         ! Capacitance derivative with the potential of the external field
+         if (allocated(cache%efield)) then
+            call get_dcpair(self%kbc, vec, rvdw, capi, capj, dgc, dsc)
+            d2pair(:, :) = d2pair + get_field_block(dgc, &
+               & beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield)
+         end if
 
          hessian(ii+1:ii+3, jj+1:jj+3) = hessian(ii+1:ii+3, jj+1:jj+3) - d2pair
          hessian(jj+1:jj+3, ii+1:ii+3) = hessian(jj+1:jj+3, ii+1:ii+3) - d2pair
@@ -4195,7 +4256,7 @@ subroutine get_explicit_hessian_3d(self, mol, cache, p, hessian, error, &
    real(wp), allocatable :: mlcn(:, :, :), mlq(:, :, :), mlcn_local(:, :, :)
    real(wp), allocatable :: mlq_local(:, :, :), wcapa(:), wcna(:), wqa(:)
    real(wp) :: elp(3, 3, 3, 3), sk_ij(3, 3), sk_ji(3, 3), sq_ij(3, 3), sq_ji(3, 3)
-   real(wp) :: tvec(3), d2c(3, 3), dgc(3), dsc(3, 3)
+   real(wp) :: tvec(3), d2c(3, 3), dgc(3), dsc(3, 3), field(3)
    integer :: itr
    integer :: iat, jat, izp, jzp, ii, jj
    real(wp) :: rij(3), norm_cn_i, radi, dradi, d2radi, capi, capj, rvdw
@@ -4295,7 +4356,7 @@ subroutine get_explicit_hessian_3d(self, mol, cache, p, hessian, error, &
    !$omp private(cnacc_local, d2cndiag_local) &
    !$omp shared(el4, mlcn, mlq, wcapa, wcna, wqa) &
    !$omp private(elst_local, mlcn_local, mlq_local, elp, sk_ij, sk_ji, sq_ij, sq_ji) &
-   !$omp private(itr, tvec, d2c, dgc, dsc)
+   !$omp private(itr, tvec, d2c, dgc, dsc, field)
    allocate(diagonal_local(3, 3, mol%nat), dcndiag_local(3, mol%nat), &
       & dqlocdiag_local(3, mol%nat), source=0.0_wp)
    allocate(cnacc_local(mol%nat), d2cndiag_local(mol%nat), source=0.0_wp)
@@ -4329,6 +4390,16 @@ subroutine get_explicit_hessian_3d(self, mol, cache, p, hessian, error, &
             & wcni, wcnj, wqloci, wqlocj, d2pair, &
             & cni, cnj, gk_ij, gk_ji, gq_ij, gq_ji, kii, kjj, kij, &
             & elp, sk_ij, sk_ji, sq_ij, sq_ji)
+
+         ! Capacitance derivative with the potential of the external field, which
+         ! depends on the pair vector in the reference cell
+         if (allocated(cache%efield)) then
+            call get_dcpair_dir(self%kbc, rij, cache%dtrans, rvdw, capi, capj, &
+               & dgc, dsc)
+            field(:) = beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield
+            d2pair(:, :) = d2pair + get_field_block(dgc, field)
+            call add_field_strain(dsc, outerprod(field, rij), elp)
+         end if
 
          elst_local(:, :, :, :) = elst_local + elp
          mlcn_local(:, :, iat) = mlcn_local(:, :, iat) + sk_ij
@@ -4457,6 +4528,47 @@ subroutine get_explicit_hessian_3d(self, mol, cache, p, hessian, error, &
       & diagonal, dcndiag, dqlocdiag, v)
 
 end subroutine get_explicit_hessian_3d
+
+
+!> Pair block of a capacitance derivative and the external field, dC v + v dC
+pure function get_field_block(dgc, field) result(box)
+
+   !> Derivative of the pair capacitance w.r.t. the position of the first atom
+   real(wp), intent(in) :: dgc(3)
+
+   !> External electric field with the weight of the pair
+   real(wp), intent(in) :: field(3)
+
+   !> Second derivative block w.r.t. the pair vector
+   real(wp) :: box(3, 3)
+
+   box(:, :) = outerprod(dgc, field) + outerprod(field, dgc)
+
+end function get_field_block
+
+
+!> Strain counterpart of the field block for lattice sums of the capacitance
+pure subroutine add_field_strain(dsc, sfield, elst)
+
+   !> Strain derivative of the pair capacitance
+   real(wp), intent(in) :: dsc(3, 3)
+
+   !> Strain derivative of the weighted field potential of the pair
+   real(wp), intent(in) :: sfield(3, 3)
+
+   !> Strain Hessian
+   real(wp), intent(inout) :: elst(3, 3, 3, 3)
+
+   integer :: ic, id
+
+   do id = 1, 3
+      do ic = 1, 3
+         elst(:, :, ic, id) = elst(:, :, ic, id) + dsc * sfield(ic, id) &
+            & + sfield * dsc(ic, id)
+      end do
+   end do
+
+end subroutine add_field_strain
 
 
 !> Virial term of the explicit strain Hessian, the CN part is set by the CN Hessian
@@ -4794,7 +4906,7 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    real(wp) :: tqeta, hardi, dhdcni, d2hdcni2, detai, d2etai
    real(wp) :: W_ii, aWij, wcap_sum, cij, wcni, wcnj, wqloci, wqlocj
    real(wp) :: cni, cnj, wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij
-   real(wp) :: d2pair(3, 3)
+   real(wp) :: d2pair(3, 3), dgc(3), dsc(3, 3)
    real(wp) :: dcn(3), dqloc(3), dx(3)
    real(wp), parameter :: dtrans(3, 1) = 0.0_wp
    integer, allocatable :: touch(:)
@@ -4876,7 +4988,7 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
    !$omp shared(wqloc, radius, drdrad, wcap, wpair, tpos) &
    !$omp private(iat, jat, izp, jzp, kat, tat, nfin, hoff, vec, capi, capj, rvdw) &
    !$omp private(aWij, wcap_sum, cij, wcni, wcnj, wqloci, wqlocj, cni, cnj) &
-   !$omp private(wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij, d2pair) &
+   !$omp private(wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij, d2pair, dgc, dsc) &
    !$omp shared(diagonal, dcndiag, dqlocdiag, cnacc, d2cndiag) &
    !$omp private(diagonal_local, dcndiag_local, dqlocdiag_local) &
    !$omp private(cnacc_local, d2cndiag_local) &
@@ -4914,6 +5026,13 @@ subroutine get_explicit_hessian_0d_list(self, mol, list, cache, p, hessian, erro
             & drdrad(iat), drdrad(jat), cij, aWij, wcap_sum, &
             & wcni, wcnj, wqloci, wqlocj, d2pair, cni, cnj, &
             & wk_ij, wk_ji, wq_ij, wq_ji, kii, kjj, kij)
+
+         ! Capacitance derivative with the potential of the external field
+         if (allocated(cache%efield)) then
+            call get_dcpair(self%kbc, vec, rvdw, capi, capj, dgc, dsc)
+            d2pair(:, :) = d2pair + get_field_block(dgc, &
+               & beta * self%efield_scale * (p(jat) - p(iat)) * cache%efield)
+         end if
 
          diagonal_local(:, :, iat) = diagonal_local(:, :, iat) + d2pair
          diagonal_local(:, :, jat) = diagonal_local(:, :, jat) + d2pair

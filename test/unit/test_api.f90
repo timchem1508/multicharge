@@ -41,7 +41,7 @@ module test_api
    real(wp), parameter :: thr1 = 1.0e5_wp * epsilon(1.0_wp)
 
    !> Neighborlist cutoff covering all pairs of small test molecules
-   real(wp), parameter :: cutoff = 29.0_wp
+   real(wp), parameter :: cutoff = 35.0_wp
 
 
 contains

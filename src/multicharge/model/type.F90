@@ -94,11 +94,17 @@ module multicharge_model_type
       !> Calculate the gradient of the electrostatic energy
       procedure :: get_electrostatic_gradient
 
+      !> Alternative name of the electrostatic energy gradient
+      generic :: get_gradient => get_electrostatic_gradient
+
       !> Get external gradient
       procedure :: get_external_gradient
 
       !> Calculate the derivatives of the charges w.r.t. positions and strain
       procedure :: get_charge_derivs
+
+      !> Alternative name of the charge derivatives
+      generic :: get_charge_response => get_charge_derivs
 
       !> Calculate the analytical Hessian of an external function (molecular)
       procedure :: get_external_hessian_dense
@@ -256,7 +262,7 @@ module multicharge_model_type
       end subroutine get_coulomb_derivs
 
       !> Electronegativity vector construction
-      subroutine get_xvec(self, mol, cache, xvec, list, efield)
+      subroutine get_xvec(self, mol, cache, xvec, list)
          import :: mchrg_model_type, mchrg_cache, structure_type, wp, &
             & csr_list
 
@@ -266,7 +272,8 @@ module multicharge_model_type
          !> Structure type
          type(structure_type), intent(in) :: mol
 
-         !> Multicharge cache with CN, local charges, and capacitance data
+         !> Multicharge cache with CN, local charges, capacitance data, and the
+         !> external electric field
          type(mchrg_cache), intent(inout) :: cache
 
          !> Electronegativity vector, total charge in the last entry
@@ -274,9 +281,6 @@ module multicharge_model_type
 
          !> Optional CSR neighbour list, selects the sparse matrix representation
          type(csr_list), intent(in), optional :: list
-
-         !> Optional external electric field
-         real(wp), intent(in), optional :: efield(:)
       end subroutine get_xvec
 
       !> Derivatives of the electronegativity vector, beta * dx/dR is added to the
@@ -655,7 +659,8 @@ module multicharge_model_type
 
       !> Semi-numerical Hessian and pressure tensor
       module subroutine get_numhess_packed(self, mol, solver, cache, error, &
-         & qvec, energy, grad, sigma, hess, press, list, unit, verbosity)
+         & qvec, energy, grad, sigma, hess, press, list, unit, verbosity, &
+         & efield)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -698,11 +703,15 @@ module multicharge_model_type
 
          !> Verbosity level
          integer, intent(in), optional :: verbosity
+
+         !> Optional external electric field
+         real(wp), intent(in), optional :: efield(:)
       end subroutine get_numhess_packed
 
       !> Semi-numerical Hessian in dense symmetric storage
       module subroutine get_numhess_dense(self, mol, solver, cache, error, &
-         & qvec, energy, grad, sigma, hess, press, list, unit, verbosity)
+         & qvec, energy, grad, sigma, hess, press, list, unit, verbosity, &
+         & efield)
 
          !> Electronegativity-equilibration model
          class(mchrg_model_type), intent(in) :: self
@@ -745,6 +754,9 @@ module multicharge_model_type
 
          !> Verbosity level
          integer, intent(in), optional :: verbosity
+
+         !> Optional external electric field
+         real(wp), intent(in), optional :: efield(:)
       end subroutine get_numhess_dense
    end interface
 
@@ -784,7 +796,7 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, &
    type(csr_list), intent(in), target, optional :: list
 
    !> Optional external electric field
-   real(wp), intent(in), contiguous, optional :: efield(:)
+   real(wp), intent(in), optional :: efield(:)
 
    !> Optional print verbosity level
    integer, intent(in), optional :: verbosity
@@ -821,13 +833,17 @@ subroutine solve(self, mol, solver, cache, error, energy, qvec, &
    end if
    if (.not. allocated(cache%vrhs)) allocate(cache%vrhs(mol%nat + 1))
 
+   ! Keep the external electric field for the derivatives
+   if (allocated(cache%efield)) deallocate(cache%efield)
+   if (present(efield)) allocate(cache%efield, source=efield)
+
    call tmr%push("total")
 
    ! Setup the linear system
    call tmr%push("setup")
    call self%get_coulomb_matrix(mol, cache, list)
    allocate(xvec(mol%nat + 1))
-   call self%get_xvec(mol, cache, xvec, list, efield)
+   call self%get_xvec(mol, cache, xvec, list)
    call new_trialprod(tprod, cache, list)
    call tmr%pop
 

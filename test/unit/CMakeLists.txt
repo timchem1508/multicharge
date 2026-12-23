@@ -18,6 +18,7 @@ set(
   tests
   "api"
   "csrlist"
+  "efield"
   "ewald"
   "hessian"
   "model"
