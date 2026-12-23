@@ -15,7 +15,7 @@
 
 set(_lib "mctc-lib")
 set(_pkg "MCTCLIB")
-set(_url "https://github.com/timchem1508/mctc-lib_timer")
+set(_url "https://github.com/timchem1508/mctc-lib_timer.git")
 set(_rev "screening")
 
 if(NOT DEFINED "${_pkg}_FIND_METHOD")

@@ -14,86 +14,73 @@
 ! limitations under the License.
 
 !> @file multicharge/solver/cg.f90
-!> Provides implementation of the (block) conjugate gradient solver
+!> Provides implementation of the preconditioned (block) conjugate gradient
+!> solver for linear systems of equations
 
+!> Preconditioned (block) conjugate gradient solver
 module multicharge_solver_cg
-   use iso_fortran_env, only : output_unit
-   use mctc_env, only : error_type, fatal_error, format_time, timer_type, wp, i8
-   use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr, spmm_csr
+   use, intrinsic :: iso_fortran_env, only : output_unit
+   use mctc_csrlist, only : csr_list, find_lower_start, spmm_csr
+   use mctc_env, only : error_type, fatal_error, format_time, i8, timer_type, wp
    use mctc_io_structure_atomsort, only : get_spatial_order
-   use multicharge_blas, only : axpy, dot, gemm, scal, symv
+   use multicharge_blas, only : axpy, dot, gemm, scal
    use multicharge_lapack, only : potrf, potrs, syevd
+   use multicharge_solver_trialprod, only : trialprod
    use multicharge_solver_type, only : mchrg_solver_input, mchrg_solver_type
    implicit none
    private
 
    public :: cg_solver, new_cg_solver, cg_input
 
-   !> Input configuration for the conjugate-gradient solver
+
+   !> Input configuration for the preconditioned conjugate gradient solver
    type, extends(mchrg_solver_input) :: cg_input
       !> Maximum number of iterations
       integer, allocatable :: cgmiter
-
       !> Convergence tolerance
       real(wp), allocatable :: cgtol
-
-      !> Convergence tolerance of the block CG for the inverse on a neighborlist
+      !> Accuracy scaling the default tolerance
+      real(wp), allocatable :: accuracy
+      !> Convergence tolerance of the block CG for the inverse on a neighbour list
       real(wp), allocatable :: invtol
-
-      !> Output verbosity
-      integer, allocatable :: verbosity
-
-      !> Whether to use a neighborlist representation
-      logical, allocatable :: use_nlist
    end type cg_input
 
-   !> Conjugate-gradient solver with a Jacobi preconditioner
+   !> Conjugate gradient solver with a Jacobi preconditioner
    type, extends(mchrg_solver_type) :: cg_solver
       !> Maximum number of iterations
-      integer, allocatable :: cgmiter
-
+      integer :: cgmiter
       !> Convergence tolerance
-      real(wp), allocatable :: cgtol
-
-      !> Convergence tolerance of the block CG for the inverse on a neighborlist
-      real(wp), allocatable :: invtol
-
-      !> Output verbosity
-      integer, allocatable :: verbosity
-
-      !> Whether to use a neighborlist representation
-      logical, allocatable :: use_nlist
+      real(wp) :: cgtol
+      !> Convergence tolerance of the block CG for the inverse on a neighbour list
+      real(wp) :: invtol
    contains
       !> Solve the linear system iteratively
       procedure :: solve
-
       !> Solve the linear system for a block of right-hand sides
       procedure :: solve_block
-
       !> Invert the dense coefficient matrix block-wise
       procedure :: invert
-
-      !> Invert the coefficient matrix on the pattern of its neighborlist
+      !> Invert the coefficient matrix on the pattern of its neighbour list
       procedure :: invert_list
    end type cg_solver
-
-   !> Positive number used to prevent division by zero
-   real(wp), parameter :: eps = tiny(1.0_wp)
 
    !> Default maximum number of iterations
    integer, parameter :: cgmiter_def = 1000
 
    !> Default convergence tolerance
-   real(wp), parameter :: cgtol_def = 1.0e-15_wp
+   real(wp), parameter :: cgtol_def = 1.0e-12_wp
 
-   !> Default convergence tolerance of the inverse on a neighborlist
+   !> Default convergence tolerance of the inverse on a neighbour list
    real(wp), parameter :: invtol_def = 1.0e-11_wp
 
    !> Default output verbosity
    integer, parameter :: verbosity_def = 0
 
-   !> Default neighborlist usage
-   logical, parameter :: use_nlist_def = .false.
+   !> Smallest diagonal element used in the Jacobi preconditioner
+   real(wp), parameter :: prec_min = 100.0_wp * epsilon(1.0_wp)
+
+   !> Positive number used to prevent division by zero
+   real(wp), parameter :: eps = tiny(1.0_wp)
 
    !> Default number of columns per block of right-hand sides
    integer, parameter :: block_size_def = 16
@@ -105,282 +92,205 @@ module multicharge_solver_cg
 contains
 
 
-!> Construct a conjugate-gradient solver from its input configuration
-subroutine new_cg_solver(self, input)
-   !> Conjugate-gradient solver instance
+!> Construct a conjugate gradient solver from its input configuration
+subroutine new_cg_solver(self, input, error)
+
+   !> Conjugate gradient solver instance
    class(cg_solver), intent(out) :: self
 
-   !> Conjugate-gradient solver configuration
+   !> Conjugate gradient solver configuration
    type(cg_input), intent(in) :: input
 
-   self%need_pos_def = .true.
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   self%need_uncons = .true.
+
    if (allocated(input%cgmiter)) then
       self%cgmiter = input%cgmiter
    else
       self%cgmiter = cgmiter_def
    end if
+   if (self%cgmiter <= 0) then
+      call fatal_error(error, "Maximal number of CG iterations must be positive.")
+      return
+   end if
 
    if (allocated(input%cgtol)) then
       self%cgtol = input%cgtol
+   else if (allocated(input%accuracy)) then
+      self%cgtol = cgtol_def * input%accuracy
    else
       self%cgtol = cgtol_def
    end if
+   if (.not. self%cgtol > 0.0_wp) then
+      call fatal_error(error, "CG convergence tolerance must be positive.")
+      return
+   end if
+
    if (allocated(input%invtol)) then
       self%invtol = input%invtol
    else
       self%invtol = invtol_def
    end if
+   if (.not. self%invtol > 0.0_wp) then
+      call fatal_error(error, "Tolerance of the inverse must be positive.")
+      return
+   end if
+
    if (allocated(input%verbosity)) then
       self%verbosity = input%verbosity
    else
       self%verbosity = verbosity_def
    end if
-   if (allocated(input%use_nlist)) then
-      self%use_nlist = input%use_nlist
+
+   if (allocated(input%unit)) then
+      self%unit = input%unit
    else
-      self%use_nlist = use_nlist_def
+      self%unit = output_unit
    end if
 
 end subroutine new_cg_solver
 
 
-!> Solve a linear system with a diagonally preconditioned CG method
-subroutine solve(self, amat, alist, xvec, vrhs, ainv, cpq, list, new_unit, error)
-   !> Conjugate-gradient solver instance
+!> Solve a linear system with the Jacobi-preconditioned CG method
+subroutine solve(self, tprod, xvec, vrhs, error, ainv)
+
+   !> Conjugate gradient solver instance
    class(cg_solver), intent(in) :: self
 
-   !> Dense coefficient matrix of the linear system
-   real(wp), intent(in), optional :: amat(:, :)
-
-   !> Coefficient matrix values on the upper triangle of the neighborlist
-   real(wp), intent(in), optional :: alist(:)
+   !> Trial product operator, the leading size(xvec) block of its matrix is SPD
+   class(trialprod), intent(in) :: tprod
 
    !> Right-hand side vector
    real(wp), intent(in) :: xvec(:)
 
-   !> On input: initial guess; on output: solution
-   real(wp), intent(inout), contiguous :: vrhs(:)
-
-   !> Inverse matrix
-   real(wp), intent(out), optional :: ainv(:, :)
-
-   !> Whether to solve coupled-perturbed equations
-   logical, intent(in), optional :: cpq
-
-   !> Optional sorted complete neighborlist representation of the matrix
-   type(csr_list), intent(in), optional :: list
-
-   !> Output unit
-   integer, intent(in), optional :: new_unit
+   !> Solution vector
+   real(wp), intent(out), contiguous :: vrhs(:)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   ! Maximal number of iterations
-   integer :: maxit
-   ! Tolerance of the solver
-   real(wp) :: tol, tol_square
-   ! Counters
-   integer :: it, iat
-   ! Size of the system
-   integer :: ndim
-   ! Search direction
-   real(wp), allocatable :: dir(:)
-   ! Norm of the RHS
-   real(wp) :: xvecnorm
-   ! Residual
-   real(wp), allocatable :: res(:)
-   ! Residual norm
-   real(wp) :: resnorm
-   ! Diagonal preconditioner
-   real(wp), allocatable :: prec(:)
-   ! Preconditioned residual
-   real(wp), allocatable :: precres(:)
-   ! amat-dir product
-   real(wp), allocatable :: Adir(:)
-   ! Denominator of the step length
-   real(wp) :: denom
-   ! Step length
-   real(wp) :: step
-   ! Update factor for search direction
-   real(wp) :: updfact
-   ! Projection of preconditioned residual and an original one
-   real(wp) :: resdot_old, resdot_new
-   ! Relative residual norm (|resnorm| / |vrhs|)
-   real(wp) :: rel_resnorm
+   !> Inverse matrix, not available for the iterative solver
+   real(wp), intent(out), optional :: ainv(:, :)
 
-   type(timer_type) :: timer
-   integer :: unit
-   logical :: nlist
+   integer :: it, ndim
+   logical :: converged
+   real(wp) :: xvecnorm, resnorm, rel_resnorm
+   real(wp) :: denom, step, updfact, resdot_old, resdot_new
+   real(wp), allocatable :: prec(:), dir(:), res(:), precres(:), adir(:)
 
-   nlist = self%use_nlist .and. .not. present(amat) .and. &
-      & present(list) .and. present(alist)
-
-   ! CG cannot compute the inverse matrix
-   if (present(ainv) .or. present(cpq)) then
+   if (present(ainv)) then
       call fatal_error(error, &
          & "The inverse matrix cannot be calculated using an iterative solver.")
       return
    end if
 
-   if (present(new_unit)) then
-      unit = new_unit
-   else
-      unit = output_unit
-   end if
-
-   ! Dimensions check
    ndim = size(xvec)
-   if (size(vrhs) /= ndim) then
-      call fatal_error(error, "Dimension mismatch between xvec and vrhs.")
-      return
-   end if
-   if (.not. nlist) then
-      if (.not. present(amat)) then
-         call fatal_error(error, "No coefficient matrix provided.")
-         return
-      end if
-      if (size(amat, 1) /= ndim .or. size(amat, 2) /= ndim) then
-         call fatal_error(error, "dimension mismatch.")
-         return
-      end if
-   end if
+   allocate(prec(ndim), res(ndim), dir(ndim), precres(ndim), adir(ndim))
 
-   tol = self%cgtol
-   tol_square = tol**2
-   maxit = self%cgmiter
+   ! Jacobi preconditioner
+   call tprod%get_diagonal(prec)
+   prec(:) = 1.0_wp / max(prec, prec_min)
 
-   allocate(res(ndim), dir(ndim), precres(ndim), Adir(ndim), prec(ndim))
+   ! Jacobi initial guess
+   vrhs(:) = prec * xvec
 
-   if (self%verbosity > 1) call timer%push("total")
-   if (self%verbosity > 1) call timer%push("initialization")
+   ! Initial residual and preconditioned residual
+   call tprod%multiply(vrhs, adir)
+   res(:) = xvec - adir
+   precres(:) = prec * res
+   dir(:) = precres
 
-   ! Diagonal preconditioner
-   if (nlist) then
-      do iat = 1, ndim
-         prec(iat) = 1.0_wp / (alist(list%inl(iat)) + eps)
-      end do
-   else
-      do iat = 1, ndim
-         prec(iat) = 1.0_wp / (amat(iat, iat) + eps)
-      end do
-   end if
+   ! Converge the residual relative to the right-hand side
+   xvecnorm = norm2(xvec)
+   resnorm = norm2(res)
 
-   ! Initial residual
-   if (nlist) then
-      call spsymv_csr(ndim, alist, list%inl, list%nlat, vrhs, Adir, uplo='U')
-   else
-      call symv(amat, vrhs, Adir, alpha=1.0_wp, beta=0.0_wp)
-   end if
-   res(:) = xvec(:) - Adir(:)
-
-   ! Initial preconditioned residual precres = M^-1 * res
-   precres(:) = res(:) * prec(:)
-   dir(:) = precres(:)
-
-   ! Initial norm
-   xvecnorm = dot(xvec, xvec)
-   if (xvecnorm < tol_square) xvecnorm = 1.0_wp
-
-   ! Initial resnorm and res^T * precres
-   resnorm = dot(res, res)
-   resdot_old = dot(res, precres)
-
-   if (self%verbosity > 1) call timer%pop
-
-   ! Print header
-   call print_cg_header(unit, self%verbosity, maxit, tol, timer)
-
-   ! Main CG iteration loop
-
-   do it = 1, maxit
-
-      if (self%verbosity > 1) call timer%push("iteration")
-
-      ! Matrix-vector product
-      if (nlist) then
-         call spsymv_csr(ndim, alist, list%inl, list%nlat, dir, Adir, uplo='U')
-      else
-         call symv(amat, dir, Adir, alpha=1.0_wp, beta=0.0_wp)
-      end if
-
-      denom = dot(dir, Adir)
-      if (abs(denom) < tol_square) then
-         if (self%verbosity > 0) call timer%pop
-         exit
-      end if
-
-      ! Step length step = (res^T * precres) / (dir^T * amat * dir)
-      step = resdot_old / (denom + eps)
-
-      ! Update solution vrhs = vrhs + step * dir
-      call axpy(xvec=dir, yvec=vrhs, alpha=step)
-      !Update residual res = res - step * amat * dir
-      call axpy(xvec=Adir, yvec=res, alpha=-step)
-
-      ! Compute the new residual norm
-      resnorm = dot(res, res)
-
-      ! Relative residual norm to check convergence
+   if (xvecnorm > 0.0_wp) then
       rel_resnorm = resnorm / xvecnorm
+      converged = resnorm / xvecnorm <= self%cgtol
+   else
+      ! Exactly zero RHS: the zero initial guess is already a solution
+      converged = resnorm == 0.0_wp
+      rel_resnorm = resnorm
+   end if
 
-      if (rel_resnorm <= tol_square) then
-         if (self%verbosity > 0) then
-            call print_cg_convergence(unit, it, sqrt(resnorm), self%verbosity)
-            call timer%pop
-         end if
-         exit
-      end if
+   resdot_old = dot(res, precres)
+   if (self%verbosity > 0) then
+      write(self%unit, "(a)") "Using Preconditioned Conjugate Gradient Solver"
+      write(self%unit, "(a)")
+      write(self%unit, "(a, 1x, i6)") "Max iterations : ", self%cgmiter
+      write(self%unit, "(a, 6x, a, 2x, es10.2)") "Tolerance", ":", self%cgtol
+      write(self%unit, "(a)") "Preconditioner : Jacobi (Diagonal)"
+      write(self%unit, "(a)") ""
+      write(self%unit, "(2x, a, 6x, a, 8x, a, 6x, a)") &
+         & "iter", "|residual|", "step", "relative residual"
+   end if
 
-      ! Updated preconditioned residual
-      precres(:) = prec(:) * res(:)
-
-      ! Update search direction
-      resdot_new = dot(res, precres)
-      updfact = resdot_new / (resdot_old + eps)
-      resdot_old = resdot_new
-      call scal(alpha=updfact, xvec=dir)
-      call axpy(xvec=precres, yvec=dir, alpha=1.0_wp)
-
-      ! iteration timer pop
-      if (self%verbosity > 1) call timer%pop
-
-      ! Print iteration progress
-      call print_cg_iteration(unit, it, sqrt(resnorm), step, sqrt(rel_resnorm), &
-         & self%verbosity, timer)
-
-      if (it == maxit) then
-         if (self%verbosity > 1) then
-            ! pop "iteration"
-            call timer%pop
-            ! pop "total"
-            call timer%pop
-         end if
+   it = 0
+   do while (.not. converged)
+      it = it + 1
+      if (it > self%cgmiter) then
          call fatal_error(error, "CG did not converge within max iterations.")
          return
       end if
 
+      call tprod%multiply(dir, adir)
+
+      ! Non-positive curvature breaks down the iteration
+      denom = dot(dir, adir)
+      if (.not. denom > 0.0_wp) then
+         call fatal_error(error, "CG breakdown: non-positive curvature, "//&
+            & "the coefficient matrix is not positive definite.")
+         return
+      end if
+
+      ! Update solution and residual along the search direction
+      step = resdot_old / denom
+      call axpy(xvec=dir, yvec=vrhs, alpha=step)
+      call axpy(xvec=adir, yvec=res, alpha=-step)
+
+      resnorm = norm2(res)
+      if (xvecnorm > 0.0_wp) then
+         rel_resnorm = resnorm / xvecnorm
+         converged = rel_resnorm <= self%cgtol
+      else
+         converged = resnorm == 0.0_wp
+         rel_resnorm = resnorm
+      end if
+      if (self%verbosity > 0) then
+         write(self%unit, "(i6, *(1x, es15.5))") it, resnorm, step, rel_resnorm
+      end if
+      if (converged) exit
+
+      ! Update the search direction with the preconditioned residual
+      precres(:) = prec * res
+      resdot_new = dot(res, precres)
+      updfact = resdot_new / (resdot_old + tiny(1.0_wp))
+      resdot_old = resdot_new
+      call scal(alpha=updfact, xvec=dir)
+      call axpy(xvec=precres, yvec=dir, alpha=1.0_wp)
    end do
 
-   ! pop total
-   if (self%verbosity > 1) call timer%pop
-
-   ! Print final summary
-   call print_cg_final(unit, timer, self%verbosity)
+   if (self%verbosity > 0) then
+      write(self%unit, "(a)") ""
+      write(self%unit, "(a, i0, a, es15.5)") &
+         & "CG converged in ", it, " iterations with residual norm ", resnorm
+      write(self%unit, "(a)") ""
+   end if
 
 end subroutine solve
 
 
 !> Solve a linear system with multiple right-hand sides by block CG
-subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
-   & niter)
+subroutine solve_block(self, bmat, xmat, error, amat, alist, list, niter)
    !> Conjugate-gradient solver instance
    class(cg_solver), intent(in) :: self
 
    !> Dense coefficient matrix of the linear system
    real(wp), intent(in), optional :: amat(:, :)
 
-   !> Coefficient matrix values on the upper triangle of the neighborlist
+   !> Coefficient matrix values on the upper triangle of the neighbour list
    real(wp), intent(in), optional :: alist(:)
 
    !> Block of right-hand sides
@@ -389,11 +299,8 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
    !> On input: initial guess; on output: solution
    real(wp), intent(inout) :: xmat(:, :)
 
-   !> Optional sorted complete neighborlist representation of the matrix
+   !> Optional sorted complete neighbour list representation of the matrix
    type(csr_list), intent(in), optional :: list
-
-   !> Output unit
-   integer, intent(in), optional :: new_unit
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -433,18 +340,11 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
    real(wp) :: rel_resnorm
 
    type(timer_type) :: timer
-   integer :: unit, info
+   integer :: info
    logical :: nlist
 
-   nlist = self%use_nlist .and. .not. present(amat) .and. &
-      & present(list) .and. present(alist)
+   nlist = .not. present(amat) .and. present(list) .and. present(alist)
    if (present(niter)) niter = 0
-
-   if (present(new_unit)) then
-      unit = new_unit
-   else
-      unit = output_unit
-   end if
 
    ! Dimensions check
    ndim = size(bmat, 1)
@@ -509,16 +409,16 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
    if (self%verbosity > 1) call timer%pop
 
    ! Print header
-   call print_block_cg_header(unit, self%verbosity, maxit, tol, nrhs, timer)
+   call print_block_cg_header(self%unit, self%verbosity, maxit, tol, nrhs, timer)
 
    ! Initial guess is already converged
    if (rel_resnorm <= tol_square .or. nrank == 0) then
       if (self%verbosity > 0) then
-         call print_cg_convergence(unit, 0, sqrt(maxval(resnorm)), &
+         call print_cg_convergence(self%unit, 0, sqrt(maxval(resnorm)), &
             & self%verbosity)
       end if
       if (self%verbosity > 1) call timer%pop
-      call print_cg_final(unit, timer, self%verbosity)
+      call print_cg_final(self%unit, timer, self%verbosity)
       return
    end if
 
@@ -539,7 +439,7 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
       end if
 
       ! Cholesky factorization of P^T Q
-      call gemm(dir(:, :nrank), adir(:, :nrank), dtad, transa='t')
+      call gemm(dir(:, :nrank), adir(:, :nrank), dtad, transa="t")
       call potrf(dtad, info=info)
       if (info /= 0) then
          if (self%verbosity > 1) call timer%pop
@@ -550,7 +450,7 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
       end if
 
       ! Step lengths alpha = (P^T Q)^-1 (P^T R)
-      call gemm(dir(:, :nrank), res, step, transa='t')
+      call gemm(dir(:, :nrank), res, step, transa="t")
       call potrs(dtad, step)
 
       ! Update solution X = X + P alpha
@@ -569,7 +469,7 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
       if (rel_resnorm <= tol_square) then
          if (self%verbosity > 1) call timer%pop
          if (self%verbosity > 0) then
-            call print_cg_convergence(unit, it, sqrt(maxval(resnorm)), &
+            call print_cg_convergence(self%unit, it, sqrt(maxval(resnorm)), &
                & self%verbosity)
          end if
          if (present(niter)) niter = it
@@ -582,7 +482,7 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
       end do
 
       ! Update factors (P^T Q)^-1 (Q^T Z), beta is their negative
-      call gemm(adir(:, :nrank), precres, updfact, transa='t')
+      call gemm(adir(:, :nrank), precres, updfact, transa="t")
       call potrs(dtad, updfact)
 
       ! Update search directions P = orth(Z + P beta)
@@ -598,7 +498,7 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
       if (self%verbosity > 1) call timer%pop
 
       ! Print iteration progress
-      call print_block_cg_iteration(unit, it, sqrt(maxval(resnorm)), nrank, &
+      call print_block_cg_iteration(self%unit, it, sqrt(maxval(resnorm)), nrank, &
          & sqrt(rel_resnorm), self%verbosity, timer)
 
       if (nrank == 0) then
@@ -620,13 +520,13 @@ subroutine solve_block(self, amat, alist, bmat, xmat, list, new_unit, error, &
    if (self%verbosity > 1) call timer%pop
 
    ! Print final summary
-   call print_cg_final(unit, timer, self%verbosity)
+   call print_cg_final(self%unit, timer, self%verbosity)
 
 end subroutine solve_block
 
 
 !> Invert a dense symmetric positive definite matrix by block CG
-subroutine invert(self, amat, ainv, new_unit, error)
+subroutine invert(self, amat, ainv, error)
    !> Conjugate-gradient solver instance
    class(cg_solver), intent(in) :: self
 
@@ -635,9 +535,6 @@ subroutine invert(self, amat, ainv, new_unit, error)
 
    !> Inverse of the coefficient matrix
    real(wp), intent(out) :: ainv(:, :)
-
-   !> Output unit
-   integer, intent(in), optional :: new_unit
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -704,8 +601,7 @@ subroutine invert(self, amat, ainv, new_unit, error)
          xsub(:, ivec) = bsub(:, ivec) / diag(ioff + 1:)
       end do
 
-      call self%solve_block(amat=asub, bmat=bsub, xmat=xsub, &
-         & new_unit=new_unit, error=error)
+      call self%solve_block(bsub, xsub, error, amat=asub)
       if (allocated(error)) return
 
       ainv(ioff + 1:, ioff + 1:ioff + ncol) = xsub
@@ -715,15 +611,15 @@ subroutine invert(self, amat, ainv, new_unit, error)
 end subroutine invert
 
 
-!> Invert a symmetric positive definite matrix on a neighborlist
-subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
+!> Invert a symmetric positive definite matrix on a neighbour list
+subroutine invert_list(self, alist, list, ainvlist, error, xyz, half)
    !> Conjugate-gradient solver instance
    class(cg_solver), intent(in) :: self
 
    !> Coefficient matrix values on the upper triangle of the list of the values
    real(wp), intent(in) :: alist(:)
 
-   !> Sorted complete neighborlist, its complete rows select the subsystems
+   !> Sorted complete neighbour list, its complete rows select the subsystems
    type(csr_list), intent(in), target :: list
 
    !> Inverse on the upper triangle of the list of the values
@@ -731,9 +627,6 @@ subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
 
    !> Cartesian coordinates for spatially compact blocks
    real(wp), intent(in), optional :: xyz(:, :)
-
-   !> Output unit
-   integer, intent(in), optional :: new_unit
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -759,21 +652,11 @@ subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
    real(wp) :: tblk(3), sumtime(3)
    ! Solver for the blocks without output
    type(cg_solver) :: blksolver
-   integer :: unit
    logical :: failed, skip
 
-   if (.not. self%use_nlist) then
-      call fatal_error(error, "Inversion on a neighborlist requires use_nlist.")
-      return
-   end if
    if (.not. list%complete) then
       call fatal_error(error, &
-         & "Inversion on a neighborlist requires a sorted complete list.")
-      return
-   end if
-   if (allocated(list%nltr)) then
-      call fatal_error(error, &
-         & "Inversion on a neighborlist requires one entry per atom pair.")
+         & "Inversion on a neighbour list requires a sorted complete list.")
       return
    end if
    if (present(half)) then
@@ -800,12 +683,6 @@ subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
    if (ndim <= 0) return
    ainvlist(:) = 0.0_wp
 
-   if (present(new_unit)) then
-      unit = new_unit
-   else
-      unit = output_unit
-   end if
-
    ! Blocks of spatially close atoms
    if (present(xyz)) then
       call get_spatial_order(xyz(:, :ndim), order, block_size_def)
@@ -823,7 +700,8 @@ subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
    end do
 
    call new_cg_solver(blksolver, cg_input(cgmiter=self%cgmiter, &
-      & cgtol=self%invtol, verbosity=0, use_nlist=.true.))
+      & cgtol=self%invtol, verbosity=0), error)
+   if (allocated(error)) return
 
    failed = .false.
    sumsub = 0_i8
@@ -866,17 +744,17 @@ subroutine invert_list(self, alist, list, ainvlist, xyz, new_unit, error, half)
    if (allocated(error)) return
 
    if (self%verbosity > 0) then
-      write(unit, '(a, 1x, i0, a, i0, a)') "Inverse on neighborlist blocks   :", &
+      write(self%unit, "(a, 1x, i0, a, i0, a)") "Inverse on neighbour list blocks   :", &
          & nblk, " of ", min(block_size_def, ndim), " columns"
-      write(unit, '(a, 1x, f0.1, a, i0)') "Subsystem atoms per block        :", &
+      write(self%unit, "(a, 1x, f0.1, a, i0)") "Subsystem atoms per block        :", &
          & real(sumsub, wp) / nblk, ", max ", maxsub
-      write(unit, '(a, 1x, f0.1, a, i0)') "Block CG iterations per block    :", &
+      write(self%unit, "(a, 1x, f0.1, a, i0)") "Block CG iterations per block    :", &
          & real(sumiter, wp) / nblk, ", max ", maxiter
-      write(unit, '(a, 1x, es9.2)') "Block CG tolerance               :", &
+      write(self%unit, "(a, 1x, es9.2)") "Block CG tolerance               :", &
          & self%invtol
-      write(unit, '(a, 3(1x, f0.3))') "Select/CG/store time (s)         :", &
+      write(self%unit, "(a, 3(1x, f0.3))") "Select/CG/store time (s)         :", &
          & sumtime
-      write(unit, '(a)') ''
+      write(self%unit, "(a)") ""
    end if
 
 end subroutine invert_list
@@ -892,7 +770,7 @@ subroutine invert_block(solver, alist, list, hlist, hfin, cols, loc, col_id, sid
    !> Coefficient matrix values on the upper triangle of the list of the values
    real(wp), intent(in) :: alist(:)
 
-   !> Sorted complete neighborlist, its complete rows select the subsystem
+   !> Sorted complete neighbour list, its complete rows select the subsystem
    type(csr_list), intent(in) :: list
 
    !> Sorted list of the values, each row starts with the upper triangle of the
@@ -1015,7 +893,7 @@ subroutine solve_sub_block(self, alist, list, ufin, cols, nsub, sidx, loc, &
    !> Conjugate-gradient solver instance
    type(cg_solver), intent(in) :: self
 
-   !> Coefficient matrix values on the upper triangle of the neighborlist
+   !> Coefficient matrix values on the upper triangle of the neighbour list
    real(wp), intent(in) :: alist(:)
 
    !> Sorted list with the matrix on the upper triangle of its rows
@@ -1033,7 +911,7 @@ subroutine solve_sub_block(self, alist, list, ufin, cols, nsub, sidx, loc, &
    !> Sorted atoms of the subsystem
    integer, intent(in) :: sidx(:)
 
-   !> Index of the atoms of the neighborlist in the subsystem, zero outside
+   !> Index of the atoms of the neighbour list in the subsystem, zero outside
    integer, intent(in) :: loc(:)
 
    !> Column index (1..ncol) of subsystem atoms, zero on entry and exit
@@ -1120,7 +998,7 @@ subroutine solve_sub_block(self, alist, list, ufin, cols, nsub, sidx, loc, &
       updfact(1:nrank, 1:ncol) => updfact_buf(1:nrank * ncol)
 
       ! Cholesky factorization of P^T Q
-      call gemm(dir, adir, dtad, transb='t')
+      call gemm(dir, adir, dtad, transb="t")
       call potrf(dtad, info=info)
       if (info /= 0) then
          call fatal_error(error, &
@@ -1129,12 +1007,12 @@ subroutine solve_sub_block(self, alist, list, ufin, cols, nsub, sidx, loc, &
       end if
 
       ! Step lengths alpha = (P^T Q)^-1 (P^T R)
-      call gemm(dir, res, step, transb='t')
+      call gemm(dir, res, step, transb="t")
       call potrs(dtad, step)
 
       ! Update solution X = X + P alpha and residual R = R - Q alpha
-      call gemm(step, dir, xmat, transa='t', beta=1.0_wp)
-      call gemm(step, adir, res, transa='t', alpha=-1.0_wp, beta=1.0_wp)
+      call gemm(step, dir, xmat, transa="t", beta=1.0_wp)
+      call gemm(step, adir, res, transa="t", alpha=-1.0_wp, beta=1.0_wp)
 
       ! Compute new residual norms
       resnorm(:ncol) = 0.0_wp
@@ -1156,11 +1034,11 @@ subroutine solve_sub_block(self, alist, list, ufin, cols, nsub, sidx, loc, &
       end do
 
       ! Update factors (P^T Q)^-1 (Q^T Z), beta is their negative
-      call gemm(adir, precres, updfact, transb='t')
+      call gemm(adir, precres, updfact, transb="t")
       call potrs(dtad, updfact)
 
       ! Update search directions P = orth(Z + P beta)
-      call gemm(updfact, dir, precres, transa='t', alpha=-1.0_wp, beta=1.0_wp)
+      call gemm(updfact, dir, precres, transa="t", alpha=-1.0_wp, beta=1.0_wp)
       call orthonormalize_rows(ncol, nsub, precres, work_p, nrank, error)
       if (allocated(error)) return
 
@@ -1200,7 +1078,7 @@ subroutine block_matmul(nlist, vec, avec, amat, alist, list)
    !> Coefficient matrix values on the upper triangle of the list
    real(wp), intent(in), optional :: alist(:)
 
-   !> Optional sorted complete neighborlist representation of the matrix
+   !> Optional sorted complete neighbour list representation of the matrix
    type(csr_list), intent(in), optional :: list
 
    integer :: ndim, nvec
@@ -1208,7 +1086,7 @@ subroutine block_matmul(nlist, vec, avec, amat, alist, list)
    if (nlist) then
       ndim = size(vec, 1)
       nvec = size(vec, 2)
-      call spmm_csr('N', ndim, nvec, ndim, 1.0_wp, 'SU', alist, list%nlat, &
+      call spmm_csr("N", ndim, nvec, ndim, 1.0_wp, "SU", alist, list%nlat, &
          & list%inl(:ndim), list%inl(2:ndim + 1), vec, ndim, 0.0_wp, avec, ndim)
    else
       call gemm(amat, vec, avec)
@@ -1235,10 +1113,10 @@ subroutine get_sub_matrix_and_res(alist, list, ufin, cols, nsub, sidx, loc, &
    !> Number of atoms in the subsystem
    integer, intent(in) :: nsub
 
-   !> Sorted atoms of the subsystem in the neighborlist
+   !> Sorted atoms of the subsystem in the neighbour list
    integer, intent(in) :: sidx(:)
 
-   !> Index of the atoms of the neighborlist in the subsystem, zero outside
+   !> Index of the atoms of the neighbour list in the subsystem, zero outside
    integer, intent(in) :: loc(:)
 
    !> Column index (1..ncol) of subsystem atoms, zero on entry and exit
@@ -1402,7 +1280,7 @@ subroutine orthonormalize_rows(ncol, nsub, vec, out_buf, nrank, error)
    eval(1:ncol) => eval_buf(1:ncol)
 
    ! Gram matrix and its eigendecomposition in ascending order
-   call gemm(vec, vec, gram, transb='t')
+   call gemm(vec, vec, gram, transb="t")
    call syevd(gram, eval, info=info)
    if (info /= 0) then
       call fatal_error(error, "Block CG: eigendecomposition failed.")
@@ -1485,7 +1363,7 @@ subroutine orthonormalize(vec, outvec, nrank, error)
    allocate(gram(nvec, nvec), eval(nvec))
 
    ! Gram matrix and its eigendecomposition in ascending order
-   call gemm(vec, vec, gram, transa='t')
+   call gemm(vec, vec, gram, transa="t")
    call syevd(gram, eval, info=info)
    if (info /= 0) then
       call fatal_error(error, "Block CG: eigendecomposition failed.")
@@ -1540,23 +1418,23 @@ subroutine print_block_cg_header(unit, verbosity, maxit, tol, nrhs, timer)
    type(timer_type), intent(in), optional :: timer
 
    if (verbosity > 0) then
-      write(unit, '(a)') "Using Block Conjugate Gradient Solver"
-      write(unit, '(a)')
-      write(unit, '(a, 1x, i6)') "Max iterations : ", maxit
-      write(unit, '(a, 1x, es10.2)') "Tolerance      : ", tol
-      write(unit, '(a, 1x, i6)') "Right-hand sides:", nrhs
-      write(unit, '(a)') "Preconditioner : Jacobi (Diagonal)"
+      write(unit, "(a)") "Using Block Conjugate Gradient Solver"
+      write(unit, "(a)")
+      write(unit, "(a, 1x, i6)") "Max iterations : ", maxit
+      write(unit, "(a, 1x, es10.2)") "Tolerance      : ", tol
+      write(unit, "(a, 1x, i6)") "Right-hand sides:", nrhs
+      write(unit, "(a)") "Preconditioner : Jacobi (Diagonal)"
    end if
    if (verbosity > 1) then
-      write(unit, '(a, 1x, a)') "Initialisation time:", &
+      write(unit, "(a, 1x, a)") "Initialisation time:", &
          & format_time(timer%get("initialization"))
-      write(unit, '(a)') ''
-      write(unit, '(2X,A,6X,A,8X,A,2X,A,4X,A)') &
-         'iter', '|residual|', 'rank', 'relative residual', 'Time / s'
+      write(unit, "(a)") ""
+      write(unit, "(2X,A,6X,A,8X,A,2X,A,4X,A)") &
+         "iter", "|residual|", "rank", "relative residual", "Time / s"
    else if (verbosity == 1) then
-      write(unit, '(a)') ''
-      write(unit, '(2X,A,6X,A,8X,A,2X,A)') &
-         'iter', '|residual|', 'rank', 'relative residual'
+      write(unit, "(a)") ""
+      write(unit, "(2X,A,6X,A,8X,A,2X,A)") &
+         "iter", "|residual|", "rank", "relative residual"
    end if
 end subroutine print_block_cg_header
 
@@ -1586,54 +1464,14 @@ subroutine print_block_cg_iteration(unit, iter, res_norm, nrank, rel_resnorm, &
    type(timer_type), intent(in), optional :: timer
 
    if (verbosity == 1) then
-      write(unit, '(i6, 1x, es15.5, 1x, i11, 1x, es15.5)') &
+      write(unit, "(i6, 1x, es15.5, 1x, i11, 1x, es15.5)") &
          & iter, res_norm, nrank, rel_resnorm
    else if (verbosity > 1) then
-      write(unit, '(i6, 1x, es15.5, 1x, i11, *(1x, es15.5))') &
+      write(unit, "(i6, 1x, es15.5, 1x, i11, *(1x, es15.5))") &
          & iter, res_norm, nrank, rel_resnorm, timer%get("iteration")
    end if
 end subroutine print_block_cg_iteration
 
-
-!> Print header for CG solver
-subroutine print_cg_header(unit, verbosity, maxit, tol, timer)
-   !> Output unit
-   integer, intent(in) :: unit
-
-   !> Verbosity level
-   integer, intent(in) :: verbosity
-
-   !> Maximum number of iterations
-   integer, intent(in) :: maxit
-
-   !> Convergence tolerance
-   real(wp), intent(in) :: tol
-
-   !> Timer holding the accumulated initialization time
-   type(timer_type), intent(in), optional :: timer
-
-   if (verbosity > 1) then
-      write(unit, '(a)') "Using Conjugate Gradient Solver"
-      write(unit, '(a)')
-      write(unit, '(a, 1x, i6)') "Max iterations : ", maxit
-      write(unit, '(a, 1x, es10.2)') "Tolerance      : ", tol
-      write(unit, '(a)') "Preconditioner : Jacobi (Diagonal)"
-      write(unit, '(a, 1x, a)') "Initialisation time:", &
-         & format_time(timer%get("initialization"))
-      write(unit, '(a)') ''
-      write(unit, '(2X,A,6X,A,8X,A,6X,A,4X,A)') &
-         'iter', '|residual|', 'step', 'relative residual', 'Time / s'
-   else if (verbosity == 1) then
-      write(unit, '(a)') "Using Conjugate Gradient Solver"
-      write(unit, '(a)')
-      write(unit, '(a, 1x, i6)') "Max iterations : ", maxit
-      write(unit, '(a, 1x, es10.2)') "Tolerance      : ", tol
-      write(unit, '(a)') "Preconditioner : Jacobi (Diagonal)"
-      write(unit, '(a)') ''
-      write(unit, '(2X,A,6X,A,8X,A,6X,A)') &
-         'iter', '|residual|', 'step', 'relative residual'
-   end if
-end subroutine print_cg_header
 
 
 !> Print convergence message
@@ -1651,45 +1489,13 @@ subroutine print_cg_convergence(unit, iter, res_norm, verbosity)
    integer, intent(in) :: verbosity
 
    if (verbosity > 0) then
-      write(unit, '(a)') ''
-      write(unit, '(a, i0, a, es15.5)') &
+      write(unit, "(a)") ""
+      write(unit, "(a, i0, a, es15.5)") &
          "CG converged in ", iter, " iterations with residual norm ", res_norm
-      write(unit, '(a)') ''
+      write(unit, "(a)") ""
    end if
 end subroutine print_cg_convergence
 
-
-!> Print iteration progress
-subroutine print_cg_iteration(unit, iter, res_norm, step, rel_resnorm, &
-   & verbosity, timer)
-   !> Output unit
-   integer, intent(in) :: unit
-
-   !> Current iteration number
-   integer, intent(in) :: iter
-
-   !> Current residual norm
-   real(wp), intent(in) :: res_norm
-
-   !> Current step length
-   real(wp), intent(in) :: step
-
-   !> Current relative residual norm
-   real(wp), intent(in) :: rel_resnorm
-
-   !> Verbosity level
-   integer, intent(in) :: verbosity
-
-   !> Timer holding the accumulated iteration time
-   type(timer_type), intent(in), optional :: timer
-
-   if (verbosity == 1) then
-      write(unit, '(i6,*(1x, es15.5))') iter, res_norm, step, rel_resnorm
-   else if (verbosity > 1) then
-      write(unit, '(i6,*(1x, es15.5))') iter, res_norm, step, rel_resnorm, &
-         & timer%get("iteration")
-   end if
-end subroutine print_cg_iteration
 
 
 !> Print final summary
@@ -1704,9 +1510,10 @@ subroutine print_cg_final(unit, timer, verbosity)
    integer, intent(in) :: verbosity
 
    if (verbosity > 1) then
-      write(unit, '(a, 1x, a)') "CG total time : ", format_time(timer%get("total"))
-      write(unit, '(a)') ''
+      write(unit, "(a, 1x, a)") "CG total time : ", format_time(timer%get("total"))
+      write(unit, "(a)") ""
    end if
 end subroutine print_cg_final
+
 
 end module multicharge_solver_cg

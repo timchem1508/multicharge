@@ -48,10 +48,13 @@ contains
 
 !> Construct an EEQ (2019) model with the default element-wise parameters
 subroutine new_eeq2019_model(mol, model, error)
+
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
+
    !> Electronegativity equilibration model
    class(mchrg_model_type), allocatable, intent(out) :: model
+
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
@@ -72,6 +75,8 @@ subroutine new_eeq2019_model(mol, model, error)
    call new_eeq_model(eeq, mol=mol, error=error, chi=chi, &
       & rad=rad, eta=eta, kcnchi=kcnchi, cutoff=cutoff, &
       & cn_exp=cn_exp, rcov=rcov, cn_max=cn_max)
+   if (allocated(error)) return
+
    call move_alloc(eeq, model)
 
 end subroutine new_eeq2019_model
@@ -79,10 +84,13 @@ end subroutine new_eeq2019_model
 
 !> Construct an EEQBC (2025) model with the default element-wise parameters
 subroutine new_eeqbc2025_model(mol, model, error)
+
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
+
    !> Electronegativity equilibration model
    class(mchrg_model_type), allocatable, intent(out) :: model
+
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
@@ -136,6 +144,8 @@ subroutine new_eeqbc2025_model(mol, model, error)
       & kcnchi=kcnchi, kqchi=kqchi, kqeta=kqeta, kqeta_pre=kqeta_pre, &
       & kcnrad=kcnrad, cap=cap, avg_cn=avg_cn, rvdw=rvdw, kbc=kbc, &
       & cutoff=cutoff, cn_exp=cn_exp, rcov=rcov, en=en, efield_scale=efield_scale)
+   if (allocated(error)) return
+
    call move_alloc(eeqbc, model)
 
 end subroutine new_eeqbc2025_model

@@ -16,12 +16,13 @@
 # Unit testing
 set(
   tests
+  "api"
+  "csrlist"
+  "ewald"
+  "hessian"
   "model"
   "pbc"
-  "wignerseitz"
-  "csrlist"
   "solver"
-  "api"
 )
 set(
   test-srcs

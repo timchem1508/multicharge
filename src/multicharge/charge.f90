@@ -18,7 +18,7 @@
 
 !> High-level interface to the charge models
 module multicharge_charge
-   use iso_fortran_env, only : output_unit
+   use, intrinsic :: iso_fortran_env, only : output_unit
    use mctc_env, only : error_type, fatal_error, wp
    use mctc_io, only : structure_type
    use mctc_cutoff, only : get_lattice_points
@@ -39,7 +39,6 @@ module multicharge_charge
       & get_electrostatic_gradient, get_charge_derivatives, add_charge_gradient, &
       & add_charge_hessian, add_charge_hessian_legacy, get_electrostatic_hessian
 
-
    !> Legacy cache container for grimme-lab multicharge HEAD API compatibility
    type :: cache_container
 
@@ -49,7 +48,6 @@ module multicharge_charge
       !> Optional charge-response data, refreshed by legacy get_charges
       real(wp), allocatable :: qvec(:), ainv(:, :), dqdr(:, :, :)
    end type cache_container
-
 
    !> Atomic partial charges and optional energy/derivatives (new and legacy HEAD)
    interface get_charges
@@ -75,13 +73,16 @@ contains
 
 
 !> Select a caller-supplied solver or construct an appropriate default solver
-subroutine resolve_solver(active_solver, use_nlist, solver, cache)
+subroutine resolve_solver(active_solver, use_nlist, error, solver, cache)
 
    !> Resolved solver instance
    class(mchrg_solver_type), allocatable, intent(out) :: active_solver
 
    !> Whether a neighborlist is used
    logical, intent(in) :: use_nlist
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
 
    !> Optional caller-supplied solver
    class(mchrg_solver_type), intent(in), optional :: solver
@@ -90,6 +91,8 @@ subroutine resolve_solver(active_solver, use_nlist, solver, cache)
    type(mchrg_cache), intent(in), optional :: cache
 
    logical :: prefer_cg
+   type(cg_solver), allocatable :: cg
+   type(direct_solver), allocatable :: direct
 
    if (present(solver)) then
       allocate(active_solver, source=solver)
@@ -102,27 +105,61 @@ subroutine resolve_solver(active_solver, use_nlist, solver, cache)
    end if
 
    if (prefer_cg) then
-      block
-         type(cg_solver), allocatable :: tmp
-         type(cg_input) :: inp
-         inp%use_nlist = use_nlist
-         inp%verbosity = 0
-         allocate(tmp)
-         call new_cg_solver(tmp, inp)
-         call move_alloc(tmp, active_solver)
-      end block
+      allocate(cg)
+      call new_cg_solver(cg, cg_input(), error)
+      if (allocated(error)) return
+
+      call move_alloc(cg, active_solver)
    else
-      block
-         type(direct_solver), allocatable :: tmp
-         type(direct_input) :: inp
-         inp%verbosity = 0
-         allocate(tmp)
-         call new_direct_solver(tmp, inp)
-         call move_alloc(tmp, active_solver)
-      end block
+      allocate(direct)
+      call new_direct_solver(direct, direct_input())
+      call move_alloc(direct, active_solver)
    end if
 
 end subroutine resolve_solver
+
+
+!> Update the cache unless it already holds the quantities of the structure
+subroutine prepare_cache(mchrg_model, mol, error, cache, qcp, list)
+
+   !> Multicharge model
+   class(mchrg_model_type), intent(in) :: mchrg_model
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Charge model cache
+   type(mchrg_cache), intent(inout) :: cache
+
+   !> Whether the derivatives for the charge response are required
+   logical, intent(in) :: qcp
+
+   !> Optional CSR neighbour list, selects the sparse matrix representation
+   type(csr_list), intent(in), optional :: list
+
+   logical :: updated
+   real(wp), allocatable :: trans(:, :)
+
+   updated = allocated(cache%cn) .and. allocated(cache%cntrans)
+   if (updated .and. qcp) then
+      if (present(list)) then
+         updated = allocated(cache%dcndrlist)
+      else
+         updated = allocated(cache%dcndr)
+      end if
+   end if
+   if (updated) return
+
+   call get_lattice_points(mol%periodic, mol%lattice, mchrg_model%ncoord%cutoff, &
+      & trans, error)
+   if (allocated(error)) return
+
+   call mchrg_model%update(mol, error, cache, trans, qcp=qcp, list=list)
+
+end subroutine prepare_cache
 
 
 !> Check whether the cache already holds a solved system matching dense/list mode
@@ -195,7 +232,6 @@ subroutine get_charges_new(mchrg_model, mol, error, qvec, dqdr, dqdL, energy, &
    type(mchrg_cache), pointer :: work
    class(mchrg_solver_type), allocatable :: active_solver
    logical :: qderiv, need_solve
-   real(wp), allocatable :: trans(:, :)
    integer :: print_unit
 
    print_unit = output_unit
@@ -204,7 +240,7 @@ subroutine get_charges_new(mchrg_model, mol, error, qvec, dqdr, dqdL, energy, &
    qderiv = present(dqdr) .or. present(dqdL)
    if (present(list)) then
       if (qderiv .and. .not. list%complete) then
-         call fatal_error(error, "Neighborlist must be sorted and complete "// &
+         call fatal_error(error, "Neighborlist must be sorted and complete "//&
             & "when computing charge gradients")
          return
       end if
@@ -216,15 +252,14 @@ subroutine get_charges_new(mchrg_model, mol, error, qvec, dqdr, dqdL, energy, &
       work => local_cache
    end if
 
-   call resolve_solver(active_solver, present(list), solver, work)
+   call resolve_solver(active_solver, present(list), error, solver, work)
+   if (allocated(error)) return
 
    need_solve = .not. cache_has_solve(work, present(list)) .or. present(energy)
    if (need_solve) then
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans, list)
-      end if
+      call prepare_cache(mchrg_model, mol, error, work, qcp=.false., list=list)
+      if (allocated(error)) return
+
       call mchrg_model%solve(mol, active_solver, work, error, energy=energy, &
          & qvec=qvec, list=list, efield=efield, unit=print_unit, &
          & verbosity=verbosity)
@@ -235,15 +270,9 @@ subroutine get_charges_new(mchrg_model, mol, error, qvec, dqdr, dqdL, energy, &
 
    if (.not. qderiv) return
 
-   if (present(list)) then
-      if (.not. allocated(work%dcndrlist)) then
-         trans = work%trans
-         call mchrg_model%update(mol, work, trans, list, qcp=.true.)
-      end if
-   else if (.not. allocated(work%dcndr)) then
-      trans = work%trans
-      call mchrg_model%update(mol, work, trans, qcp=.true.)
-   end if
+   call prepare_cache(mchrg_model, mol, error, work, qcp=.true., list=list)
+   if (allocated(error)) return
+
    call mchrg_model%get_charge_derivs(mol, active_solver, work, error, &
       & dqdr=dqdr, dqdL=dqdL, list=list, unit=print_unit, verbosity=verbosity)
 
@@ -308,23 +337,23 @@ subroutine get_charges_legacy(mchrg_model, mol, error, qvec, dqdr, dqdL, cache)
    type(mchrg_cache) :: work
    type(cache_container) :: empty_cache
    type(direct_solver) :: solver
-   type(direct_input) :: solver_input
    real(wp), allocatable :: trans(:, :)
 
    grad = (present(dqdr) .and. present(dqdL)) .or. present(cache)
 
-   solver_input%verbosity = 0
-   call new_direct_solver(solver, solver_input)
+   call new_direct_solver(solver, direct_input())
 
    call get_lattice_points(mol%periodic, mol%lattice, mchrg_model%ncoord%cutoff, &
-      & trans)
+      & trans, error)
+   if (allocated(error)) return
 
-   call mchrg_model%update(mol, work, trans)
+   call mchrg_model%update(mol, error, work, trans, qcp=grad)
+   if (allocated(error)) return
+
    call mchrg_model%solve(mol, solver, work, error, qvec=qvec)
    if (allocated(error)) return
 
    if (grad) then
-      call mchrg_model%update(mol, work, trans, qcp=.true.)
       if (present(cache)) then
          cache = empty_cache
          allocate(cache%dqdr(3, mol%nat, mol%nat))
@@ -392,7 +421,6 @@ subroutine get_electrostatic_gradient(mchrg_model, mol, error, gradient, sigma, 
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: work
    class(mchrg_solver_type), allocatable :: active_solver
-   real(wp), allocatable :: trans(:, :)
    integer :: print_unit
    logical :: need_solve
 
@@ -407,12 +435,12 @@ subroutine get_electrostatic_gradient(mchrg_model, mol, error, gradient, sigma, 
 
    need_solve = .not. allocated(work%vrhs) .or. present(energy)
    if (need_solve) then
-      call resolve_solver(active_solver, present(list), solver, work)
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans, list)
-      end if
+      call resolve_solver(active_solver, present(list), error, solver, work)
+      if (allocated(error)) return
+
+      call prepare_cache(mchrg_model, mol, error, work, qcp=.false., list=list)
+      if (allocated(error)) return
+
       call mchrg_model%solve(mol, active_solver, work, error, energy=energy, &
          & qvec=qvec, list=list, efield=efield, unit=print_unit, &
          & verbosity=verbosity)
@@ -476,12 +504,11 @@ subroutine get_charge_derivatives(mchrg_model, mol, error, dqdr, dqdL, &
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: work
    class(mchrg_solver_type), allocatable :: active_solver
-   real(wp), allocatable :: trans(:, :)
    integer :: print_unit
 
    if (present(list)) then
       if (.not. list%complete) then
-         call fatal_error(error, "Neighborlist must be sorted and complete "// &
+         call fatal_error(error, "Neighborlist must be sorted and complete "//&
             & "when computing charge derivatives")
          return
       end if
@@ -496,14 +523,13 @@ subroutine get_charge_derivatives(mchrg_model, mol, error, dqdr, dqdL, &
       work => local_cache
    end if
 
-   call resolve_solver(active_solver, present(list), solver, work)
+   call resolve_solver(active_solver, present(list), error, solver, work)
+   if (allocated(error)) return
 
    if (.not. cache_has_solve(work, present(list))) then
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans, list)
-      end if
+      call prepare_cache(mchrg_model, mol, error, work, qcp=.false., list=list)
+      if (allocated(error)) return
+
       call mchrg_model%solve(mol, active_solver, work, error, qvec=qvec, &
          & list=list, efield=efield, unit=print_unit, verbosity=verbosity)
       if (allocated(error)) return
@@ -511,15 +537,8 @@ subroutine get_charge_derivatives(mchrg_model, mol, error, dqdr, dqdL, &
       qvec(:) = work%vrhs(:mol%nat)
    end if
 
-   if (present(list)) then
-      if (.not. allocated(work%dcndrlist)) then
-         trans = work%trans
-         call mchrg_model%update(mol, work, trans, list, qcp=.true.)
-      end if
-   else if (.not. allocated(work%dcndr)) then
-      trans = work%trans
-      call mchrg_model%update(mol, work, trans, qcp=.true.)
-   end if
+   call prepare_cache(mchrg_model, mol, error, work, qcp=.true., list=list)
+   if (allocated(error)) return
 
    call mchrg_model%get_charge_derivs(mol, active_solver, work, error, &
       & dqdr=dqdr, dqdL=dqdL, dqdrlist=dqdrlist, dlambdadr=dlambdadr, &
@@ -571,7 +590,6 @@ subroutine add_charge_gradient(mchrg_model, mol, error, dfdq, dfdr, dfdL, &
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: work
    class(mchrg_solver_type), allocatable :: active_solver
-   real(wp), allocatable :: trans(:, :)
    integer :: print_unit
 
    print_unit = output_unit
@@ -583,14 +601,13 @@ subroutine add_charge_gradient(mchrg_model, mol, error, dfdq, dfdr, dfdL, &
       work => local_cache
    end if
 
-   call resolve_solver(active_solver, present(list), solver, work)
+   call resolve_solver(active_solver, present(list), error, solver, work)
+   if (allocated(error)) return
 
    if (.not. cache_has_solve(work, present(list))) then
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans, list)
-      end if
+      call prepare_cache(mchrg_model, mol, error, work, qcp=.false., list=list)
+      if (allocated(error)) return
+
       call mchrg_model%solve(mol, active_solver, work, error, list=list, &
          & efield=efield, unit=print_unit, verbosity=verbosity)
       if (allocated(error)) return
@@ -651,7 +668,6 @@ subroutine get_electrostatic_hessian_dense_api(mchrg_model, mol, error, hessian,
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: work
    class(mchrg_solver_type), allocatable :: active_solver
-   real(wp), allocatable :: trans(:, :)
    integer :: print_unit
    logical :: need_solve
 
@@ -669,29 +685,19 @@ subroutine get_electrostatic_hessian_dense_api(mchrg_model, mol, error, hessian,
       work => local_cache
    end if
 
-   call resolve_solver(active_solver, .false., solver, work)
+   call resolve_solver(active_solver, .false., error, solver, work)
+   if (allocated(error)) return
+
+   call prepare_cache(mchrg_model, mol, error, work, qcp=.true.)
+   if (allocated(error)) return
 
    need_solve = .not. cache_has_solve(work, .false.) .or. present(energy)
    if (need_solve) then
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans)
-      else
-         trans = work%trans
-      end if
-      if (.not. allocated(work%dcndr)) then
-         call mchrg_model%update(mol, work, trans, qcp=.true.)
-      end if
       call mchrg_model%solve(mol, active_solver, work, error, energy=energy, &
          & qvec=qvec, efield=efield, unit=print_unit, verbosity=verbosity)
       if (allocated(error)) return
-   else
-      if (present(qvec)) qvec(:) = work%vrhs(:mol%nat)
-      if (.not. allocated(work%dcndr)) then
-         trans = work%trans
-         call mchrg_model%update(mol, work, trans, qcp=.true.)
-      end if
+   else if (present(qvec)) then
+      qvec(:) = work%vrhs(:mol%nat)
    end if
 
    call mchrg_model%get_electrostatic_hessian(mol, active_solver, work, error, &
@@ -758,7 +764,6 @@ subroutine get_electrostatic_hessian_list_api(mchrg_model, mol, error, hessian, 
    type(mchrg_cache), pointer :: work
    class(mchrg_solver_type), allocatable :: active_solver
    type(csr_list), pointer :: ulist
-   real(wp), allocatable :: trans(:, :)
    integer :: print_unit
    logical :: need_solve
 
@@ -782,30 +787,20 @@ subroutine get_electrostatic_hessian_list_api(mchrg_model, mol, error, hessian, 
       work => local_cache
    end if
 
-   call resolve_solver(active_solver, .true., solver, work)
+   call resolve_solver(active_solver, .true., error, solver, work)
+   if (allocated(error)) return
+
+   call prepare_cache(mchrg_model, mol, error, work, qcp=.true., list=ulist)
+   if (allocated(error)) return
 
    need_solve = .not. cache_has_solve(work, .true.) .or. present(energy)
    if (need_solve) then
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans, list=ulist)
-      else
-         trans = work%trans
-      end if
-      if (.not. allocated(work%dcndrlist)) then
-         call mchrg_model%update(mol, work, trans, list=ulist, qcp=.true.)
-      end if
       call mchrg_model%solve(mol, active_solver, work, error, energy=energy, &
          & qvec=qvec, list=ulist, efield=efield, unit=print_unit, &
          & verbosity=verbosity)
       if (allocated(error)) return
-   else
-      if (present(qvec)) qvec(:) = work%vrhs(:mol%nat)
-      if (.not. allocated(work%dcndrlist)) then
-         trans = work%trans
-         call mchrg_model%update(mol, work, trans, list=ulist, qcp=.true.)
-      end if
+   else if (present(qvec)) then
+      qvec(:) = work%vrhs(:mol%nat)
    end if
 
    call mchrg_model%get_electrostatic_hessian(mol, active_solver, work, error, &
@@ -839,15 +834,9 @@ subroutine add_charge_hessian_legacy(mchrg_model, mol, error, weights, hessian, 
 
    integer :: nat
    type(direct_solver) :: solver
-   type(direct_input) :: solver_input
    real(wp), allocatable :: whess(:, :)
 
    nat = mol%nat
-   if (any(mol%periodic) .and. .not. all(mol%periodic)) then
-      call fatal_error(error, "Analytical charge Hessian requires molecular "// &
-         & "or 3D periodic boundary conditions")
-      return
-   end if
    if (size(weights) /= nat .or. any(shape(hessian) /= 3 * nat)) then
       call fatal_error(error, "Invalid dimensions for charge Hessian contraction")
       return
@@ -862,8 +851,7 @@ subroutine add_charge_hessian_legacy(mchrg_model, mol, error, weights, hessian, 
       return
    end if
 
-   solver_input%verbosity = 0
-   call new_direct_solver(solver, solver_input)
+   call new_direct_solver(solver, direct_input())
 
    allocate(whess(3 * nat, 3 * nat))
    call mchrg_model%get_external_hessian(mol, solver, cache%cache, error, &
@@ -927,7 +915,7 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
 
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: work
-   real(wp), allocatable :: whess(:, :), trans(:, :)
+   real(wp), allocatable :: whess(:, :)
    class(mchrg_solver_type), allocatable :: active_solver
    integer :: print_unit
 
@@ -949,25 +937,16 @@ subroutine add_charge_hessian_dense(mchrg_model, mol, error, weights, hessian, &
       work => local_cache
    end if
 
-   call resolve_solver(active_solver, .false., solver, work)
+   call resolve_solver(active_solver, .false., error, solver, work)
+   if (allocated(error)) return
+
+   call prepare_cache(mchrg_model, mol, error, work, qcp=.true.)
+   if (allocated(error)) return
 
    if (.not. cache_has_solve(work, .false.)) then
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans)
-      else
-         trans = work%trans
-      end if
-      if (.not. allocated(work%dcndr)) then
-         call mchrg_model%update(mol, work, trans, qcp=.true.)
-      end if
       call mchrg_model%solve(mol, active_solver, work, error, efield=efield, &
          & unit=print_unit, verbosity=verbosity)
       if (allocated(error)) return
-   else if (.not. allocated(work%dcndr)) then
-      trans = work%trans
-      call mchrg_model%update(mol, work, trans, qcp=.true.)
    end if
 
    allocate(whess(3 * mol%nat, 3 * mol%nat))
@@ -1045,7 +1024,6 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
 
    type(mchrg_cache), target :: local_cache
    type(mchrg_cache), pointer :: work
-   real(wp), allocatable :: trans(:, :)
    class(mchrg_solver_type), allocatable :: active_solver
    type(csr_list), pointer :: ulist
    integer :: print_unit
@@ -1058,7 +1036,7 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
    select type (mchrg_model)
    class is (eeqbc_model)
    class default
-      call fatal_error(error, "Charge Hessian on a neighborlist is only "// &
+      call fatal_error(error, "Charge Hessian on a neighborlist is only "//&
          & "available for the EEQBC model")
       return
    end select
@@ -1078,25 +1056,16 @@ subroutine add_charge_hessian_list(mchrg_model, mol, error, weights, hessian, &
       work => local_cache
    end if
 
-   call resolve_solver(active_solver, .true., solver, work)
+   call resolve_solver(active_solver, .true., error, solver, work)
+   if (allocated(error)) return
+
+   call prepare_cache(mchrg_model, mol, error, work, qcp=.true., list=ulist)
+   if (allocated(error)) return
 
    if (.not. cache_has_solve(work, .true.)) then
-      if (.not. allocated(work%cn) .or. .not. allocated(work%trans)) then
-         call get_lattice_points(mol%periodic, mol%lattice, &
-            & mchrg_model%ncoord%cutoff, trans)
-         call mchrg_model%update(mol, work, trans, list=ulist)
-      else
-         trans = work%trans
-      end if
-      if (.not. allocated(work%dcndrlist)) then
-         call mchrg_model%update(mol, work, trans, list=ulist, qcp=.true.)
-      end if
       call mchrg_model%solve(mol, active_solver, work, error, list=ulist, &
          & efield=efield, unit=print_unit, verbosity=verbosity)
       if (allocated(error)) return
-   else if (.not. allocated(work%dcndrlist)) then
-      trans = work%trans
-      call mchrg_model%update(mol, work, trans, list=ulist, qcp=.true.)
    end if
 
    call mchrg_model%get_external_hessian(mol, active_solver, work, error, &

@@ -20,12 +20,13 @@
 !> Cache for charge models
 module multicharge_model_cache
    use mctc_env, only : wp, i8
-   use mctc_io, only : structure_type
    use mctc_wignerseitz, only : wignerseitz_cell
+   use multicharge_ewald, only : ewald_data
    implicit none
    private
 
-   public :: mchrg_cache, clear_cache_derivs, clear_solve_derivs
+   public :: mchrg_cache, wipe_cache, clear_cache_derivs, clear_solve_derivs
+
 
    !> Cache for the charge model
    type :: mchrg_cache
@@ -46,14 +47,18 @@ module multicharge_model_cache
       !> dqlocdrlist, 0 for entries without CN or local charge derivatives
       integer, allocatable :: cnmap(:)
 
-      !> Ewald separation parameter
-      real(wp) :: alpha
+      !> Lattice translations used for the coordination number
+      real(wp), allocatable :: cntrans(:, :)
 
-      !> Wigner-Seitz cell
+      !> Geometry and lattice translations for periodic Ewald summation (EEQ)
+      type(ewald_data) :: ewald
+
+      !> Wigner-Seitz cell of a CSR neighbour list generated together with it,
+      !> set by the caller before the cache is updated
       type(wignerseitz_cell) :: wsc
 
-      !> Translation matrix
-      real(wp), allocatable :: trans(:, :)
+      !> Lattice translations within the bond capacitance cutoff (EEQ-BC)
+      real(wp), allocatable :: dtrans(:, :)
 
       !> Local charges
       real(wp), allocatable :: qloc(:)
@@ -90,9 +95,6 @@ module multicharge_model_cache
 
       !> Store tmp array from xvec calculation for reuse
       real(wp), allocatable :: xtmp(:)
-
-      !> Electronegativity vector
-      real(wp), allocatable :: xvec(:)
 
       !> Coulomb matrix
       real(wp), allocatable :: amat(:, :)
@@ -146,18 +148,37 @@ module multicharge_model_cache
       !> Charge constraint factors of the position derivatives
       real(wp), allocatable :: dlambdadr(:, :)
 
-      !> Diagonal blocks of the second derivative of the capacitance matrix
-      real(wp), allocatable :: d2cdr2diag(:, :, :)
-
-      !> External electric field of the last solve
-      real(wp), allocatable :: efield(:)
    end type mchrg_cache
 
 
 contains
 
 
-!> Drop all derivatives of the previous structure
+!> Deallocate all components of the cache
+subroutine wipe_cache(cache)
+
+   !> Cache for the charge model
+   type(mchrg_cache), intent(inout) :: cache
+
+   call clear_cache_derivs(cache)
+
+   cache%ewald = ewald_data()
+   cache%wsc = wignerseitz_cell()
+   if (allocated(cache%cn)) deallocate(cache%cn)
+   if (allocated(cache%cntrans)) deallocate(cache%cntrans)
+   if (allocated(cache%dtrans)) deallocate(cache%dtrans)
+   if (allocated(cache%qloc)) deallocate(cache%qloc)
+   if (allocated(cache%hinl)) deallocate(cache%hinl)
+   if (allocated(cache%cmat)) deallocate(cache%cmat)
+   if (allocated(cache%clist)) deallocate(cache%clist)
+   if (allocated(cache%xtmp)) deallocate(cache%xtmp)
+   if (allocated(cache%amat)) deallocate(cache%amat)
+   if (allocated(cache%alist)) deallocate(cache%alist)
+
+end subroutine wipe_cache
+
+
+!> Drop the solution and all derivatives of the previous structure
 subroutine clear_cache_derivs(cache)
 
    !> Multicharge cache
@@ -165,6 +186,8 @@ subroutine clear_cache_derivs(cache)
 
    call clear_solve_derivs(cache)
 
+   if (allocated(cache%vrhs)) deallocate(cache%vrhs)
+   if (allocated(cache%uvec)) deallocate(cache%uvec)
    if (allocated(cache%dcndr)) deallocate(cache%dcndr)
    if (allocated(cache%dcndL)) deallocate(cache%dcndL)
    if (allocated(cache%dcndrlist)) deallocate(cache%dcndrlist)
@@ -178,7 +201,6 @@ subroutine clear_cache_derivs(cache)
    if (allocated(cache%dcdr)) deallocate(cache%dcdr)
    if (allocated(cache%dcdrdiag)) deallocate(cache%dcdrdiag)
    if (allocated(cache%dcdL)) deallocate(cache%dcdL)
-   if (allocated(cache%d2cdr2diag)) deallocate(cache%d2cdr2diag)
 
 end subroutine clear_cache_derivs
 

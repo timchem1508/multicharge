@@ -29,12 +29,13 @@ if not mstore_dep.found()
 endif
 
 tests = [
+  'api',
+  'csrlist',
+  'ewald',
+  'hessian',
   'model',
   'pbc',
-  'wignerseitz',
   'solver',
-  'csrlist',
-  'api',
 ]
 
 test_srcs = files(

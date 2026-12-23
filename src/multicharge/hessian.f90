@@ -26,7 +26,8 @@ module multicharge_hessian
    private
 
    public :: mchrg_hessian, new_hessian_blocks, hess_index
-   public :: coulomb_kernel, radial_hessian, add_pair_block
+   public :: coulomb_kernel, radial_hessian, add_pair_hessian, add_pair_block, &
+      & add_radial_strain, expand_strain
 
 
    !> Molecular nuclear Hessian in compressed storage on a sorted list
@@ -377,37 +378,37 @@ elemental function hess_index(idx, jdx) result(ij)
 end function hess_index
 
 
-!> First and second radial derivatives of the Gaussian Coulomb kernel erf(gam*r)/r
-pure subroutine coulomb_kernel(r1, gam, dr, drr, val)
+!> Gaussian Coulomb kernel and its first and second radial derivatives
+pure subroutine coulomb_kernel(r, gam, val, dr, drr)
 
    !> Interatomic distance
-   real(wp), intent(in) :: r1
+   real(wp), intent(in) :: r
 
-   !> Gaussian width parameter
+   !> Effective Gaussian charge width parameter
    real(wp), intent(in) :: gam
 
-   !> First derivative w.r.t. the distance
+   !> Kernel value
+   real(wp), intent(out) :: val
+
+   !> First derivative w.r.t. distance
    real(wp), intent(out) :: dr
 
-   !> Second derivative w.r.t. the distance
+   !> Second derivative w.r.t. distance
    real(wp), intent(out) :: drr
 
-   !> Optional kernel value
-   real(wp), intent(out), optional :: val
+   real(wp) :: inv_r, erfval, ex
 
-   real(wp) :: erfval, ex
-
-   erfval = erf(gam * r1)
-   ex = (2.0_wp / sqrtpi) * exp(-(gam * r1)**2)
-   if (present(val)) val = erfval / r1
-   dr = gam * ex / r1 - erfval / r1**2
-   drr = -2.0_wp * gam**3 * ex - 2.0_wp * gam * ex / r1**2 &
-      & + 2.0_wp * erfval / r1**3
+   inv_r = 1.0_wp / r
+   erfval = erf(gam * r)
+   ex = (2.0_wp / sqrt(pi)) * exp(-(gam * r)**2)
+   val = erfval * inv_r
+   dr = (gam * ex - val) * inv_r
+   drr = -2.0_wp * (gam**3 * ex + dr * inv_r)
 
 end subroutine coulomb_kernel
 
 
-!> Cartesian curvature block of a radial function
+!> Cartesian curvature of a radial kernel
 pure function radial_hessian(vec, dr, drr) result(box)
 
    !> Interatomic displacement vector
@@ -419,59 +420,152 @@ pure function radial_hessian(vec, dr, drr) result(box)
    !> Second radial derivative
    real(wp), intent(in) :: drr
 
-   !> Cartesian Hessian block
+   !> Cartesian curvature block
    real(wp) :: box(3, 3)
 
+   real(wp) :: inv_r, d1, u(3)
    integer :: ic
-   real(wp) :: r1, evec(3)
 
-   r1 = norm2(vec)
-   evec = vec / r1
-   box = (drr - dr / r1) * outerprod(evec, evec)
+   inv_r = 1.0_wp / norm2(vec)
+   d1 = dr * inv_r
+   u = vec * inv_r
+   box = (drr - d1) * outerprod(u, u)
    do ic = 1, 3
-      box(ic, ic) = box(ic, ic) + dr / r1
+      box(ic, ic) = box(ic, ic) + d1
    end do
 
 end function radial_hessian
 
 
-!> Add the Cartesian Hessian blocks of a pair term
-pure subroutine add_pair_block(iat, jat, box, hessian, diagonal)
+!> Add the Cartesian blocks of a radial pair term (vec = R_i - R_j - T)
+subroutine add_pair_hessian(iat, jat, vec, dr, drr, hessian, diagonal)
 
-   !> First atom of the pair
+   !> First atom index
    integer, intent(in) :: iat
 
-   !> Second atom of the pair
+   !> Second atom index
    integer, intent(in) :: jat
 
-   !> Cartesian Hessian of the pair term w.r.t. the distance vector
-   real(wp), intent(in) :: box(3, 3)
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: vec(3)
 
-   !> Nuclear Hessian, receives the off-diagonal blocks (and diagonal if diagonal absent)
+   !> First radial derivative
+   real(wp), intent(in) :: dr
+
+   !> Second radial derivative
+   real(wp), intent(in) :: drr
+
+   !> Cartesian Hessian matrix
    real(wp), intent(inout) :: hessian(:, :)
 
-   !> Optional diagonal block accumulator for pair-parallel callers
+   !> Optional diagonal block accumulator
+   real(wp), intent(inout), optional :: diagonal(:, :, :)
+
+   call add_pair_block(iat, jat, radial_hessian(vec, dr, drr), hessian, diagonal)
+
+end subroutine add_pair_hessian
+
+
+!> Scatter a pair curvature after summing its periodic images
+subroutine add_pair_block(iat, jat, box, hessian, diagonal)
+
+   !> First atom index
+   integer, intent(in) :: iat
+
+   !> Second atom index
+   integer, intent(in) :: jat
+
+   !> Pair curvature block
+   real(wp), intent(in) :: box(3, 3)
+
+   !> Cartesian Hessian matrix
+   real(wp), intent(inout) :: hessian(:, :)
+
+   !> Separate diagonal accumulator for pair-parallel callers. Each off-diagonal
+   !> block must have a unique owner; only this O(N) array then needs reduction.
    real(wp), intent(inout), optional :: diagonal(:, :, :)
 
    integer :: ii, jj
 
-   ii = 3 * (iat - 1)
-   jj = 3 * (jat - 1)
-   hessian(ii + 1:ii + 3, jj + 1:jj + 3) = &
-      & hessian(ii + 1:ii + 3, jj + 1:jj + 3) - box
-   hessian(jj + 1:jj + 3, ii + 1:ii + 3) = &
-      & hessian(jj + 1:jj + 3, ii + 1:ii + 3) - box
+   ii = 3 * (iat - 1) + 1
+   jj = 3 * (jat - 1) + 1
    if (present(diagonal)) then
       diagonal(:, :, iat) = diagonal(:, :, iat) + box
       diagonal(:, :, jat) = diagonal(:, :, jat) + box
    else
-      hessian(ii + 1:ii + 3, ii + 1:ii + 3) = &
-         & hessian(ii + 1:ii + 3, ii + 1:ii + 3) + box
-      hessian(jj + 1:jj + 3, jj + 1:jj + 3) = &
-         & hessian(jj + 1:jj + 3, jj + 1:jj + 3) + box
+      hessian(ii:ii + 2, ii:ii + 2) = hessian(ii:ii + 2, ii:ii + 2) + box
+      hessian(jj:jj + 2, jj:jj + 2) = hessian(jj:jj + 2, jj:jj + 2) + box
    end if
+   hessian(ii:ii + 2, jj:jj + 2) = hessian(ii:ii + 2, jj:jj + 2) - box
+   hessian(jj:jj + 2, ii:ii + 2) = hessian(jj:jj + 2, ii:ii + 2) - box
 
 end subroutine add_pair_block
+
+
+!> Accumulate the strain curvature of a radial kernel. With x -> (1 + eps) x every
+!> pair contributes h v_a v_b v_c v_d + g (delta_ac v_b v_d + delta_bc v_a v_d), where
+!> g = dr/r and h = (drr - g)/r^2. Sum the symmetric parts over all pairs first.
+pure subroutine add_radial_strain(vec, dr, drr, virial, quartic)
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: vec(3)
+
+   !> First radial derivative
+   real(wp), intent(in) :: dr
+
+   !> Second radial derivative
+   real(wp), intent(in) :: drr
+
+   !> Sum of g v_a v_b, compressed to the pairs 11, 22, 33, 12, 13, 23
+   real(wp), intent(inout) :: virial(6)
+
+   !> Sum of h v_a v_b v_c v_d, compressed to the same pairs
+   real(wp), intent(inout) :: quartic(6, 6)
+
+   integer :: ij
+   real(wp) :: r2, g, h, vv(6)
+
+   r2 = dot_product(vec, vec)
+   g = dr / sqrt(r2)
+   h = (drr - g) / r2
+   vv(:) = [vec(1)**2, vec(2)**2, vec(3)**2, vec(1)*vec(2), vec(1)*vec(3), vec(2)*vec(3)]
+   virial(:) = virial + g * vv
+   do ij = 1, 6
+      quartic(:, ij) = quartic(:, ij) + (h * vv(ij)) * vv
+   end do
+
+end subroutine add_radial_strain
+
+
+!> Expand the accumulated radial terms to the full second strain derivative
+pure subroutine expand_strain(virial, quartic, elst)
+
+   !> Sum of g v_a v_b from add_radial_strain
+   real(wp), intent(in) :: virial(6)
+
+   !> Sum of h v_a v_b v_c v_d from add_radial_strain
+   real(wp), intent(in) :: quartic(6, 6)
+
+   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
+   real(wp), intent(inout) :: elst(:, :, :, :)
+
+   integer, parameter :: map(3, 3) = reshape([1, 4, 5, 4, 2, 6, 5, 6, 3], [3, 3])
+   integer :: ia, ib, ic, id
+
+   do id = 1, 3
+      do ic = 1, 3
+         do ib = 1, 3
+            do ia = 1, 3
+               elst(ia, ib, ic, id) = elst(ia, ib, ic, id) &
+                  & + quartic(map(ia, ib), map(ic, id))
+            end do
+         end do
+         elst(ic, :, ic, id) = elst(ic, :, ic, id) + virial(map(:, id))
+         elst(:, ic, ic, id) = elst(:, ic, ic, id) + virial(map(:, id))
+      end do
+   end do
+
+end subroutine expand_strain
 
 
 end module multicharge_hessian

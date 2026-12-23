@@ -20,19 +20,21 @@
 !> Provides a reexport of the solvers implementations
 
 !> Proxy module to reexport the solver implementations
-
 module multicharge_solver
    use mctc_env, only : error_type, fatal_error
-   use multicharge_solver_type, only : mchrg_solver_type, mchrg_solver_input
+   use multicharge_solver_cg, only : cg_solver, new_cg_solver, cg_input
    use multicharge_solver_direct, only : direct_solver, new_direct_solver, &
       & direct_input
-   use multicharge_solver_cg, only : cg_solver, new_cg_solver, cg_input
+   use multicharge_solver_trialprod, only : csr_trialprod, dense_trialprod, &
+      & trialprod
+   use multicharge_solver_type, only : mchrg_solver_type, mchrg_solver_input
    implicit none
    private
 
    public :: mchrg_solver_type, mchrg_solver_input
    public :: direct_solver, new_direct_solver, direct_input
    public :: cg_solver, new_cg_solver, cg_input
+   public :: trialprod, dense_trialprod, csr_trialprod
    public :: new_mchrg_solver
 
 
@@ -56,7 +58,8 @@ subroutine new_mchrg_solver(solver, input, error)
       block
          class(cg_solver), allocatable :: tmp
          allocate(tmp)
-         call new_cg_solver(tmp, input)
+         call new_cg_solver(tmp, input, error)
+         if (allocated(error)) return
          call move_alloc(tmp, solver)
       end block
    type is (direct_input)
@@ -72,5 +75,6 @@ subroutine new_mchrg_solver(solver, input, error)
    end select
 
 end subroutine new_mchrg_solver
+
 
 end module multicharge_solver

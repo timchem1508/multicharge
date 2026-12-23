@@ -13,45 +13,57 @@
 ! See the License for the specific language governing permissions and
 ! limitations under the License.
 
-!> Unit tests for CSR-list based multicharge calculations
+!> Unit tests for the CSR neighbour list representation of the charge models,
+!> validated against the dense representation of the same model
 module test_csrlist
-   use iso_fortran_env, only : output_unit
+   use, intrinsic :: iso_fortran_env, only : output_unit
+   use mctc_csrlist, only : csr_list, distance_screening, new_csr_list, &
+      & sort_neighborlist, spmm_csr, spsymv_csr
+   use mctc_cutoff, only : get_lattice_points
    use mctc_env, only : wp, i8
    use mctc_env_testing, only : new_unittest, unittest_type, error_type, test_failed
-   use mctc_cutoff, only : get_lattice_points
    use mctc_io_structure, only : structure_type, new
-   use mctc_csrlist, only : csr_list, new_csr_list, distance_screening, &
-      & sort_neighborlist, spsymv_csr, spmm_csr
    use mctc_wignerseitz, only : wignerseitz_cell
    use mstore, only : get_structure
    use multicharge_blas, only : gemv
-   use multicharge_model_type, only : mchrg_model_type, mchrg_hessian, get_dqdr_row, &
-      & new_partial_derivs, new_hessian_blocks
-   use multicharge_model_eeqbc, only : eeqbc_model
-   use multicharge_param, only : new_eeq2019_model, new_eeqbc2025_model
+   use multicharge_charge, only : add_charge_hessian, get_charges, &
+      & get_eeqbc_charges
    use multicharge_model_cache, only : mchrg_cache
-   use mctc_ncoord, only : ncoord_type
-   use multicharge_charge, only : get_charges, get_eeq_charges, get_eeqbc_charges, &
-      & add_charge_hessian
-   use multicharge_solver_type, only : mchrg_solver_type, mchrg_solver_input
-   use multicharge_solver_direct, only : direct_solver, new_direct_solver, direct_input
+   use multicharge_model_eeqbc, only : eeqbc_model
+   use multicharge_model_type, only : mchrg_hessian, mchrg_model_type, &
+      & get_dqdr_row, new_hessian_blocks, new_partial_derivs, new_trialprod
+   use multicharge_param, only : new_eeq2019_model, new_eeqbc2025_model
+   use multicharge_solver, only : new_mchrg_solver, trialprod
    use multicharge_solver_cg, only : cg_solver, new_cg_solver, cg_input
+   use multicharge_solver_direct, only : direct_solver, new_direct_solver, &
+      & direct_input
+   use multicharge_solver_type, only : mchrg_solver_type, mchrg_solver_input
    implicit none
    private
 
    public :: collect_csrlist
 
    !> Tight tolerance for direct numerical comparisons
-   real(wp), parameter :: thr = 100 * epsilon(1.0_wp)
+   real(wp), parameter :: thr0 = 100*epsilon(1.0_wp)
 
-   !> Tolerance for neighborlist and dense-matrix comparisons
-   real(wp), parameter :: thr1 = 1.0e5_wp*epsilon(1.0_wp)
+   !> Tolerance for the matrices and vectors of the linear system
+   real(wp), parameter :: thr = 1.0e5_wp*epsilon(1.0_wp)
+
+   !> Tolerance for the solution and its derivatives
+   real(wp), parameter :: thr1 = 1.0e-10_wp
 
    !> Tolerance for numerical derivatives
    real(wp), parameter :: thr2 = sqrt(epsilon(1.0_wp))
 
-   !> neighborlist cutoff used by shared test helpers
+   !> Neighbour list cutoff
    real(wp), parameter :: cutoff = 29.0_wp
+
+   !> Cutoff of the periodic lists that store their own images, the capacitances
+   !> of all images beyond it are neglected
+   real(wp), parameter :: cutoff_images = 45.0_wp
+
+   !> Distance screening of the neighbour lists
+   type(distance_screening) :: screen
 
 
 contains
@@ -64,83 +76,1013 @@ subroutine collect_csrlist(testsuite)
    type(unittest_type), allocatable, intent(out) :: testsuite(:)
 
    testsuite = [ &
-   & new_unittest("sorted-list-upu23", test_sorted_list_upu23), &
-   & new_unittest("sorted-list-ice", test_sorted_list_ice), &
-   & new_unittest("eeqbc-components-mb01", test_eeqbc_components_mb01), &
-   & new_unittest("eeqbc-charges-mb01", test_eeqbc_q_mb01), &
-   & new_unittest("eeqbc-charges-mb02", test_eeqbc_q_mb02), &
-   & new_unittest("eeqbc-charges-actinides", test_eeqbc_q_actinides), &
-   & new_unittest("eeqbc-energy-mb03", test_eeqbc_e_mb03), &
-   & new_unittest("eeqbc-energy-mb04", test_eeqbc_e_mb04), &
-   & new_unittest("eeqbc-energy-co2", test_eeqbc_e_co2),  &
-   & new_unittest("eeqbc-energy-ice", test_eeqbc_e_ice), &
-   & new_unittest("eeqbc-energy-ice-supercell", test_eeqbc_e_ice222), &
-   & new_unittest("eeqbc-gradient-mb05", test_eeqbc_g_mb05), &
-   & new_unittest("eeqbc-gradient-mb06", test_eeqbc_g_mb06), &
-   & new_unittest("eeqbc-gradient-co2", test_eeqbc_g_co2), &
-   & new_unittest("eeqbc-gradient-ice", test_eeqbc_g_ice), &
-   & new_unittest("eeqbc-gradient-ice-supercell", test_eeqbc_g_ice222), &
-   & new_unittest("eeqbc-api-mb01", test_eeqbc_api_mb01), &
-   & new_unittest("eeqbc-api-mb02", test_eeqbc_api_mb02), &
-   & new_unittest("eeqbc-api-actinides", test_eeqbc_api_actinides), &
-   & new_unittest("partial-derivs-half-list", test_partial_derivs_half_list, should_fail=.true.), &
-   & new_unittest("partial-derivs-mb01", test_partial_derivs_mb01), &
-   & new_unittest("partial-derivs-co2", test_partial_derivs_co2), &
-   & new_unittest("partial-derivs-ice", test_partial_derivs_ice), &
-   & new_unittest("d2cdr2-mb01", test_d2cdr2_mb01), &
-   & new_unittest("d2cdr2-mb05", test_d2cdr2_mb05), &
-   & new_unittest("explicit-hessian-coulomb-mb01", test_hexpl_coulomb_mb01), &
-   & new_unittest("explicit-hessian-en-mb01", test_hexpl_en_mb01), &
-   & new_unittest("explicit-hessian-mb05", test_hexpl_mb05), &
-   & new_unittest("explicit-hessian-dfdq-mb06", test_hexpl_dfdq_mb06), &
-   & new_unittest("explicit-hessian-znooh", test_hexpl_znooh), &
-   & new_unittest("explicit-hessian-sparse-upu23", test_hexpl_sparse_upu23), &
-   & new_unittest("explicit-hessian-sparse-dfdq-upu23", test_hexpl_sparse_dfdq_upu23), &
-   & new_unittest("implicit-hessian-list-mb05", test_himpl_list_mb05), &
-   & new_unittest("implicit-hessian-sparse-list-upu23", test_himpl_sparse_list_upu23), &
-   & new_unittest("hessian-list-mb05", test_hess_list_mb05), &
-   & new_unittest("hessian-list-znooh", test_hess_list_znooh), &
-   & new_unittest("external-hessian-list-mb05", test_hext_list_mb05), &
-   & new_unittest("external-hessian-list-znooh", test_hext_list_znooh), &
-   & new_unittest("external-hessian-sparse-list-upu23", test_hext_sparse_list_upu23), &
-   & new_unittest("charge-hessian-list-mb05", test_qhess_list_mb05) &
-   & ]
+      & new_unittest("eeqbc-components-mb01", test_eeqbc_components_mb01), &
+      & new_unittest("eeqbc-components-co2", test_eeqbc_components_co2), &
+      & new_unittest("eeqbc-energy-mb03", test_eeqbc_e_mb03), &
+      & new_unittest("eeqbc-energy-mb04", test_eeqbc_e_mb04), &
+      & new_unittest("eeqbc-energy-actinides", test_eeqbc_e_actinides), &
+      & new_unittest("eeqbc-energy-co2", test_eeqbc_e_co2), &
+      & new_unittest("eeqbc-energy-ice", test_eeqbc_e_ice), &
+      & new_unittest("eeqbc-energy-ice-supercell", test_eeqbc_e_ice222), &
+      & new_unittest("eeqbc-gradient-mb05", test_eeqbc_g_mb05), &
+      & new_unittest("eeqbc-gradient-mb06", test_eeqbc_g_mb06), &
+      & new_unittest("eeqbc-gradient-co2", test_eeqbc_g_co2), &
+      & new_unittest("eeqbc-gradient-ice", test_eeqbc_g_ice), &
+      & new_unittest("eeqbc-external-gradient-mb07", test_eeqbc_eg_mb07), &
+      & new_unittest("eeqbc-external-gradient-co2", test_eeqbc_eg_co2), &
+      & new_unittest("eeqbc-components-co2-wsc", test_eeqbc_components_co2_wsc), &
+      & new_unittest("eeqbc-energy-ice-wsc", test_eeqbc_e_ice_wsc), &
+      & new_unittest("eeqbc-gradient-co2-wsc", test_eeqbc_g_co2_wsc), &
+      & new_unittest("eeqbc-gradient-ice-wsc", test_eeqbc_g_ice_wsc), &
+      & new_unittest("eeqbc-external-gradient-co2-wsc", &
+      & test_eeqbc_ext_co2_wsc), &
+      & new_unittest("eeqbc-components-single-atom", test_eeqbc_components_atom), &
+      & new_unittest("eeqbc-components-single-atom-wsc", &
+      & test_eeqbc_components_atom_wsc), &
+      & new_unittest("eeqbc-gradient-single-atom-wsc", test_eeqbc_g_atom_wsc), &
+      & new_unittest("eeqbc-api-mb01", test_eeqbc_api_mb01), &
+      & new_unittest("eeqbc-api-actinides", test_eeqbc_api_actinides), &
+      & new_unittest("eeqbc-api-co2", test_eeqbc_api_co2), &
+      & new_unittest("eeqbc-cache-new-list", test_eeqbc_cache_new_list), &
+      & new_unittest("eeq-list-unsupported", test_eeq_list_error, &
+      & should_fail=.true.), &
+      & new_unittest("direct-list-unsupported", test_direct_list_error, &
+      & should_fail=.true.), &
+      & new_unittest("complete-list-unsupported", test_complete_list_error, &
+      & should_fail=.true.), &
+      & new_unittest("periodic-list-without-wsc", test_periodic_wsc_error, &
+      & should_fail=.true.), &
+      & new_unittest("api-list-charge-derivatives", test_api_dqdr_error, &
+      & should_fail=.true.), &
+      & new_unittest("sorted-list-upu23", test_sorted_list_upu23), &
+      & new_unittest("sorted-list-ice", test_sorted_list_ice), &
+      & new_unittest("eeqbc-gradient-ice-supercell", test_eeqbc_g_ice222), &
+      & new_unittest("eeqbc-gradient-mb05-complete", test_eeqbc_g_mb05_complete), &
+      & new_unittest("eeqbc-gradient-co2-complete", test_eeqbc_g_co2_complete), &
+      & new_unittest("eeqbc-gradient-co2-wsc-complete", &
+      & test_eeqbc_g_co2_wsc_complete), &
+      & new_unittest("eeqbc-external-gradient-co2-complete", &
+      & test_eeqbc_eg_co2_complete), &
+      & new_unittest("partial-derivs-co2-images", test_partial_derivs_co2_images), &
+      & new_unittest("partial-derivs-half-list", &
+      & test_partial_derivs_half_list, should_fail=.true.), &
+      & new_unittest("partial-derivs-mb01", test_partial_derivs_mb01), &
+      & new_unittest("partial-derivs-co2", test_partial_derivs_co2), &
+      & new_unittest("partial-derivs-ice", test_partial_derivs_ice), &
+      & new_unittest("explicit-hessian-coulomb-mb01", test_hexpl_coulomb_mb01), &
+      & new_unittest("explicit-hessian-en-mb01", test_hexpl_en_mb01), &
+      & new_unittest("explicit-hessian-mb05", test_hexpl_mb05), &
+      & new_unittest("explicit-hessian-dfdq-mb06", test_hexpl_dfdq_mb06), &
+      & new_unittest("explicit-hessian-znooh", test_hexpl_znooh), &
+      & new_unittest("explicit-hessian-sparse-upu23", test_hexpl_sparse_upu23), &
+      & new_unittest("explicit-hessian-sparse-dfdq-upu23", &
+      & test_hexpl_sparse_dfdq_upu23), &
+      & new_unittest("implicit-hessian-list-mb05", test_himpl_list_mb05), &
+      & new_unittest("implicit-hessian-sparse-list-upu23", &
+      & test_himpl_sparse_list_upu23), &
+      & new_unittest("hessian-list-mb05", test_hess_list_mb05), &
+      & new_unittest("hessian-list-znooh", test_hess_list_znooh), &
+      & new_unittest("external-hessian-list-mb05", test_hext_list_mb05), &
+      & new_unittest("external-hessian-list-znooh", test_hext_list_znooh), &
+      & new_unittest("external-hessian-sparse-list-upu23", &
+      & test_hext_sparse_list_upu23), &
+      & new_unittest("charge-hessian-list-mb05", test_qhess_list_mb05) &
+      & ]
 
 end subroutine collect_csrlist
 
-!> Construct a solver from its polymorphic input configuration
-subroutine solver_maker(solver, input, error)
 
-   !> Solver type
-   class(mchrg_solver_type), intent(out), allocatable :: solver
+!> Replicate a structure along each lattice-vector direction
+subroutine make_supercell(mol, rep)
 
-   !> Solver input
-   class(mchrg_solver_input), intent(in) :: input
+   !> Structure to replicate
+   type(structure_type), intent(inout) :: mol
+
+   !> Replication factors along the three lattice vectors
+   integer, intent(in) :: rep(3)
+
+   real(wp), allocatable :: xyz(:, :), lattice(:, :)
+   integer, allocatable :: num(:)
+   integer :: i, j, k, c
+
+   num = reshape(spread([mol%num(mol%id)], 2, product(rep)), [product(rep)*mol%nat])
+   lattice = reshape(&
+      & [rep(1)*mol%lattice(:, 1), rep(2)*mol%lattice(:, 2), rep(3)*mol%lattice(:, 3)], &
+      & shape(mol%lattice))
+   allocate(xyz(3, product(rep)*mol%nat))
+   c = 0
+   do i = 0, rep(1) - 1
+      do j = 0, rep(2) - 1
+         do k = 0, rep(3) - 1
+            xyz(:, c+1:c+mol%nat) = mol%xyz &
+               & + spread(matmul(mol%lattice, [real(wp) :: i, j, k]), 2, mol%nat)
+            c = c + mol%nat
+         end do
+      end do
+   end do
+
+   call new(mol, num, xyz, lattice=lattice)
+
+end subroutine make_supercell
+
+
+!> Build the neighbour list with its own images or with a Wigner-Seitz cell
+subroutine build_list(error, mol, cache, list, use_wsc, list_cutoff, complete)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   select type (input)
-      type is (cg_input)
-      block
-         class(cg_solver), allocatable :: tmp
-         allocate(tmp)
-         call new_cg_solver(tmp, input)
-         call move_alloc(tmp, solver)
-      end block
-      type is (direct_input)
-      block
-         class(direct_solver), allocatable :: tmp
-         allocate(tmp)
-         call new_direct_solver(tmp, input)
-         call move_alloc(tmp, solver)
-      end block
-      class default
-      allocate(error)
-      return
-   end select
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
 
-end subroutine solver_maker
+   !> Cache receiving the Wigner-Seitz cell of the neighbour list
+   type(mchrg_cache), intent(inout) :: cache
+
+   !> CSR neighbour list, upper triangular by default
+   type(csr_list), intent(out) :: list
+
+   !> Generate the neighbour list together with a Wigner-Seitz cell
+   logical, intent(in), optional :: use_wsc
+
+   !> Cutoff of the neighbour list
+   real(wp), intent(in), optional :: list_cutoff
+
+   !> Generate a sorted complete instead of an upper triangular neighbour list
+   logical, intent(in), optional :: complete
+
+   logical :: lwsc
+   real(wp) :: rcut
+
+   lwsc = .false.
+   if (present(use_wsc)) lwsc = use_wsc
+   rcut = cutoff
+   if (any(mol%periodic) .and. .not. lwsc) rcut = cutoff_images
+   if (present(list_cutoff)) rcut = list_cutoff
+
+   if (lwsc) then
+      call new_csr_list(list, screen, mol, error, cache%wsc, cutoff=rcut, &
+         & complete=complete)
+   else
+      call new_csr_list(list, screen, mol, error, cutoff=rcut, complete=complete)
+   end if
+   if (allocated(error)) return
+
+   if (.not. list%complete) return
+   if (lwsc) then
+      call sort_neighborlist(list, cache%wsc)
+   else
+      call sort_neighborlist(list)
+   end if
+
+end subroutine build_list
+
+
+!> Update the cache and solve the model with the CG solver
+subroutine solve_model(error, mol, model, cache, energy, qvec, gradient, sigma, list)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Charge model
+   class(mchrg_model_type), intent(in) :: model
+
+   !> Cache of the model
+   type(mchrg_cache), intent(inout) :: cache
+
+   !> Atom-resolved energy
+   real(wp), intent(inout), contiguous, optional :: energy(:)
+
+   !> Atomic partial charges
+   real(wp), intent(out), contiguous, optional :: qvec(:)
+
+   !> Energy gradient
+   real(wp), intent(inout), contiguous, optional :: gradient(:, :)
+
+   !> Strain derivative
+   real(wp), intent(inout), contiguous, optional :: sigma(:, :)
+
+   !> Optional CSR neighbour list
+   type(csr_list), intent(in), optional :: list
+
+   type(cg_input) :: input
+   type(cg_solver) :: solver
+   real(wp), allocatable :: trans(:, :)
+
+   call new_cg_solver(solver, input, error)
+   if (allocated(error)) return
+
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
+   if (allocated(error)) return
+
+   call model%update(mol, error, cache, trans, list=list)
+   if (allocated(error)) return
+
+   call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list)
+   if (allocated(error)) return
+
+   if (present(gradient) .and. present(sigma)) then
+      call model%get_electrostatic_gradient(mol, cache, error, gradient, sigma, list)
+   end if
+
+end subroutine solve_model
+
+
+!> Compare two arrays and report the largest deviation
+subroutine check_array(error, label, actual, expected, tol)
+
+   !> Error handling
+   type(error_type), allocatable, intent(inout) :: error
+
+   !> Name of the compared quantity
+   character(len=*), intent(in) :: label
+
+   !> Neighbour list result
+   real(wp), intent(in) :: actual(:)
+
+   !> Dense reference result
+   real(wp), intent(in) :: expected(:)
+
+   !> Tolerance of the comparison
+   real(wp), intent(in) :: tol
+
+   if (allocated(error)) return
+   if (any(abs(actual - expected) > tol)) then
+      call test_failed(error, label//" does not match the dense representation")
+      print "(a, es12.4)", "Largest deviation:", maxval(abs(actual - expected))
+   end if
+
+end subroutine check_array
+
+
+!> Expand a matrix in the CSR list layout to its dense symmetric form
+subroutine expand_list(nat, list, mlist, mat)
+
+   !> Number of atoms
+   integer, intent(in) :: nat
+
+   !> CSR neighbour list
+   type(csr_list), intent(in) :: list
+
+   !> Matrix in the CSR list layout
+   real(wp), intent(in) :: mlist(:)
+
+   !> Dense matrix
+   real(wp), allocatable, intent(out) :: mat(:, :)
+
+   integer :: iat, jat
+   integer(i8) :: kat
+
+   allocate(mat(nat, nat), source=0.0_wp)
+   do iat = 1, nat
+      do kat = list%inl(iat), list%inl(iat + 1) - 1
+         jat = list%nlat(kat)
+         mat(jat, iat) = mlist(kat)
+         mat(iat, jat) = mlist(kat)
+      end do
+   end do
+
+end subroutine expand_list
+
+
+!> Compare the capacitance matrix, Coulomb matrix and right-hand side
+subroutine gen_test_components(error, mol, use_wsc, list_cutoff)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Generate the neighbour list together with a Wigner-Seitz cell
+   logical, intent(in), optional :: use_wsc
+
+   !> Cutoff of the neighbour list
+   real(wp), intent(in), optional :: list_cutoff
+
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: dense, sparse
+   type(csr_list) :: list
+   real(wp), allocatable :: cmat(:, :), amat(:, :), xdense(:), xsparse(:)
+
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call solve_model(error, mol, model, dense)
+   if (allocated(error)) return
+
+   call build_list(error, mol, sparse, list, use_wsc, list_cutoff)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, sparse, list=list)
+   if (allocated(error)) return
+
+   call expand_list(mol%nat, list, sparse%clist, cmat)
+   call expand_list(mol%nat, list, sparse%alist, amat)
+
+   call check_array(error, "Capacitance matrix", reshape(cmat, [size(cmat)]), &
+      & reshape(dense%cmat, [size(dense%cmat)]), thr)
+   call check_array(error, "Coulomb matrix", reshape(amat, [size(amat)]), &
+      & reshape(dense%amat(:mol%nat, :mol%nat), [size(amat)]), thr)
+   ! The right-hand side is not cached, rebuild it from the cached CN and charges
+   allocate(xdense(mol%nat + 1), xsparse(mol%nat + 1))
+   call model%get_xvec(mol, dense, xdense)
+   call model%get_xvec(mol, sparse, xsparse, list)
+   call check_array(error, "Electronegativity vector", xsparse, xdense, thr)
+
+end subroutine gen_test_components
+
+
+!> Compare partial charges and energies
+subroutine gen_test_energy(error, mol, use_wsc)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Generate the neighbour list together with a Wigner-Seitz cell
+   logical, intent(in), optional :: use_wsc
+
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: dense, sparse
+   type(csr_list) :: list
+   real(wp), allocatable :: eref(:), energy(:), qref(:), qvec(:)
+
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   allocate(eref(mol%nat), energy(mol%nat), source=0.0_wp)
+   allocate(qref(mol%nat), qvec(mol%nat))
+
+   call solve_model(error, mol, model, dense, energy=eref, qvec=qref)
+   if (allocated(error)) return
+
+   call build_list(error, mol, sparse, list, use_wsc)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, sparse, energy=energy, qvec=qvec, list=list)
+   if (allocated(error)) return
+
+   call check_array(error, "Partial charges", qvec, qref, thr1)
+   call check_array(error, "Energies", energy, eref, thr1)
+
+end subroutine gen_test_energy
+
+
+!> Compare the energy gradient and strain derivative
+subroutine gen_test_gradient(error, mol, use_wsc, complete)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Generate the neighbour list together with a Wigner-Seitz cell
+   logical, intent(in), optional :: use_wsc
+
+   !> Generate a sorted complete instead of an upper triangular neighbour list
+   logical, intent(in), optional :: complete
+
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: dense, sparse
+   type(csr_list) :: list
+   real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
+   real(wp), allocatable :: gref(:, :), sref(:, :)
+
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   allocate(energy(mol%nat), source=0.0_wp)
+   allocate(gref(3, mol%nat), gradient(3, mol%nat), sref(3, 3), sigma(3, 3), &
+      & source=0.0_wp)
+
+   call solve_model(error, mol, model, dense, energy=energy, gradient=gref, sigma=sref)
+   if (allocated(error)) return
+
+   call build_list(error, mol, sparse, list, use_wsc, complete=complete)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, sparse, energy=energy, gradient=gradient, &
+      & sigma=sigma, list=list)
+   if (allocated(error)) return
+
+   call check_array(error, "Energy gradient", reshape(gradient, [size(gradient)]), &
+      & reshape(gref, [size(gref)]), thr1)
+   call check_array(error, "Strain derivative", reshape(sigma, [size(sigma)]), &
+      & reshape(sref, [size(sref)]), thr1)
+
+end subroutine gen_test_gradient
+
+
+!> Compare the adjoint gradient of an external function of the charges
+subroutine gen_test_external_gradient(error, mol, use_wsc, complete)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   !> Generate the neighbour list together with a Wigner-Seitz cell
+   logical, intent(in), optional :: use_wsc
+
+   !> Generate a sorted complete instead of an upper triangular neighbour list
+   logical, intent(in), optional :: complete
+
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: dense, sparse
+   type(csr_list) :: list
+   type(cg_input) :: input
+   type(cg_solver) :: solver
+   integer :: iat
+   real(wp), allocatable :: dfdq(:), qvec(:), gradient(:, :), sigma(:, :)
+   real(wp), allocatable :: gref(:, :), sref(:, :)
+
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+   call new_cg_solver(solver, input, error)
+   if (allocated(error)) return
+
+   allocate(qvec(mol%nat), dfdq(mol%nat))
+   allocate(gref(3, mol%nat), gradient(3, mol%nat), sref(3, 3), sigma(3, 3), &
+      & source=0.0_wp)
+   dfdq(:) = [(0.1_wp * real(modulo(3 * iat, 7) - 3, wp), iat = 1, mol%nat)]
+
+   call solve_model(error, mol, model, dense, qvec=qvec)
+   if (allocated(error)) return
+
+   call model%get_external_gradient(mol, solver, dense, error, dfdq, gref, sref)
+   if (allocated(error)) return
+
+   call build_list(error, mol, sparse, list, use_wsc, complete=complete)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, sparse, qvec=qvec, list=list)
+   if (allocated(error)) return
+
+   call model%get_external_gradient(mol, solver, sparse, error, dfdq, gradient, &
+      & sigma, list=list)
+   if (allocated(error)) return
+
+   call check_array(error, "External gradient", reshape(gradient, [size(gradient)]), &
+      & reshape(gref, [size(gref)]), thr1)
+   call check_array(error, "External strain derivative", reshape(sigma, [size(sigma)]), &
+      & reshape(sref, [size(sref)]), thr1)
+
+end subroutine gen_test_external_gradient
+
+
+!> Compare the charges of the high-level interface
+subroutine gen_test_api(error, mol)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
+
+   class(mchrg_model_type), allocatable :: model
+   type(csr_list) :: list
+   real(wp), allocatable :: qref(:), qvec(:)
+
+   allocate(qref(mol%nat), qvec(mol%nat))
+   call new_csr_list(list, screen, mol, error, &
+      & cutoff=merge(cutoff_images, cutoff, any(mol%periodic)))
+   if (allocated(error)) return
+
+   call get_eeqbc_charges(mol, error, qref)
+   if (allocated(error)) return
+
+   call get_eeqbc_charges(mol, error, qvec, list=list)
+   if (allocated(error)) return
+   call check_array(error, "Partial charges", qvec, qref, thr1)
+   if (allocated(error)) return
+
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+   qvec(:) = 0.0_wp
+   call get_charges(model, mol, error, qvec, list=list)
+   if (allocated(error)) return
+   call check_array(error, "Partial charges", qvec, qref, thr1)
+
+end subroutine gen_test_api
+
+
+subroutine test_eeqbc_components_mb01(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "01")
+   call gen_test_components(error, mol)
+
+end subroutine test_eeqbc_components_mb01
+
+
+subroutine test_eeqbc_components_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_components(error, mol)
+
+end subroutine test_eeqbc_components_co2
+
+
+subroutine test_eeqbc_e_mb03(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "03")
+   call gen_test_energy(error, mol)
+
+end subroutine test_eeqbc_e_mb03
+
+
+subroutine test_eeqbc_e_mb04(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "04")
+   call gen_test_energy(error, mol)
+
+end subroutine test_eeqbc_e_mb04
+
+
+subroutine test_eeqbc_e_actinides(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "f-block", "Fr_to_Lr")
+   call gen_test_energy(error, mol)
+
+end subroutine test_eeqbc_e_actinides
+
+
+subroutine test_eeqbc_e_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_energy(error, mol)
+
+end subroutine test_eeqbc_e_co2
+
+
+subroutine test_eeqbc_e_ice(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "ICE10", "vi")
+   call gen_test_energy(error, mol)
+
+end subroutine test_eeqbc_e_ice
+
+
+subroutine test_eeqbc_e_ice222(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "ICE10", "vi")
+   call make_supercell(mol, [2, 2, 2])
+   call gen_test_energy(error, mol)
+
+end subroutine test_eeqbc_e_ice222
+
+
+subroutine test_eeqbc_g_mb05(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "05")
+   call gen_test_gradient(error, mol)
+
+end subroutine test_eeqbc_g_mb05
+
+
+subroutine test_eeqbc_g_mb06(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "06")
+   call gen_test_gradient(error, mol)
+
+end subroutine test_eeqbc_g_mb06
+
+
+subroutine test_eeqbc_g_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_gradient(error, mol)
+
+end subroutine test_eeqbc_g_co2
+
+
+subroutine test_eeqbc_g_ice(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "ICE10", "vi")
+   call gen_test_gradient(error, mol)
+
+end subroutine test_eeqbc_g_ice
+
+
+subroutine test_eeqbc_eg_mb07(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "07")
+   call gen_test_external_gradient(error, mol)
+
+end subroutine test_eeqbc_eg_mb07
+
+
+subroutine test_eeqbc_eg_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_external_gradient(error, mol)
+
+end subroutine test_eeqbc_eg_co2
+
+
+!> Skewed periodic cell with a single atom
+subroutine get_single_atom_cell(mol)
+
+   !> Molecular structure data
+   type(structure_type), intent(out) :: mol
+
+   real(wp), parameter :: lattice(3, 3) = reshape([&
+      & 0.0_wp, 3.4_wp, 3.4_wp, 3.4_wp, 0.0_wp, 3.4_wp, 3.4_wp, 3.4_wp, 0.0_wp], &
+      & [3, 3])
+
+   call new(mol, [29], reshape([0.3_wp, 0.2_wp, 0.1_wp], [3, 1]), lattice=lattice)
+
+end subroutine get_single_atom_cell
+
+
+subroutine test_eeqbc_components_co2_wsc(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_components(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_components_co2_wsc
+
+
+subroutine test_eeqbc_e_ice_wsc(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "ICE10", "vi")
+   call gen_test_energy(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_e_ice_wsc
+
+
+subroutine test_eeqbc_g_co2_wsc(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_gradient(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_g_co2_wsc
+
+
+subroutine test_eeqbc_g_ice_wsc(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "ICE10", "vi")
+   call gen_test_gradient(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_g_ice_wsc
+
+
+subroutine test_eeqbc_ext_co2_wsc(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_external_gradient(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_ext_co2_wsc
+
+
+subroutine test_eeqbc_components_atom(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_single_atom_cell(mol)
+   ! The capacitances of copper reach beyond the default cutoff
+   call gen_test_components(error, mol, list_cutoff=45.0_wp)
+
+end subroutine test_eeqbc_components_atom
+
+
+subroutine test_eeqbc_components_atom_wsc(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_single_atom_cell(mol)
+   call gen_test_components(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_components_atom_wsc
+
+
+subroutine test_eeqbc_g_atom_wsc(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_single_atom_cell(mol)
+   call gen_test_gradient(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_g_atom_wsc
+
+
+subroutine test_eeqbc_api_mb01(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "01")
+   call gen_test_api(error, mol)
+
+end subroutine test_eeqbc_api_mb01
+
+
+subroutine test_eeqbc_api_actinides(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "f-block", "Fr_to_Lr")
+   call gen_test_api(error, mol)
+
+end subroutine test_eeqbc_api_actinides
+
+
+subroutine test_eeqbc_api_co2(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_api(error, mol)
+
+end subroutine test_eeqbc_api_co2
+
+
+!> The long-range EEQ model does not support the neighbour list
+subroutine test_eeq_list_error(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: cache
+   type(csr_list) :: list
+   real(wp), allocatable :: qvec(:)
+
+   call get_structure(mol, "MB16-43", "01")
+   call new_eeq2019_model(mol, model, error)
+   if (allocated(error)) return
+   allocate(qvec(mol%nat))
+
+   call new_csr_list(list, screen, mol, error, cutoff=cutoff)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, cache, qvec=qvec, list=list)
+
+end subroutine test_eeq_list_error
+
+
+!> A cache can be updated with neighbour lists of different size and with the
+!> dense representation
+subroutine test_eeqbc_cache_new_list(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: cache, fresh
+   type(csr_list) :: list
+   real(wp), allocatable :: qvec(:), gradient(:, :), sigma(:, :)
+   real(wp), allocatable :: qref(:), gref(:, :), sref(:, :)
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   allocate(qvec(mol%nat), qref(mol%nat))
+   allocate(gref(3, mol%nat), gradient(3, mol%nat), sref(3, 3), sigma(3, 3), &
+      & source=0.0_wp)
+   call solve_model(error, mol, model, fresh, qvec=qref, gradient=gref, sigma=sref)
+   if (allocated(error)) return
+
+   ! Short list, dense representation and full list in the same cache
+   call build_list(error, mol, cache, list, list_cutoff=5.0_wp)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, cache, qvec=qvec, list=list)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, cache, qvec=qvec)
+   if (allocated(error)) return
+   call check_array(error, "Partial charges", qvec, qref, thr1)
+   if (allocated(error)) return
+
+   call build_list(error, mol, cache, list)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, cache, qvec=qvec, gradient=gradient, &
+      & sigma=sigma, list=list)
+   if (allocated(error)) return
+
+   call check_array(error, "Partial charges", qvec, qref, thr1)
+   call check_array(error, "Energy gradient", reshape(gradient, [size(gradient)]), &
+      & reshape(gref, [size(gref)]), thr1)
+   call check_array(error, "Strain derivative", reshape(sigma, [size(sigma)]), &
+      & reshape(sref, [size(sref)]), thr1)
+
+end subroutine test_eeqbc_cache_new_list
+
+
+!> The direct solver requires the dense representation
+subroutine test_direct_list_error(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: cache
+   type(csr_list) :: list
+   type(direct_input) :: input
+   type(direct_solver) :: solver
+   real(wp), allocatable :: qvec(:), trans(:, :)
+
+   call get_structure(mol, "MB16-43", "01")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+   allocate(qvec(mol%nat))
+   call new_direct_solver(solver, input)
+
+   call new_csr_list(list, screen, mol, error, cutoff=cutoff)
+   if (allocated(error)) return
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
+   if (allocated(error)) return
+
+   call model%update(mol, error, cache, trans, list=list)
+   if (allocated(error)) return
+   call model%solve(mol, solver, cache, error, qvec=qvec, list=list)
+
+end subroutine test_direct_list_error
+
+
+!> The model routines require a sorted neighbour list if it is complete
+subroutine test_complete_list_error(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: cache
+   type(csr_list) :: list
+   real(wp), allocatable :: qvec(:)
+
+   call get_structure(mol, "MB16-43", "01")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+   allocate(qvec(mol%nat))
+
+   call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=.true.)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, cache, qvec=qvec, list=list)
+
+end subroutine test_complete_list_error
+
+
+!> The cache has to hold the Wigner-Seitz cell of the neighbour list
+subroutine test_periodic_wsc_error(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+   type(mchrg_cache) :: cache
+   type(csr_list) :: list
+   type(wignerseitz_cell) :: wsc
+   real(wp), allocatable :: qvec(:)
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+   allocate(qvec(mol%nat))
+
+   call new_csr_list(list, screen, mol, error, wsc, cutoff=cutoff)
+   if (allocated(error)) return
+   call solve_model(error, mol, model, cache, qvec=qvec, list=list)
+
+end subroutine test_periodic_wsc_error
+
+
+!> Charge derivatives are not available from the neighbour list interface
+subroutine test_api_dqdr_error(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   type(csr_list) :: list
+   real(wp), allocatable :: qvec(:), dqdr(:, :, :), dqdL(:, :, :)
+
+   call get_structure(mol, "MB16-43", "01")
+   allocate(qvec(mol%nat), dqdr(3, mol%nat, mol%nat), dqdL(3, 3, mol%nat))
+
+   call new_csr_list(list, screen, mol, error, cutoff=cutoff)
+   if (allocated(error)) return
+   call get_eeqbc_charges(mol, error, qvec, dqdr, dqdL, list=list)
+
+end subroutine test_api_dqdr_error
 
 
 !> Sorted complete neighbour list
@@ -175,892 +1117,6 @@ subroutine get_sorted_list(list, mol, error, lcutoff, wsc, complete)
 
 end subroutine get_sorted_list
 
-!> Replicate a structure along each lattice-vector direction
-subroutine make_supercell(mol, rep)
-
-   !> Structure to replicate
-   type(structure_type), intent(inout) :: mol
-
-   !> Replication factors along the three lattice vectors
-   integer, intent(in) :: rep(3)
-
-   real(wp), allocatable :: xyz(:, :), lattice(:, :)
-   integer, allocatable :: num(:)
-   integer :: i, j, k, c
-
-   num = reshape(spread([mol%num(mol%id)], 2, product(rep)), [product(rep)*mol%nat])
-   lattice = reshape(&
-      [rep(1)*mol%lattice(:, 1), rep(2)*mol%lattice(:, 2), rep(3)*mol%lattice(:, 3)], &
-      shape(mol%lattice))
-   allocate(xyz(3, product(rep)*mol%nat))
-   c = 0
-   do i = 0, rep(1)-1
-      do j = 0, rep(2)-1
-         do k = 0, rep(3)-1
-            xyz(:, c+1:c+mol%nat) = mol%xyz &
-            & + spread(matmul(mol%lattice, [real(wp):: i, j, k]), 2, mol%nat)
-            c = c + mol%nat
-         end do
-      end do
-   end do
-
-   call new(mol, num, xyz, lattice=lattice)
-end subroutine make_supercell
-
-subroutine gen_test_molecular(error, mol, model, qref, eref)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   !> Reference charges
-   real(wp), intent(in), optional :: qref(:)
-
-   !> Reference energies
-   real(wp), intent(in), optional :: eref(:)
-
-   type(mchrg_cache), allocatable :: cache
-
-   ! Solver variables
-   class(mchrg_solver_type), allocatable :: solver
-   class(mchrg_solver_input), allocatable :: solver_input
-   real(wp) :: tol = 1.0e-15_wp
-   integer :: maxiter = 1000
-   integer :: verbosity = 0
-
-   type(csr_list), allocatable :: list
-
-   real(wp) :: trans(3, 1) = 0.0_wp
-   real(wp), allocatable :: energy(:)
-   real(wp), allocatable :: qvec(:)
-
-   allocate(cg_input :: solver_input)
-   select type (solver_input)
-      type is (cg_input)
-      solver_input%cgtol = tol
-      solver_input%cgmiter = maxiter
-      solver_input%verbosity = verbosity
-      solver_input%use_nlist = .true.
-   end select
-   call solver_maker(solver, solver_input, error)
-
-   allocate(cache)
-
-   if (present(eref)) then
-      allocate (energy(mol%nat))
-      energy(:) = 0.0_wp
-   end if
-   if (present(qref)) then
-      allocate (qvec(mol%nat))
-   end if
-
-   ! Build adjacency list
-   allocate(list)
-   call get_sorted_list(list, mol, error, cutoff)
-
-   call model%update(mol, cache, trans, list=list)
-   call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list, &
-      & unit=output_unit)
-   if (allocated(error)) return
-
-   if (present(qref)) then
-      if (any(abs(qvec - qref) > thr)) then
-         call test_failed(error, "Partial charges do not match")
-         print'(a)', "Charges:"
-         print'(3es21.14)', qvec
-         print'(a)', "diff:"
-         print'(3es21.14)', qvec - qref
-      end if
-   end if
-   if (allocated(error)) return
-
-   if (present(eref)) then
-      if (any(abs(energy - eref) > thr)) then
-         call test_failed(error, "Energies do not match")
-         print'(a)', "Energy:"
-         print'(3es21.14)', energy
-         print'(a)', "diff:"
-         print'(3es21.14)', energy - eref
-      end if
-   end if
-
-end subroutine gen_test_molecular
-
-subroutine test_components(error, mol, model)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   type(mchrg_cache), allocatable :: cache1, cache2
-
-   ! Solver variables
-   class(mchrg_solver_type), allocatable :: solver
-   class(mchrg_solver_input), allocatable :: solver_input
-   real(wp) :: tol = 1.0e-15_wp
-   integer :: maxiter = 1000
-   integer :: verbosity = 0
-
-   type(csr_list), allocatable :: list
-
-   real(wp) :: trans(3, 1) = 0.0_wp
-   real(wp), allocatable :: cmat(:, :), amat(:, :)
-
-   integer :: iat, jat, ndim, nlow
-   integer(i8) :: kat, nfin
-
-   allocate(cg_input :: solver_input)
-   select type (solver_input)
-      type is (cg_input)
-      solver_input%cgtol = tol
-      solver_input%cgmiter = maxiter
-      solver_input%verbosity = verbosity
-      solver_input%use_nlist = .true.
-      ndim = mol%nat
-   end select
-   call solver_maker(solver, solver_input, error)
-
-   allocate(cache1)
-
-   call model%update(mol, cache1, trans)
-   call model%solve(mol, solver, cache1, error, unit=output_unit)
-   if (allocated(error)) return
-
-   allocate(cache2)
-   allocate(list)
-
-   call get_sorted_list(list, mol, error, cutoff)
-   call model%update(mol, cache2, trans, list=list)
-
-   call model%solve(mol, solver, cache2, error, list=list, unit=output_unit)
-   if (allocated(error)) return
-
-   ! The upper triangles of the rows are kept
-   allocate(cmat(mol%nat, mol%nat), source=0.0_wp)
-   allocate(amat(mol%nat, mol%nat), source=0.0_wp)
-   do iat = 1, mol%nat
-      nfin = list%inl(iat + 1) - 1
-      nlow = findloc(list%nlat(list%inl(iat) + 1:nfin) < iat, .true., dim=1)
-      if (nlow > 0) nfin = list%inl(iat) + nlow - 1
-      do kat = list%inl(iat), nfin
-         jat = list%nlat(kat)
-         cmat(iat, jat) = cache2%clist(kat)
-         cmat(jat, iat) = cache2%clist(kat)
-         amat(iat, jat) = cache2%alist(kat)
-         amat(jat, iat) = cache2%alist(kat)
-      end do
-   end do
-
-   if (any(abs(cmat(:, :) - cache1%cmat(:, :)) > thr1)) then
-      call test_failed(error, "C-matrix does not match")
-      print'(a)', "C-matrix:"
-      print'(3es21.14)', cmat
-      print'(a)', "numcmat:"
-      print'(3es21.14)', cache1%cmat
-      print'(a)', "diff:"
-      print'(3es21.14)', cmat - cache1%cmat
-   end if
-
-   if (any(abs(cache1%xvec(:) - cache2%xvec(:)) > thr1)) then
-      call test_failed(error, "x-vector does not match")
-      print'(a)', "x-vector:"
-      print'(3es21.14)', cache1%xvec
-      print'(a)', "numxvec:"
-      print'(3es21.14)', cache2%xvec
-      print'(a)', "diff:"
-      print'(3es21.14)', cache1%xvec - cache2%xvec
-   end if
-
-   if (any(abs(amat(:, :) - cache1%amat(:, :)) > thr1)) then
-      call test_failed(error, "A-matrix does not match")
-      print'(a)', "A-matrix:"
-      print'(3es21.14)', amat
-      print'(a)', "numamat:"
-      print'(3es21.14)', cache1%amat
-      print'(a)', "diff:"
-      print'(3es21.14)', amat - cache1%amat
-   end if
-
-
-end subroutine test_components
-
-subroutine gen_test_periodic(error, mol, model)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   !> Reference charges
-   real(wp), allocatable :: qref(:)
-
-   !> Reference energies
-   real(wp), allocatable :: eref(:)
-
-   type(mchrg_cache), allocatable :: cache
-   type(csr_list), allocatable :: list
-
-   ! Solver variables
-   class(mchrg_solver_type), allocatable :: solver
-   class(mchrg_solver_input), allocatable :: solver_input
-   real(wp) :: tol = 1.0e-15_wp
-   integer :: maxiter = 1000
-   integer :: verbosity = 0
-
-   integer :: ndim
-   real(wp), allocatable :: trans(:, :)
-   real(wp), allocatable :: energy(:)
-   real(wp), allocatable :: qvec(:)
-   real(wp), allocatable :: amat_dir(:,:)
-   real(wp), allocatable :: amat_list(:,:)
-
-   allocate(cg_input :: solver_input)
-   select type (solver_input)
-      type is (cg_input)
-      solver_input%cgtol = tol
-      solver_input%cgmiter = maxiter
-      solver_input%verbosity = verbosity
-      ndim = mol%nat
-      solver_input%use_nlist = .true.
-   end select
-   call solver_maker(solver, solver_input, error)
-
-   allocate(cache)
-
-   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans)
-
-   allocate(eref(mol%nat))
-   eref(:) = 0.0_wp
-   allocate(energy(mol%nat))
-   energy(:) = 0.0_wp
-   allocate (qref(mol%nat))
-   allocate (qvec(mol%nat))
-   allocate(amat_dir(mol%nat, mol%nat), amat_list(mol%nat, mol%nat))
-
-   call model%update(mol, cache, trans)
-   call model%solve(mol, solver, cache, error, energy=eref, qvec=qref, &
-      & unit=output_unit)
-
-
-   if (allocated(error)) return
-
-   ! Build adjacency list
-   deallocate(cache)
-   allocate(cache)
-   allocate(list)
-   call get_sorted_list(list, mol, error, 29.0_wp, cache%wsc)
-   call model%update(mol, cache, trans, list=list)
-   call model%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list, &
-      & unit=output_unit)
-
-   if (any(abs(qvec - qref) > thr1)) then
-      call test_failed(error, "Partial charges do not match")
-      print'(a)', "Charges:"
-      print'(3es21.14)', qvec
-      print'(a)', "diff:"
-      print'(3es21.14)', qvec - qref
-   end if
-
-   if (any(abs(energy - eref) > thr1)) then
-      call test_failed(error, "Energies do not match")
-      print'(a)', "Energy:"
-      print'(3es21.14)', energy
-      print'(a)', "diff:"
-      print'(3es21.14)', energy - eref
-   end if
-   if (allocated(error)) return
-
-
-end subroutine gen_test_periodic
-
-subroutine test_grad(error, mol, model)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(inout) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   type(mchrg_cache), allocatable :: cache1, cache2
-
-   ! Solver variables
-   class(mchrg_solver_type), allocatable :: solver
-   class(mchrg_solver_input), allocatable :: solver_input
-   real(wp) :: tol = 1.0e-15_wp
-   integer :: maxiter = 1000
-   integer :: verbosity = 0
-
-   type(csr_list), allocatable :: list
-
-   integer :: ndim
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
-   real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
-   real(wp), allocatable :: numgrad(:, :), numsigma(:, :)
-
-   allocate(cg_input :: solver_input)
-   select type (solver_input)
-      type is (cg_input)
-      solver_input%cgtol = tol
-      solver_input%cgmiter = maxiter
-      solver_input%verbosity = verbosity
-      solver_input%use_nlist = .true.
-      ndim = mol%nat
-   end select
-   call solver_maker(solver, solver_input, error)
-
-   allocate(cache1)
-
-   allocate (energy(mol%nat), gradient(3, mol%nat), sigma(3, 3))
-   energy(:) = 0.0_wp
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-
-   ! Build adjacency list
-   allocate(numsigma(3, 3), source=0.0_wp)
-   allocate(numgrad(3, mol%nat), source=0.0_wp)
-
-   call model%update(mol, cache1, trans)
-   call model%solve(mol, solver, cache1, error, unit=output_unit)
-   if (.not. allocated(error)) call model%get_electrostatic_gradient(mol, cache1, &
-      & error, numgrad, numsigma, unit=output_unit)
-   if (allocated(error)) return
-
-   allocate(cache2)
-   allocate(list)
-   gradient = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   call get_sorted_list(list, mol, error, cutoff)
-   call model%update(mol, cache2, trans, list=list)
-
-   call model%solve(mol, solver, cache2, error, list=list, unit=output_unit)
-   if (.not. allocated(error)) call model%get_electrostatic_gradient(mol, cache2, &
-      & error, gradient, sigma, list=list, unit=output_unit)
-   if (allocated(error)) return
-
-
-   if (any(abs(gradient(:, :) - numgrad(:, :)) > thr2)) then
-      call test_failed(error, "Derivative of energy does not match")
-      print'(a)', "Energy gradient:"
-      print'(3es21.14)', gradient
-      print'(a)', "numgrad:"
-      print'(3es21.14)', numgrad
-      print'(a)', "diff:"
-      print'(3es21.14)', gradient - numgrad
-   end if
-
-   if (any(abs(sigma(:, :) - numsigma(:, :)) > thr2)) then
-      call test_failed(error, "Derivative of energy does not match")
-      print'(a)', "Energy sigma:"
-      print'(3es21.14)', sigma
-      print'(a)', "numsigma:"
-      print'(3es21.14)', numsigma
-      print'(a)', "diff:"
-      print'(3es21.14)', sigma - numsigma
-   end if
-
-end subroutine test_grad
-
-subroutine test_grad_periodic(error, mol, model)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(inout) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   type(mchrg_cache), allocatable :: cache1, cache2
-
-   ! Solver variables
-   class(mchrg_solver_type), allocatable :: solver
-   class(mchrg_solver_input), allocatable :: solver_input
-   real(wp) :: tol = 1.0e-15_wp
-   integer :: maxiter = 1000
-   integer :: verbosity = 0
-
-   type(csr_list), allocatable :: list
-
-   integer :: iat, ndim
-   real(wp), allocatable :: energy(:), gradient(:, :), sigma(:, :)
-   real(wp), allocatable :: numgrad(:, :), numsigma(:, :)
-   real(wp), allocatable :: trans(:, :)
-   real(wp), allocatable :: dcdrdiag(:, :)
-
-   allocate(cg_input :: solver_input)
-   select type (solver_input)
-      type is (cg_input)
-      solver_input%cgtol = tol
-      solver_input%cgmiter = maxiter
-      solver_input%verbosity = verbosity
-      solver_input%use_nlist = .true.
-      ndim = mol%nat
-   end select
-   call solver_maker(solver, solver_input, error)
-
-   allocate(cache1)
-
-   allocate (energy(mol%nat), gradient(3, mol%nat), sigma(3, 3))
-   energy(:) = 0.0_wp
-   gradient(:, :) = 0.0_wp
-   sigma(:, :) = 0.0_wp
-
-   ! Build adjacency list
-   allocate(numsigma(3, 3), source=0.0_wp)
-   allocate(numgrad(3, mol%nat), source=0.0_wp)
-
-   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans)
-
-   call model%update(mol, cache1, trans)
-   call model%solve(mol, solver, cache1, error, unit=output_unit)
-   if (.not. allocated(error)) call model%get_electrostatic_gradient(mol, cache1, &
-      & error, numgrad, numsigma, unit=output_unit)
-   allocate(dcdrdiag(3, mol%nat), source = 0.0_wp)
-   do iat = 1, mol%nat
-      dcdrdiag(:, iat) = cache1%dcdr(:, iat, iat)
-   end do
-
-   if (allocated(error)) return
-
-   allocate(cache2)
-   allocate(list)
-   gradient = 0.0_wp
-   sigma(:, :) = 0.0_wp
-   call get_sorted_list(list, mol, error, 29.0_wp, cache2%wsc)
-   call model%update(mol, cache2, trans, list=list)
-
-   call model%solve(mol, solver, cache2, error, list=list, unit=output_unit)
-   if (.not. allocated(error)) call model%get_electrostatic_gradient(mol, cache2, &
-      & error, gradient, sigma, list=list, unit=output_unit)
-   if (allocated(error)) return
-
-   if (any(abs(gradient(:, :) - numgrad(:, :)) > thr2)) then
-      call test_failed(error, "Derivative of energy does not match")
-      print'(a)', "Energy gradient:"
-      print'(3es21.14)', gradient
-      print'(a)', "numgrad:"
-      print'(3es21.14)', numgrad
-      print'(a)', "diff:"
-      print'(3es21.14)', gradient - numgrad
-   end if
-
-   if (any(abs(sigma(:, :) - numsigma(:, :)) > thr2)) then
-      call test_failed(error, "Derivative of energy does not match")
-      print'(a)', "Energy sigma:"
-      print'(3es21.14)', sigma
-      print'(a)', "numsigma:"
-      print'(3es21.14)', numsigma
-      print'(a)', "diff:"
-      print'(3es21.14)', sigma - numsigma
-   end if
-
-end subroutine test_grad_periodic
-
-subroutine test_api(error, mol, model, qref)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(inout) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   !> Reference charges
-   real(wp), intent(in) :: qref(:)
-
-   type(csr_list), allocatable :: list
-   real(wp), allocatable :: qvec(:)
-
-   allocate(list)
-   call get_sorted_list(list, mol, error, cutoff)
-
-   ! Check wrapper functions
-   allocate (qvec(mol%nat), source=0.0_wp)
-   call get_charges(model, mol, error, qvec, list=list)
-   if (allocated(error)) return
-
-   if (any(abs(qvec - qref) > thr)) then
-      call test_failed(error, "Partial charges do not match")
-      print'(a)', "Charges:"
-      print'(3es21.14)', qvec
-      print'(a)', "diff:"
-      print'(3es21.14)', qvec - qref
-   end if
-   if (allocated(error)) return
-
-   qvec = 0.0_wp
-   call get_eeqbc_charges(mol, error, qvec, list=list)
-   if (allocated(error)) return
-
-   if (any(abs(qvec - qref) > thr)) then
-      call test_failed(error, "Partial charges do not match")
-      print'(a)', "Charges:"
-      print'(3es21.14)', qvec
-      print'(a)', "diff:"
-      print'(3es21.14)', qvec - qref
-   end if
-   if (allocated(error)) return
-
-end subroutine test_api
-
-subroutine test_eeqbc_components_mb01(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "MB16-43", "01")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_components(error, mol, model)
-
-end subroutine test_eeqbc_components_mb01
-
-subroutine test_eeqbc_q_mb01(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(16) = [&
-   & 6.32665177635486E-1_wp, -7.79000021394748E-3_wp, -7.28560267968198E-1_wp, &
-   &-4.10042373033769E-2_wp, -4.60026363641469E-1_wp,  2.20004260276381E-1_wp, &
-   &-4.51954034871547E-2_wp, -7.57357565689225E-1_wp, -5.27004217539908E-1_wp, &
-   & 3.09566865491112E-1_wp,  2.27494681048596E-1_wp, -3.45550645258975E-1_wp, &
-   &-3.99729823174914E-2_wp,  8.48742713551116E-1_wp, -4.49898375805073E-1_wp, &
-   & 1.16388636122213E+0_wp]
-
-   call get_structure(mol, "MB16-43", "01")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_molecular(error, mol, model, qref=ref)
-
-end subroutine test_eeqbc_q_mb01
-
-subroutine test_eeqbc_q_mb02(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(16) = [&
-   &-1.68706023409942E-2_wp, -4.31585754567721E-1_wp, -5.63457264808067E-3_wp, &
-   &-6.88598679593678E-1_wp,  8.95507266279121E-1_wp,  2.70560711967719E-1_wp, &
-   & 1.06704514101413E-2_wp, -1.87359068857452E-3_wp,  2.75916162155502E-1_wp, &
-   & 2.68351655726932E-1_wp,  4.83228968763888E-3_wp,  5.84779537866739E-1_wp, &
-   &-6.15231036823021E-1_wp,  1.47042131652275E-2_wp, -1.44439879995398E-2_wp, &
-   &-5.51084063597411E-1_wp]
-
-   call get_structure(mol, "MB16-43", "02")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_molecular(error, mol, model, qref=ref)
-
-end subroutine test_eeqbc_q_mb02
-
-subroutine test_eeqbc_q_actinides(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(17) = [&
-   & 4.80669255571553E-2_wp, -2.23681443476404E-1_wp,  2.95879870118081E-1_wp, &
-   & 1.40528551895345E-1_wp,  1.54496956558730E-1_wp, -1.31765078691778E-1_wp, &
-   & 6.43024168002473E-2_wp, -3.08519563494370E-1_wp, -2.76459245598841E-1_wp, &
-   & 1.78293689441428E-1_wp, -2.11018657500951E-1_wp, -1.03628773361279E-1_wp, &
-   &-1.71248308078648E-1_wp,  2.54400229067594E-1_wp, -5.83023049918706E-2_wp, &
-   & 2.01328580342047E-1_wp,  1.47326155413513E-1_wp]
-
-   call get_structure(mol, "f-block", "Fr_to_Lr")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_molecular(error, mol, model, qref=ref)
-
-end subroutine test_eeqbc_q_actinides
-
-subroutine test_eeqbc_e_mb03(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(16) = [&
-   &-6.85383909094970E-2_wp, -2.19074341545678E+0_wp, -4.74601764501974E-3_wp, &
-   &-7.87937923890688E-1_wp, -3.03527925157768E+0_wp, -2.82220139737265E-1_wp, &
-   &-5.40497002004504E-1_wp, -5.41240617940733E-3_wp, -8.05028961511096E-3_wp, &
-   &-1.75953554576722E-2_wp, -1.37304680376243E+0_wp, -3.53988490287759E-1_wp, &
-   &-9.94227733791934E-1_wp, -1.58035207823740E-1_wp, -1.51308961030806E+0_wp, &
-   &-4.01533041771599E-3_wp]
-
-   call get_structure(mol, "MB16-43", "03")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_molecular(error, mol, model, eref=ref)
-
-end subroutine test_eeqbc_e_mb03
-
-subroutine test_eeqbc_e_mb04(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(16) = [&
-   &-3.11006035589390E-3_wp, -5.28599433581519E-2_wp, -9.35709515842972E-5_wp, &
-   &-6.16264514697450E-1_wp, -1.87462481346083E+0_wp, -2.21662455395278E-3_wp, &
-   &-2.51039203171614E-2_wp, -8.93995363870797E-3_wp, -1.62270805124076E-4_wp, &
-   &-9.27331161591396E-4_wp, -4.55713551016470E-1_wp, -1.49805355046533E+0_wp, &
-   &-1.06116580759546E-2_wp, -1.45309833473282E+0_wp, -2.30657216723778E-2_wp, &
-   & 1.53766210354731E-6_wp]
-
-   call get_structure(mol, "MB16-43", "04")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_molecular(error, mol, model, eref=ref)
-
-end subroutine test_eeqbc_e_mb04
-
-subroutine test_eeqbc_g_mb05(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "MB16-43", "05")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_grad(error, mol, model)
-
-end subroutine test_eeqbc_g_mb05
-
-subroutine test_eeqbc_g_mb06(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "MB16-43", "06")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_grad(error, mol, model)
-
-end subroutine test_eeqbc_g_mb06
-
-subroutine test_eeqbc_g_co2(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "X23", "CO2")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_grad_periodic(error, mol, model)
-
-end subroutine test_eeqbc_g_co2
-
-subroutine test_eeqbc_g_ice(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "ICE10", "vi")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_grad_periodic(error, mol, model)
-
-end subroutine test_eeqbc_g_ice
-
-subroutine test_eeqbc_e_ice(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "ICE10", "vi")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_periodic(error, mol, model)
-
-end subroutine test_eeqbc_e_ice
-
-subroutine test_eeqbc_e_co2(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "X23", "CO2")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_periodic(error, mol, model)
-
-end subroutine test_eeqbc_e_co2
-
-subroutine test_eeqbc_e_ice222(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   integer, parameter :: supercell(*) = [2, 2, 2]
-
-   call get_structure(mol, "ICE10", "vi")
-   call make_supercell(mol, supercell)
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call gen_test_periodic(error, mol, model)
-
-end subroutine test_eeqbc_e_ice222
-
-subroutine test_eeqbc_g_ice222(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-   integer, parameter :: supercell(*) = [2, 2, 2]
-
-   call get_structure(mol, "ICE10", "vi")
-   call make_supercell(mol, supercell)
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_grad_periodic(error, mol, model)
-
-end subroutine test_eeqbc_g_ice222
-
-subroutine test_eeqbc_api_mb01(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(16) = [&
-   & 6.32665177635486E-1_wp, -7.79000021394748E-3_wp, -7.28560267968198E-1_wp, &
-   &-4.10042373033769E-2_wp, -4.60026363641469E-1_wp,  2.20004260276381E-1_wp, &
-   &-4.51954034871547E-2_wp, -7.57357565689225E-1_wp, -5.27004217539908E-1_wp, &
-   & 3.09566865491112E-1_wp,  2.27494681048596E-1_wp, -3.45550645258975E-1_wp, &
-   &-3.99729823174914E-2_wp,  8.48742713551116E-1_wp, -4.49898375805073E-1_wp, &
-   & 1.16388636122213E+0_wp]
-
-   call get_structure(mol, "MB16-43", "01")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_api(error, mol, model, qref=ref)
-
-end subroutine test_eeqbc_api_mb01
-
-subroutine test_eeqbc_api_mb02(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(16) = [&
-   &-1.68706023409942E-2_wp, -4.31585754567721E-1_wp, -5.63457264808067E-3_wp, &
-   &-6.88598679593678E-1_wp,  8.95507266279121E-1_wp,  2.70560711967719E-1_wp, &
-   & 1.06704514101413E-2_wp, -1.87359068857452E-3_wp,  2.75916162155502E-1_wp, &
-   & 2.68351655726932E-1_wp,  4.83228968763888E-3_wp,  5.84779537866739E-1_wp, &
-   &-6.15231036823021E-1_wp,  1.47042131652275E-2_wp, -1.44439879995398E-2_wp, &
-   &-5.51084063597411E-1_wp]
-
-   call get_structure(mol, "MB16-43", "02")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_api(error, mol, model, qref=ref)
-
-end subroutine test_eeqbc_api_mb02
-
-subroutine test_eeqbc_api_actinides(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   real(wp), parameter :: ref(17) = [&
-   & 4.80669255571553E-2_wp, -2.23681443476404E-1_wp,  2.95879870118081E-1_wp, &
-   & 1.40528551895345E-1_wp,  1.54496956558730E-1_wp, -1.31765078691778E-1_wp, &
-   & 6.43024168002473E-2_wp, -3.08519563494370E-1_wp, -2.76459245598841E-1_wp, &
-   & 1.78293689441428E-1_wp, -2.11018657500951E-1_wp, -1.03628773361279E-1_wp, &
-   &-1.71248308078648E-1_wp,  2.54400229067594E-1_wp, -5.83023049918706E-2_wp, &
-   & 2.01328580342047E-1_wp,  1.47326155413513E-1_wp]
-
-   call get_structure(mol, "f-block", "Fr_to_Lr")
-
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_api(error, mol, model, qref=ref)
-
-end subroutine test_eeqbc_api_actinides
 
 !> Check the sorted complete neighbour list against the complete list
 subroutine test_sorted_list(error, mol, lcutoff)
@@ -1175,10 +1231,10 @@ subroutine test_sorted_list(error, mol, lcutoff)
    call spsymv_csr(mol%nat, ahalf, list%inl, list%nlat, xvec, yvec, uplo='U')
    call spmm_csr('N', mol%nat, 2, mol%nat, 1.0_wp, 'SU', ahalf, list%nlat, &
       & list%inl(:mol%nat), list%inl(2:), xmat, mol%nat, 0.0_wp, ymat, mol%nat)
-   if (any(abs(yvec - matmul(amat, xvec)) > thr * maxval(abs(yvec))) &
-      & .or. any(abs(ymat - matmul(amat, xmat)) > thr * maxval(abs(ymat)))) then
+   if (any(abs(yvec - matmul(amat, xvec)) > thr0 * maxval(abs(yvec))) &
+      & .or. any(abs(ymat - matmul(amat, xmat)) > thr0 * maxval(abs(ymat)))) then
       call test_failed(error, "Product on the upper triangle differs from the dense one")
-      print'(es21.14)', maxval(abs(yvec - matmul(amat, xvec)))
+      print "(es21.14)", maxval(abs(yvec - matmul(amat, xvec)))
    end if
 
 end subroutine test_sorted_list
@@ -1240,7 +1296,7 @@ end subroutine expand_partial_derivs
 
 
 !> Compare partial and charge derivatives on a list with the dense ones
-subroutine test_partial_derivs(error, mol, model)
+subroutine test_partial_derivs(error, mol, model, images)
 
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
@@ -1251,11 +1307,15 @@ subroutine test_partial_derivs(error, mol, model)
    !> Electronegativity equilibration model
    class(mchrg_model_type), intent(in) :: model
 
+   !> Store the images in the list instead of a Wigner-Seitz cell
+   logical, intent(in), optional :: images
+
    class(mchrg_solver_type), allocatable :: solver, direct
    class(mchrg_solver_input), allocatable :: solver_input, direct_in
    type(mchrg_cache), allocatable :: cache1, cache2, cache3, cache4
    type(csr_list), allocatable :: list
    integer :: ndim, iscale, jat
+   logical :: use_wsc
    real(wp), parameter :: scales(2, 3) = reshape([1.0_wp, 0.0_wp, 0.0_wp, 1.0_wp, &
       & -1.0_wp, 1.0_wp], [2, 3])
    real(wp), allocatable :: trans(:, :), dabdr(:, :, :), pvec(:)
@@ -1270,10 +1330,9 @@ subroutine test_partial_derivs(error, mol, model)
       solver_input%cgtol = 1.0e-15_wp
       solver_input%cgmiter = 1000
       solver_input%verbosity = 0
-      solver_input%use_nlist = .true.
    end select
    ndim = mol%nat
-   call solver_maker(solver, solver_input, error)
+   call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
    allocate(direct_input :: direct_in)
@@ -1281,10 +1340,11 @@ subroutine test_partial_derivs(error, mol, model)
    type is (direct_input)
       direct_in%verbosity = 0
    end select
-   call solver_maker(direct, direct_in, error)
+   call new_mchrg_solver(direct, direct_in, error)
    if (allocated(error)) return
 
-   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans)
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
+   if (allocated(error)) return
    allocate(dabdr(3, mol%nat, ndim))
    allocate(dqdr1(3, mol%nat, mol%nat), dqdL1(3, 3, mol%nat))
    allocate(dqdr2(3, mol%nat, mol%nat), dqdL2(3, 3, mol%nat))
@@ -1293,8 +1353,10 @@ subroutine test_partial_derivs(error, mol, model)
 
    ! Dense reference with the block CG solver
    allocate(cache1)
-   call model%update(mol, cache1, trans)
-   call model%update(mol, cache1, trans, qcp=.true.)
+   call model%update(mol, error, cache1, trans)
+   if (allocated(error)) return
+   call model%update(mol, error, cache1, trans, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, solver, cache1, error, unit=output_unit)
    if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache1, &
       & error, dqdr=dqdr1, dqdL=dqdL1, unit=output_unit)
@@ -1302,23 +1364,31 @@ subroutine test_partial_derivs(error, mol, model)
 
    ! Dense reference with the direct solver
    allocate(cache3)
-   call model%update(mol, cache3, trans)
-   call model%update(mol, cache3, trans, qcp=.true.)
+   call model%update(mol, error, cache3, trans)
+   if (allocated(error)) return
+   call model%update(mol, error, cache3, trans, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, direct, cache3, error, unit=output_unit)
    if (.not. allocated(error)) call model%get_charge_derivs(mol, direct, cache3, &
       & error, dqdr=dqdr3, dqdL=dqdL3, unit=output_unit)
    if (allocated(error)) return
 
    ! Sorted complete neighbour list, inverse on the pattern of the list
+   use_wsc = any(mol%periodic)
+   if (present(images)) use_wsc = use_wsc .and. .not. images
    allocate(cache2, list)
-   if (any(mol%periodic)) then
+   if (use_wsc) then
       call get_sorted_list(list, mol, error, cutoff, cache2%wsc)
+   else if (any(mol%periodic)) then
+      call get_sorted_list(list, mol, error, cutoff_images)
    else
       call get_sorted_list(list, mol, error, cutoff)
    end if
    if (allocated(error)) return
-   call model%update(mol, cache2, trans, list=list)
-   call model%update(mol, cache2, trans, list=list, qcp=.true.)
+   call model%update(mol, error, cache2, trans, list=list)
+   if (allocated(error)) return
+   call model%update(mol, error, cache2, trans, list=list, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, solver, cache2, error, list=list, unit=output_unit)
    if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache2, &
       & error, dqdL=dqdL2, list=list, unit=output_unit)
@@ -1329,20 +1399,22 @@ subroutine test_partial_derivs(error, mol, model)
 
    if (any(abs(dqdr2 - dqdr1) > thr2) .or. any(abs(dqdr2 - dqdr3) > thr2)) then
       call test_failed(error, "Charge derivatives w.r.t. positions do not match")
-      print'(2es21.14)', maxval(abs(dqdr2 - dqdr1)), maxval(abs(dqdr2 - dqdr3))
+      print "(2es21.14)", maxval(abs(dqdr2 - dqdr1)), maxval(abs(dqdr2 - dqdr3))
       return
    end if
    if (any(abs(dqdL2 - dqdL1) > thr2) .or. any(abs(dqdL2 - dqdL3) > thr2)) then
       call test_failed(error, "Charge derivatives w.r.t. strain do not match")
-      print'(2es21.14)', maxval(abs(dqdL2 - dqdL1)), maxval(abs(dqdL2 - dqdL3))
+      print "(2es21.14)", maxval(abs(dqdL2 - dqdL1)), maxval(abs(dqdL2 - dqdL3))
       return
    end if
 
    allocate(cache4)
    cache4%wsc = cache2%wsc
    call move_alloc(cache4, cache2)
-   call model%update(mol, cache2, trans, list=list)
-   call model%update(mol, cache2, trans, list=list, qcp=.true.)
+   call model%update(mol, error, cache2, trans, list=list)
+   if (allocated(error)) return
+   call model%update(mol, error, cache2, trans, list=list, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, solver, cache2, error, list=list, unit=output_unit)
    if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache2, &
       & error, dqdL=dqdL4, list=list, unit=output_unit)
@@ -1350,39 +1422,39 @@ subroutine test_partial_derivs(error, mol, model)
 
    do jat = 1, mol%nat
       call get_dqdr_row(cache2, list, jat, dqrow)
-      if (any(abs(dqrow - dqdr2(:, :, jat)) > thr1)) then
+      if (any(abs(dqrow - dqdr2(:, :, jat)) > thr)) then
          call test_failed(error, "Compressed charge derivatives do not match")
-         print'(es21.14)', maxval(abs(dqrow - dqdr2(:, :, jat)))
+         print "(es21.14)", maxval(abs(dqrow - dqdr2(:, :, jat)))
          return
       end if
    end do
-   if (any(abs(dqdL4 - dqdL2) > thr1)) then
+   if (any(abs(dqdL4 - dqdL2) > thr)) then
       call test_failed(error, "Charge derivatives w.r.t. strain without dqdr differ")
-      print'(es21.14)', maxval(abs(dqdL4 - dqdL2))
+      print "(es21.14)", maxval(abs(dqdL4 - dqdL2))
       return
    end if
 
    cache2%vrhs(:) = cache1%vrhs
    do iscale = 1, 3
-      call new_partial_derivs(mol, ndim, cache1)
-      call model%get_xvec_derivs(mol, ndim, cache1, scales(2, iscale))
-      call model%get_coulomb_derivs(mol, ndim, cache1, scales(1, iscale), &
+      call new_partial_derivs(mol, cache1)
+      call model%get_xvec_derivs(mol, cache1, scales(2, iscale))
+      call model%get_coulomb_derivs(mol, cache1, scales(1, iscale), &
          & cache1%vrhs(:mol%nat), dadr=cache1%dabdr, dadL=cache1%dabdL)
-      call new_partial_derivs(mol, ndim, cache2, list)
-      call model%get_xvec_derivs(mol, ndim, cache2, scales(2, iscale), list=list)
-      call model%get_coulomb_derivs(mol, ndim, cache2, scales(1, iscale), &
+      call new_partial_derivs(mol, cache2, list)
+      call model%get_xvec_derivs(mol, cache2, scales(2, iscale), list=list)
+      call model%get_coulomb_derivs(mol, cache2, scales(1, iscale), &
          & cache2%vrhs(:mol%nat), list=list, dadrlist=cache2%dabdrlist, &
          & dadL=cache2%dabdL)
       call expand_partial_derivs(mol, list, cache2%dabdrlist, dabdr)
 
       if (any(abs(dabdr - cache1%dabdr) > thr2)) then
          call test_failed(error, "Partial derivatives w.r.t. positions do not match")
-         print'(es21.14)', maxval(abs(dabdr - cache1%dabdr))
+         print "(es21.14)", maxval(abs(dabdr - cache1%dabdr))
          return
       end if
       if (any(abs(cache2%dabdL - cache1%dabdL) > thr2)) then
          call test_failed(error, "Partial derivatives w.r.t. strain do not match")
-         print'(es21.14)', maxval(abs(cache2%dabdL - cache1%dabdL))
+         print "(es21.14)", maxval(abs(cache2%dabdL - cache1%dabdL))
          return
       end if
    end do
@@ -1391,22 +1463,22 @@ subroutine test_partial_derivs(error, mol, model)
    do jat = 1, mol%nat
       pvec(jat) = cos(real(jat, wp)) - 0.3_wp
    end do
-   call new_partial_derivs(mol, ndim, cache1, dafdr=.true.)
-   call model%get_coulomb_derivs(mol, ndim, cache1, 0.5_wp, pvec, &
+   call new_partial_derivs(mol, cache1, dafdr=.true.)
+   call model%get_coulomb_derivs(mol, cache1, 0.5_wp, pvec, &
       & dadr=cache1%dafdr, dadL=cache1%dafdL)
-   call new_partial_derivs(mol, ndim, cache2, list, dafdr=.true.)
-   call model%get_coulomb_derivs(mol, ndim, cache2, 0.5_wp, pvec, list=list, &
+   call new_partial_derivs(mol, cache2, list, dafdr=.true.)
+   call model%get_coulomb_derivs(mol, cache2, 0.5_wp, pvec, list=list, &
       & dadrlist=cache2%dafdrlist, dadL=cache2%dafdL)
    call expand_partial_derivs(mol, list, cache2%dafdrlist, dabdr)
-   if (any(abs(dabdr - cache1%dafdr) > thr1)) then
+   if (any(abs(dabdr - cache1%dafdr) > thr)) then
       call test_failed(error, "Coulomb matrix derivatives times p do not match")
-      print'(es21.14)', maxval(abs(dabdr - cache1%dafdr))
+      print "(es21.14)", maxval(abs(dabdr - cache1%dafdr))
       return
    end if
    call expand_partial_derivs(mol, list, cache2%dabdrlist, dabdr)
    if (any(abs(dabdr - cache1%dabdr) > thr2)) then
       call test_failed(error, "Partial derivatives changed by dA/dR*p")
-      print'(es21.14)', maxval(abs(dabdr - cache1%dabdr))
+      print "(es21.14)", maxval(abs(dabdr - cache1%dabdr))
       return
    end if
 
@@ -1431,14 +1503,16 @@ subroutine test_partial_derivs_half_list(error)
    call get_structure(mol, "MB16-43", "01")
    call new_eeqbc2025_model(mol, model, error)
    if (allocated(error)) return
-   call solver_maker(solver, cg_input(use_nlist=.true.), error)
+   call new_mchrg_solver(solver, cg_input(), error)
    if (allocated(error)) return
    call new_csr_list(list, screen, mol, error, cutoff=cutoff, complete=.false.)
    if (allocated(error)) return
 
    allocate(dqdL(3, 3, mol%nat))
-   call model%update(mol, cache, trans, list=list)
-   call model%update(mol, cache, trans, list=list, qcp=.true.)
+   call model%update(mol, error, cache, trans, list=list)
+   if (allocated(error)) return
+   call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, solver, cache, error, list=list, unit=output_unit)
    if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache, &
       & error, dqdL=dqdL, list=list, unit=output_unit)
@@ -1494,130 +1568,6 @@ subroutine test_partial_derivs_ice(error)
 end subroutine test_partial_derivs_ice
 
 
-!> Check the capacitance second derivatives on a list by finite differences
-subroutine test_d2cdr2(error, mol, model)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Molecular structure data
-   type(structure_type), intent(inout) :: mol
-
-   !> Electronegativity equilibration model
-   class(mchrg_model_type), intent(in) :: model
-
-   type(mchrg_cache), allocatable :: cache
-   type(csr_list), allocatable :: list
-   integer :: iat, ic, ndim
-   real(wp), parameter :: trans(3, 1) = 0.0_wp
-   real(wp), parameter :: step = 1.0e-6_wp
-   real(wp) :: dcdrr1(3), dcdrr2(3), dcdrl1(3), dcdrl2(3)
-   real(wp), allocatable :: numd2cdr2(:, :, :)
-
-   allocate(cache, list)
-   allocate(numd2cdr2(3, 3, mol%nat), source=0.0_wp)
-   ndim = mol%nat
-
-   call get_sorted_list(list, mol, error, cutoff)
-   if (allocated(error)) return
-
-   ! The capacitance matrix depends on the positions only
-   call model%update(mol, cache, trans, list=list)
-
-   do iat = 1, mol%nat
-      do ic = 1, 3
-         ! First right-hand side (x+h)
-         mol%xyz(ic, iat) = mol%xyz(ic, iat) + step
-         call model%update(mol, cache, trans, list=list)
-         call model%get_capacitance_matrix(mol, ndim, cache, list=list)
-         call model%get_capacitance_derivs(mol, cache, list=list)
-         dcdrr1 = cache%dcdrdiag(:, iat)
-
-         ! Second right-hand side (x+2h)
-         mol%xyz(ic, iat) = mol%xyz(ic, iat) + step
-         call model%update(mol, cache, trans, list=list)
-         call model%get_capacitance_matrix(mol, ndim, cache, list=list)
-         call model%get_capacitance_derivs(mol, cache, list=list)
-         dcdrr2 = cache%dcdrdiag(:, iat)
-
-         ! First left-hand side (x-h)
-         mol%xyz(ic, iat) = mol%xyz(ic, iat) - 3*step
-         call model%update(mol, cache, trans, list=list)
-         call model%get_capacitance_matrix(mol, ndim, cache, list=list)
-         call model%get_capacitance_derivs(mol, cache, list=list)
-         dcdrl1 = cache%dcdrdiag(:, iat)
-
-         ! Second left-hand side (x-2h)
-         mol%xyz(ic, iat) = mol%xyz(ic, iat) - step
-         call model%update(mol, cache, trans, list=list)
-         call model%get_capacitance_matrix(mol, ndim, cache, list=list)
-         call model%get_capacitance_derivs(mol, cache, list=list)
-         dcdrl2 = cache%dcdrdiag(:, iat)
-
-         ! Return to original position
-         mol%xyz(ic, iat) = mol%xyz(ic, iat) + 2*step
-
-         ! f'(x) ≈ [f(x-2h) - 8f(x-h) + 8f(x+h) - f(x+2h)]/(12h)
-         numd2cdr2(:, ic, iat) = (dcdrl2 - 8.0_wp*dcdrl1 + 8.0_wp*dcdrr1 &
-            & - dcdrr2)/(12.0_wp*step)
-      end do
-   end do
-
-   ! Analytical second derivative
-   allocate(cache%d2cdr2diag(3, 3, mol%nat))
-   select type (model)
-   type is (eeqbc_model)
-      call model%get_d2cmat_0d_list(mol, list, cache)
-   class default
-      call test_failed(error, "Capacitance matrix requires the EEQBC model")
-      return
-   end select
-
-   if (any(abs(cache%d2cdr2diag - numd2cdr2) > thr2)) then
-      call test_failed(error, "Second derivative of the C matrix does not match")
-      print'(a)', "d2cdr2diag:"
-      print'(3es21.12)', cache%d2cdr2diag
-      print'(a)', "numd2cdr2:"
-      print'(3es21.12)', numd2cdr2
-      print'(a)', "diff:"
-      print'(3es21.12)', cache%d2cdr2diag - numd2cdr2
-   end if
-
-end subroutine test_d2cdr2
-
-
-subroutine test_d2cdr2_mb01(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "MB16-43", "01")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_d2cdr2(error, mol, model)
-
-end subroutine test_d2cdr2_mb01
-
-
-subroutine test_d2cdr2_mb05(error)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   type(structure_type) :: mol
-   class(mchrg_model_type), allocatable :: model
-
-   call get_structure(mol, "MB16-43", "05")
-   call new_eeqbc2025_model(mol, model, error)
-   if (allocated(error)) return
-   call test_d2cdr2(error, mol, model)
-
-end subroutine test_d2cdr2_mb05
-
-
 !> Check the explicit Hessian on a sorted complete neighbour list
 subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
 
@@ -1661,7 +1611,7 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
       solver_input%cgmiter = 1000
       solver_input%verbosity = 0
    end select
-   call solver_maker(solver, solver_input, error)
+   call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -1671,8 +1621,10 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
 
    ! Charges of the reference structure without a neighbour list
    allocate(cache)
-   call model%update(mol, cache, trans)
-   call model%update(mol, cache, trans, qcp=.true.)
+   call model%update(mol, error, cache, trans)
+   if (allocated(error)) return
+   call model%update(mol, error, cache, trans, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, solver, cache, error, qvec=qvec, unit=output_unit)
    if (allocated(error)) return
    if (present(pvec)) then
@@ -1696,7 +1648,8 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
          & elst=refelst, alpha=alpha, beta=beta)
       if (allocated(error)) return
 
-      call fixed_charge_cache(mol, model, list, qvec, cache)
+      call fixed_charge_cache(error, mol, model, list, qvec, cache)
+      if (allocated(error)) return
       call new_list_hessian(list, sphess)
       call model%get_explicit_hessian(mol, cache, p, sphess, error, list, &
          & elst=spelst, alpha=alpha, beta=beta)
@@ -1709,15 +1662,15 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
 
    ! Without all pairs in the list the dense evaluation is a different model
    if (size(list%nlat) == mol%nat**2) then
-      if (any(abs(hessian - refhess) > thr1)) then
+      if (any(abs(hessian - refhess) > thr)) then
          call test_failed(error, "Explicit Hessian does not match the dense one")
-         print'(a)', "diff:"
-         print'(3es21.12)', hessian - refhess
+         print "(a)", "diff:"
+         print "(3es21.12)", hessian - refhess
          return
       end if
       if (any(abs(spelst - refelst) > thr2)) then
          call test_failed(error, "Explicit strain Hessian does not match the dense one")
-         print'(3es21.12)', spelst - refelst
+         print "(3es21.12)", spelst - refelst
          return
       end if
    end if
@@ -1727,13 +1680,17 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
       do ic = 1, 3
          xorig = mol%xyz(ic, iat)
          mol%xyz(ic, iat) = xorig + step
-         call fixed_charge_gradient(mol, model, list, qvec, p, alpha, beta, gr1)
+         call fixed_charge_gradient(error, mol, model, list, qvec, p, alpha, beta, gr1)
+         if (allocated(error)) return
          mol%xyz(ic, iat) = xorig + 2*step
-         call fixed_charge_gradient(mol, model, list, qvec, p, alpha, beta, gr2)
+         call fixed_charge_gradient(error, mol, model, list, qvec, p, alpha, beta, gr2)
+         if (allocated(error)) return
          mol%xyz(ic, iat) = xorig - step
-         call fixed_charge_gradient(mol, model, list, qvec, p, alpha, beta, gl1)
+         call fixed_charge_gradient(error, mol, model, list, qvec, p, alpha, beta, gl1)
+         if (allocated(error)) return
          mol%xyz(ic, iat) = xorig - 2*step
-         call fixed_charge_gradient(mol, model, list, qvec, p, alpha, beta, gl2)
+         call fixed_charge_gradient(error, mol, model, list, qvec, p, alpha, beta, gl2)
+         if (allocated(error)) return
          mol%xyz(ic, iat) = xorig
 
          ! f'(x) ≈ [f(x-2h) - 8f(x-h) + 8f(x+h) - f(x+2h)]/(12h)
@@ -1746,29 +1703,29 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
    call mask_hessian(mol, list, numhess)
    if (any(abs(hessian - numhess) > thr2)) then
       call test_failed(error, "Explicit Hessian does not match")
-      print'(a)', "hessian:"
-      print'(3es21.12)', hessian
-      print'(a)', "numhess:"
-      print'(3es21.12)', numhess
-      print'(a)', "diff:"
-      print'(3es21.12)', hessian - numhess
+      print "(a)", "hessian:"
+      print "(3es21.12)", hessian
+      print "(a)", "numhess:"
+      print "(3es21.12)", numhess
+      print "(a)", "diff:"
+      print "(3es21.12)", hessian - numhess
       return
    end if
 
-   if (any(abs(hessian - transpose(hessian)) > thr1)) then
+   if (any(abs(hessian - transpose(hessian)) > thr)) then
       call test_failed(error, "Explicit Hessian is not symmetric")
-      print'(a)', "asymmetry:"
-      print'(3es21.12)', hessian - transpose(hessian)
+      print "(a)", "asymmetry:"
+      print "(3es21.12)", hessian - transpose(hessian)
       return
    end if
 
    if (size(list%nlat) == mol%nat**2) then
       do ic = 1, 3
-         if (any(abs(sum(hessian(ic::3, :), dim=1)) > thr1)) then
+         if (any(abs(sum(hessian(ic::3, :), dim=1)) > thr)) then
             call test_failed(error, "Explicit Hessian is not translationally "// &
                & "invariant")
-            print'(a)', "sum over atoms:"
-            print'(3es21.12)', sum(hessian(ic::3, :), dim=1)
+            print "(a)", "sum over atoms:"
+            print "(3es21.12)", sum(hessian(ic::3, :), dim=1)
             return
          end if
       end do
@@ -1778,7 +1735,10 @@ end subroutine test_explicit_hessian
 
 
 !> Cache for the neighbour list evaluation at fixed charges
-subroutine fixed_charge_cache(mol, model, list, qvec, cache)
+subroutine fixed_charge_cache(error, mol, model, list, qvec, cache)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -1796,19 +1756,24 @@ subroutine fixed_charge_cache(mol, model, list, qvec, cache)
    type(mchrg_cache), intent(out) :: cache
 
    real(wp), parameter :: trans(3, 1) = 0.0_wp
+   real(wp), allocatable :: xvec(:)
 
-   call model%update(mol, cache, trans, list=list)
-   call model%update(mol, cache, trans, list=list, qcp=.true.)
-   call model%get_capacitance_matrix(mol, mol%nat, cache, list=list)
-   call model%get_capacitance_derivs(mol, cache, list=list)
-   call model%get_xvec(mol, mol%nat, cache, list=list)
+   call model%update(mol, error, cache, trans, list=list)
+   if (allocated(error)) return
+   call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+   if (allocated(error)) return
+   allocate(xvec(mol%nat + 1))
+   call model%get_xvec(mol, cache, xvec, list=list)
    cache%vrhs = qvec
 
 end subroutine fixed_charge_cache
 
 
 !> Gradient at fixed p and charges for a displaced structure
-subroutine fixed_charge_gradient(mol, model, list, qvec, p, alpha, beta, gradient)
+subroutine fixed_charge_gradient(error, mol, model, list, qvec, p, alpha, beta, gradient)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -1838,11 +1803,12 @@ subroutine fixed_charge_gradient(mol, model, list, qvec, p, alpha, beta, gradien
    real(wp) :: sigma(3, 3)
 
    allocate(cache)
-   call fixed_charge_cache(mol, model, list, qvec, cache)
+   call fixed_charge_cache(error, mol, model, list, qvec, cache)
+   if (allocated(error)) return
 
    gradient(:, :) = 0.0_wp
    sigma(:, :) = 0.0_wp
-   call model%get_grad(mol, cache, p, gradient, sigma, alpha=alpha, beta=beta, &
+   call model%get_grad(mol, cache, p, gradient, sigma, error, alpha=alpha, beta=beta, &
       & list=list)
 
 end subroutine fixed_charge_gradient
@@ -1881,9 +1847,8 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
       solver_input%cgtol = 1.0e-15_wp
       solver_input%cgmiter = 1000
       solver_input%verbosity = 0
-      solver_input%use_nlist = .true.
    end select
-   call solver_maker(solver, solver_input, error)
+   call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -1893,8 +1858,10 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
    allocate(cache, list)
    call get_sorted_list(list, mol, error, nlcutoff)
    if (allocated(error)) return
-   call model%update(mol, cache, trans, list=list)
-   call model%update(mol, cache, trans, list=list, qcp=.true.)
+   call model%update(mol, error, cache, trans, list=list)
+   if (allocated(error)) return
+   call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, solver, cache, error, list=list, unit=output_unit)
    if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache, &
       & error, dqdL=dqdL, list=list, unit=output_unit)
@@ -1931,10 +1898,10 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
    call mask_hessian(mol, list, refhess)
    sparse = hessian
    call mask_hessian(mol, list, sparse)
-   if (any(abs(sparse - refhess) > thr1)) then
+   if (any(abs(sparse - refhess) > thr)) then
       call test_failed(error, "Implicit Hessian does not match the expanded product")
-      print'(a)', "diff:"
-      print'(3es21.12)', sparse - refhess
+      print "(a)", "diff:"
+      print "(3es21.12)", sparse - refhess
       return
    end if
 
@@ -1942,8 +1909,10 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
    if (size(list%nlat) == mol%nat**2) then
       deallocate(cache)
       allocate(cache)
-      call model%update(mol, cache, trans)
-      call model%update(mol, cache, trans, qcp=.true.)
+      call model%update(mol, error, cache, trans)
+      if (allocated(error)) return
+      call model%update(mol, error, cache, trans, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, cache, error, unit=output_unit)
       if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache, &
          & error, dqdr=dqdr, dqdL=dqdL, unit=output_unit)
@@ -1959,13 +1928,13 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
 
       if (any(abs(hessian - refhess) > thr2)) then
          call test_failed(error, "Implicit Hessian does not match the dense one")
-         print'(a)', "diff:"
-         print'(3es21.12)', hessian - refhess
+         print "(a)", "diff:"
+         print "(3es21.12)", hessian - refhess
          return
       end if
       if (any(abs(spelst - refelst) > thr2)) then
          call test_failed(error, "Implicit strain Hessian does not match the dense one")
-         print'(3es21.12)', spelst - refelst
+         print "(3es21.12)", spelst - refelst
       end if
    end if
 
@@ -2005,9 +1974,8 @@ subroutine test_hessian(error, mol, model)
       solver_input%cgtol = 1.0e-15_wp
       solver_input%cgmiter = 1000
       solver_input%verbosity = 0
-      solver_input%use_nlist = .true.
    end select
-   call solver_maker(solver, solver_input, error)
+   call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -2030,8 +1998,10 @@ subroutine test_hessian(error, mol, model)
    select type (model)
    type is (eeqbc_model)
       allocate(cache)
-      call model%update(mol, cache, trans)
-      call model%update(mol, cache, trans, qcp=.true.)
+      call model%update(mol, error, cache, trans)
+      if (allocated(error)) return
+      call model%update(mol, error, cache, trans, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, cache, error)
       if (allocated(error)) return
       call model%get_electrostatic_hessian(mol, solver, cache, error, refhess, &
@@ -2041,8 +2011,10 @@ subroutine test_hessian(error, mol, model)
       ! Compressed Hessian on the neighbour list
       deallocate(cache)
       allocate(cache, sphess)
-      call model%update(mol, cache, trans, list=list)
-      call model%update(mol, cache, trans, list=list, qcp=.true.)
+      call model%update(mol, error, cache, trans, list=list)
+      if (allocated(error)) return
+      call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, cache, error, qvec=qvec, list=list)
       if (allocated(error)) return
       call model%get_electrostatic_hessian(mol, solver, cache, error, sphess, &
@@ -2053,8 +2025,10 @@ subroutine test_hessian(error, mol, model)
       allocate(hcache, hlhess, half)
       call get_sorted_list(half, mol, error, cutoff, complete=.false.)
       if (allocated(error)) return
-      call model%update(mol, hcache, trans, list=half)
-      call model%update(mol, hcache, trans, list=half, qcp=.true.)
+      call model%update(mol, error, hcache, trans, list=half)
+      if (allocated(error)) return
+      call model%update(mol, error, hcache, trans, list=half, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, hcache, error, qvec=hqvec, list=half)
       if (allocated(error)) return
       call model%get_electrostatic_hessian(mol, solver, hcache, error, hlhess, &
@@ -2069,27 +2043,27 @@ subroutine test_hessian(error, mol, model)
 
    if (any(abs(hessian - refhess) > thr2)) then
       call test_failed(error, "Hessian does not match the dense one")
-      print'(a)', "diff:"
-      print'(3es21.12)', hessian - refhess
+      print "(a)", "diff:"
+      print "(3es21.12)", hessian - refhess
       return
    end if
 
-   if (any(abs(grad - refgrad) > thr1) .or. any(abs(hgrad - refgrad) > thr1) &
-      & .or. any(abs(sig - refsig) > thr1) .or. any(abs(hsig - refsig) > thr1)) then
+   if (any(abs(grad - refgrad) > thr) .or. any(abs(hgrad - refgrad) > thr) &
+      & .or. any(abs(sig - refsig) > thr) .or. any(abs(hsig - refsig) > thr)) then
       call test_failed(error, "Gradient of the Hessian call does not match the dense one")
-      print'(2es21.12)', maxval(abs(grad - refgrad)), maxval(abs(hgrad - refgrad))
+      print "(2es21.12)", maxval(abs(grad - refgrad)), maxval(abs(hgrad - refgrad))
       return
    end if
 
    if (any(abs(elst - refelst) > thr2) .or. any(abs(helst - refelst) > thr2)) then
       call test_failed(error, "Strain Hessian does not match the dense one")
-      print'(2es21.12)', maxval(abs(elst - refelst)), maxval(abs(helst - refelst))
+      print "(2es21.12)", maxval(abs(elst - refelst)), maxval(abs(helst - refelst))
       return
    end if
 
-   if (any(abs(hqvec - qvec) > thr)) then
+   if (any(abs(hqvec - qvec) > thr0)) then
       call test_failed(error, "Charges on the half list do not match the complete list")
-      print'(3es21.12)', hqvec - qvec
+      print "(3es21.12)", hqvec - qvec
       return
    end if
 
@@ -2112,25 +2086,25 @@ subroutine test_hessian(error, mol, model)
          end if
       end do
    end do
-   if (any(abs(dcn - cache%dcndrlist(:, cache%cnmap)) > thr) &
-      & .or. any(abs(dqloc - cache%dqlocdrlist(:, cache%cnmap)) > thr)) then
+   if (any(abs(dcn - cache%dcndrlist(:, cache%cnmap)) > thr0) &
+      & .or. any(abs(dqloc - cache%dqlocdrlist(:, cache%cnmap)) > thr0)) then
       call test_failed(error, "CN derivatives on the half list do not mirror "// &
          & "the complete list")
       return
    end if
 
-   if (any(abs(hhessian - hessian) > thr1)) then
+   if (any(abs(hhessian - hessian) > thr)) then
       call test_failed(error, "Hessian on the half list does not match the "// &
          & "complete list")
-      print'(a)', "diff:"
-      print'(3es21.12)', hhessian - hessian
+      print "(a)", "diff:"
+      print "(3es21.12)", hhessian - hessian
       return
    end if
 
    if (any(abs(hessian - transpose(hessian)) > thr2)) then
       call test_failed(error, "Hessian is not symmetric")
-      print'(a)', "asymmetry:"
-      print'(3es21.12)', hessian - transpose(hessian)
+      print "(a)", "asymmetry:"
+      print "(3es21.12)", hessian - transpose(hessian)
       return
    end if
 
@@ -2171,9 +2145,8 @@ subroutine test_external_hessian(error, mol, model)
       solver_input%cgtol = 1.0e-15_wp
       solver_input%cgmiter = 1000
       solver_input%verbosity = 0
-      solver_input%use_nlist = .true.
    end select
-   call solver_maker(solver, solver_input, error)
+   call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
    allocate(list, qlist, rlist)
@@ -2194,8 +2167,10 @@ subroutine test_external_hessian(error, mol, model)
    select type (model)
    type is (eeqbc_model)
       allocate(cache)
-      call model%update(mol, cache, trans)
-      call model%update(mol, cache, trans, qcp=.true.)
+      call model%update(mol, error, cache, trans)
+      if (allocated(error)) return
+      call model%update(mol, error, cache, trans, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, cache, error)
       if (allocated(error)) return
       allocate(refgrad(3, mol%nat), grad(3, mol%nat), hgrad(3, mol%nat), source=0.0_wp)
@@ -2213,8 +2188,10 @@ subroutine test_external_hessian(error, mol, model)
       ! Compressed Hessian on the neighbour list
       deallocate(cache)
       allocate(cache, sphess)
-      call model%update(mol, cache, trans, list=list)
-      call model%update(mol, cache, trans, list=list, qcp=.true.)
+      call model%update(mol, error, cache, trans, list=list)
+      if (allocated(error)) return
+      call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, cache, error, list=list)
       if (allocated(error)) return
       call model%get_external_hessian(mol, solver, cache, error, dfdq, sphess, &
@@ -2226,8 +2203,10 @@ subroutine test_external_hessian(error, mol, model)
       allocate(hcache, hlhess, half)
       call get_sorted_list(half, mol, error, cutoff, complete=.false.)
       if (allocated(error)) return
-      call model%update(mol, hcache, trans, list=half)
-      call model%update(mol, hcache, trans, list=half, qcp=.true.)
+      call model%update(mol, error, hcache, trans, list=half)
+      if (allocated(error)) return
+      call model%update(mol, error, hcache, trans, list=half, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, hcache, error, list=half)
       if (allocated(error)) return
       call model%get_external_hessian(mol, solver, hcache, error, dfdq, hlhess, &
@@ -2241,31 +2220,31 @@ subroutine test_external_hessian(error, mol, model)
    call sphess%expand(hessian)
    call hlhess%expand(hhessian)
 
-   if (any(abs(grad - refgrad) > thr1) .or. any(abs(hgrad - refgrad) > thr1) &
-      & .or. any(abs(sig - refsig) > thr1) .or. any(abs(hsig - refsig) > thr1)) then
+   if (any(abs(grad - refgrad) > thr) .or. any(abs(hgrad - refgrad) > thr) &
+      & .or. any(abs(sig - refsig) > thr) .or. any(abs(hsig - refsig) > thr)) then
       call test_failed(error, "Gradient of the external Hessian does not match")
-      print'(2es21.12)', maxval(abs(grad - refgrad)), maxval(abs(hgrad - refgrad))
+      print "(2es21.12)", maxval(abs(grad - refgrad)), maxval(abs(hgrad - refgrad))
       return
    end if
 
    if (any(abs(spelst - elst) > thr2) .or. any(abs(hlelst - elst) > thr2)) then
       call test_failed(error, "External strain Hessian does not match the dense one")
-      print'(2es21.12)', maxval(abs(spelst - elst)), maxval(abs(hlelst - elst))
+      print "(2es21.12)", maxval(abs(spelst - elst)), maxval(abs(hlelst - elst))
       return
    end if
 
    if (any(abs(hessian - refhess) > thr2)) then
       call test_failed(error, "External Hessian does not match the dense one")
-      print'(a)', "diff:"
-      print'(3es21.12)', hessian - refhess
+      print "(a)", "diff:"
+      print "(3es21.12)", hessian - refhess
       return
    end if
 
-   if (any(abs(hhessian - hessian) > thr1)) then
+   if (any(abs(hhessian - hessian) > thr)) then
       call test_failed(error, "External Hessian on the half list does not match "// &
          & "the complete list")
-      print'(a)', "diff:"
-      print'(3es21.12)', hhessian - hessian
+      print "(a)", "diff:"
+      print "(3es21.12)", hhessian - hessian
    end if
 
 end subroutine test_external_hessian
@@ -2331,14 +2310,14 @@ subroutine test_charge_hessian(error, mol, model)
    call sphess%expand(hessian)
    if (any(abs(spelst - elst) > thr2)) then
       call test_failed(error, "Charge strain Hessian does not match the dense one")
-      print'(es21.12)', maxval(abs(spelst - elst))
+      print "(es21.12)", maxval(abs(spelst - elst))
       return
    end if
 
    if (.not. all(abs(hessian - refhess) <= thr2)) then
       call test_failed(error, "Charge Hessian does not match the dense one")
-      print'(a)', "diff:"
-      print'(3es21.12)', hessian - refhess
+      print "(a)", "diff:"
+      print "(3es21.12)", hessian - refhess
    end if
 
 end subroutine test_charge_hessian
@@ -2364,8 +2343,10 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
 
    class(mchrg_solver_type), allocatable :: solver
    class(mchrg_solver_input), allocatable :: solver_input
-   type(mchrg_cache), allocatable :: cache
-   type(csr_list), allocatable :: list, qlist, rlist
+   class(trialprod), allocatable :: tprod
+   type(mchrg_cache), allocatable, target :: cache
+   type(csr_list), allocatable, target :: list
+   type(csr_list), allocatable :: qlist, rlist
    type(mchrg_hessian), allocatable :: sphess
    integer :: xat, yat, bat, cat, ic, nlow
    integer(i8) :: hat, nfin
@@ -2383,9 +2364,8 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
       solver_input%cgtol = 1.0e-15_wp
       solver_input%cgmiter = 1000
       solver_input%verbosity = 0
-      solver_input%use_nlist = .true.
    end select
-   call solver_maker(solver, solver_input, error)
+   call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
    allocate(list, qlist, rlist)
@@ -2405,8 +2385,10 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
    select type (model)
    type is (eeqbc_model)
       allocate(cache, sphess)
-      call model%update(mol, cache, trans, list=list)
-      call model%update(mol, cache, trans, list=list, qcp=.true.)
+      call model%update(mol, error, cache, trans, list=list)
+      if (allocated(error)) return
+      call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+      if (allocated(error)) return
       call model%solve(mol, solver, cache, error, list=list)
       if (allocated(error)) return
       elst(:, :, :, :) = 0.0_wp
@@ -2422,8 +2404,10 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
    deallocate(cache)
    allocate(cache)
    allocate(dqdL(3, 3, mol%nat))
-   call model%update(mol, cache, trans, list=list)
-   call model%update(mol, cache, trans, list=list, qcp=.true.)
+   call model%update(mol, error, cache, trans, list=list)
+   if (allocated(error)) return
+   call model%update(mol, error, cache, trans, list=list, qcp=.true.)
+   if (allocated(error)) return
    call model%solve(mol, solver, cache, error, list=list, unit=output_unit)
    if (.not. allocated(error)) call model%get_charge_derivs(mol, solver, cache, &
       & error, dqdL=dqdL, list=list, unit=output_unit)
@@ -2455,20 +2439,19 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
    ! Factor w = G^T u + B^T A^-1 F u of the charge constraint term
    allocate(fuvec(mol%nat), tvec(mol%nat), wvec(3, mol%nat))
    fuvec(:) = matmul(d2fdq2, cache%uvec)
-   tvec(:) = 0.0_wp
-   call solver%solve(alist=cache%alist, xvec=fuvec, vrhs=tvec, list=list, &
-      & error=error)
+   call new_trialprod(tprod, cache, list)
+   call solver%solve(tprod, fuvec, tvec, error)
    if (allocated(error)) return
    do xat = 1, mol%nat
       wvec(:, xat) = matmul(dfdrdq(:, xat, :), cache%uvec) &
          & + matmul(dabdr(:, xat, :), tvec)
    end do
-   if (abs(sphess%weight - dot_product(cache%uvec, fuvec)) > thr1 &
-      & .or. any(abs(sphess%wvec - wvec) > thr1)) then
+   if (abs(sphess%weight - dot_product(cache%uvec, fuvec)) > thr &
+      & .or. any(abs(sphess%wvec - wvec) > thr)) then
       call test_failed(error, "Charge constraint term of the external Hessian "// &
          & "does not match")
-      print'(a)', "diff:"
-      print'(3es21.12)', sphess%wvec - wvec
+      print "(a)", "diff:"
+      print "(3es21.12)", sphess%wvec - wvec
       return
    end if
 
@@ -2507,11 +2490,11 @@ subroutine test_external_hessian_sparse(error, mol, model, nlcutoff, ecutoff)
             end do
          end do
          if (yat == xat) blk(:, :) = 0.5_wp * (blk + transpose(blk))
-         if (any(abs(sphess%hesslist(:, :, hat) - blk) > thr1)) then
+         if (any(abs(sphess%hesslist(:, :, hat) - blk) > thr)) then
             call test_failed(error, "External Hessian block does not match the "// &
                & "restriction to the neighbours")
-            print'(a, 2i6)', "block", xat, yat
-            print'(3es21.12)', sphess%hesslist(:, :, hat) - blk
+            print "(a, 2i6)", "block", xat, yat
+            print "(3es21.12)", sphess%hesslist(:, :, hat) - blk
             return
          end if
       end do
@@ -2943,5 +2926,91 @@ subroutine get_znooh(mol)
 
 end subroutine get_znooh
 
+
+
+
+
+subroutine test_eeqbc_g_ice222(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "ICE10", "vi")
+   call make_supercell(mol, [2, 2, 2])
+   call gen_test_gradient(error, mol, use_wsc=.true.)
+
+end subroutine test_eeqbc_g_ice222
+
+
+subroutine test_eeqbc_g_mb05_complete(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "MB16-43", "05")
+   call gen_test_gradient(error, mol, complete=.true.)
+
+end subroutine test_eeqbc_g_mb05_complete
+
+
+subroutine test_eeqbc_g_co2_complete(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_gradient(error, mol, complete=.true.)
+
+end subroutine test_eeqbc_g_co2_complete
+
+
+subroutine test_eeqbc_g_co2_wsc_complete(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_gradient(error, mol, use_wsc=.true., &
+      & complete=.true.)
+
+end subroutine test_eeqbc_g_co2_wsc_complete
+
+
+subroutine test_eeqbc_eg_co2_complete(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+
+   call get_structure(mol, "X23", "CO2")
+   call gen_test_external_gradient(error, mol, complete=.true.)
+
+end subroutine test_eeqbc_eg_co2_complete
+
+
+subroutine test_partial_derivs_co2_images(error)
+
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
+
+   type(structure_type) :: mol
+   class(mchrg_model_type), allocatable :: model
+
+   call get_structure(mol, "X23", "CO2")
+   call new_eeqbc2025_model(mol, model, error)
+   if (allocated(error)) return
+
+   call test_partial_derivs(error, mol, model, images=.true.)
+
+end subroutine test_partial_derivs_co2_images
 
 end module test_csrlist

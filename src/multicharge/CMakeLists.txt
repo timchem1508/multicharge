@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+add_subdirectory("ewald")
 add_subdirectory("model")
 add_subdirectory("param")
 add_subdirectory("solver")
@@ -26,14 +27,14 @@ list(
   "${dir}/ewald.f90"
   "${dir}/hessian.f90"
   "${dir}/lapack.F90"
+  "${dir}/lattice.f90"
   "${dir}/linal.f90"
   "${dir}/model.f90"
   "${dir}/ncoord.f90"
   "${dir}/output.f90"
   "${dir}/param.f90"
-  "${dir}/version.f90"
-  "${dir}/wignerseitz.f90"
   "${dir}/solver.f90"
+  "${dir}/version.f90"
 )
 
 set(srcs "${srcs}" PARENT_SCOPE)

@@ -14,66 +14,65 @@
 ! limitations under the License.
 
 !> @file multicharge/solver/type.f90
-!> Provides a general base class for the linear system solvers.
+!> Provides a general base class for the linear system solvers
 
+!> Base types for the linear system solvers
 module multicharge_solver_type
    use mctc_env, only : error_type, wp
-   use mctc_csrlist, only : csr_list
+   use multicharge_solver_trialprod, only : trialprod
    implicit none
    private
 
    public :: mchrg_solver_type, mchrg_solver_input
 
+
    !> Abstract base type for multicharge solvers
    type, abstract :: mchrg_solver_type
-      !> Whether the solver requires a positive-definite matrix
-      logical, allocatable :: need_pos_def
+      !> Whether the solver requires the unconstrained systems instead of the bordered one
+      logical :: need_uncons = .false.
+      !> Output verbosity
+      integer :: verbosity
+      !> Output unit
+      integer :: unit
    contains
-
       !> Solve the linear system
       procedure(solve), deferred :: solve
-
    end type mchrg_solver_type
+
 
    abstract interface
       !> Solve the linear system of equations
-      subroutine solve(self, amat, alist, xvec, vrhs, ainv, cpq, list, new_unit, error)
-         import :: mchrg_solver_type, error_type, wp, csr_list
+      subroutine solve(self, tprod, xvec, vrhs, error, ainv)
+         import :: mchrg_solver_type, trialprod, error_type, wp
 
          !> Solver instance
          class(mchrg_solver_type), intent(in) :: self
 
-         !> Dense coefficient matrix of the linear system
-         real(wp), intent(in), optional :: amat(:, :)
-
-         !> Coefficient matrix values in compressed-row storage
-         real(wp), intent(in), optional :: alist(:)
+         !> Trial product operator, the leading size(xvec) block of its matrix is solved
+         class(trialprod), intent(in) :: tprod
 
          !> Right-hand side vector
          real(wp), intent(in) :: xvec(:)
 
-         !> On input: initial guess; on output: solution
-         real(wp), intent(inout), contiguous :: vrhs(:)
-
-         !> Inverse matrix
-         real(wp), intent(out), optional :: ainv(:, :)
-
-         !> Flag for coupled-perturbed equations
-         logical, intent(in), optional :: cpq
-
-         !> Optional neighborlist representation of the matrix
-         type(csr_list), intent(in), optional :: list
-
-         !> Output unit
-         integer, intent(in), optional :: new_unit
+         !> Solution vector
+         real(wp), intent(out), contiguous :: vrhs(:)
 
          !> Error handling
          type(error_type), allocatable, intent(out) :: error
+
+         !> Inverse matrix
+         real(wp), intent(out), optional :: ainv(:, :)
       end subroutine solve
    end interface
 
+
    !> Abstract base type for solver configuration
    type, abstract :: mchrg_solver_input
+      !> Output verbosity
+      integer, allocatable :: verbosity
+      !> Output unit
+      integer, allocatable :: unit
    end type mchrg_solver_input
+
 
 end module multicharge_solver_type

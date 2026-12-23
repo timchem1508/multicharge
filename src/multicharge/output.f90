@@ -55,7 +55,7 @@ subroutine write_ascii_model(unit, mol, model, verbosity, timer)
    integer :: isp
    real(wp), parameter :: sqrt2pi = sqrt(2.0_wp/pi)
 
-   write(unit, '(a, ":")') "Charge model parameter"
+   write(unit, '(a, ":")') model%label//" charge model parameters"
    write(unit, '(54("-"))')
    write(unit, '(a4,5x,*(1x,a10))') "Z", "chi/Eh", "kcn_chi/Eh", "eta/Eh", "rad/AA"
    write(unit, '(54("-"))')
@@ -578,8 +578,8 @@ end function digit
 
 
 !> Write computed properties as a JSON object
-subroutine json_results(unit, indentation, energy, gradient, dqdr, charges, cn, cache, &
-   & list)
+subroutine json_results(unit, indentation, energy, gradient, dqdr, dqdL, charges, &
+   & cn, cache, list)
 
    !> Unit for output
    integer, intent(in) :: unit
@@ -595,6 +595,9 @@ subroutine json_results(unit, indentation, energy, gradient, dqdr, charges, cn, 
 
    !> Derivative of the partial charges w.r.t. the Cartesian coordinates
    real(wp), intent(in), optional :: dqdr(:, :, :)
+
+   !> Derivative of the partial charges w.r.t. strain deformations
+   real(wp), intent(in), optional :: dqdL(:, :, :)
 
    !> Atomic partial charges
    real(wp), intent(in), optional :: charges(:)
@@ -651,6 +654,13 @@ subroutine json_results(unit, indentation, energy, gradient, dqdr, charges, cn, 
          array = reshape(dqdr, [size(dqdr)])
          call write_json_array(unit, array, indent)
       end if
+   end if
+   if (present(dqdL)) then
+      write(unit, '(",")', advance='no')
+      if (allocated(indent)) write(unit, '(/,a)', advance='no') repeat(indent, 1)
+      write(unit, jsonkey, advance='no') 'dq/dL'
+      array = reshape(dqdL, [size(dqdL)])
+      call write_json_array(unit, array, indent)
    end if
    if (present(charges)) then
       write(unit, '(",")', advance='no')

@@ -21,7 +21,7 @@ module multicharge
       & get_electrostatic_hessian
    use multicharge_hessian, only : mchrg_hessian, hess_index, new_hessian_blocks
    use multicharge_model, only : mchrg_model_type
-   use multicharge_model_cache, only : mchrg_cache
+   use multicharge_model_cache, only : mchrg_cache, wipe_cache
    use multicharge_output, only : write_ascii_model, write_ascii_properties, &
       & write_ascii_results
    use multicharge_param, only : new_eeq2019_model, new_eeqbc2025_model, mchrg_model

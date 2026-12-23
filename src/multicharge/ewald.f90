@@ -13,209 +13,336 @@
 ! See the License for the specific language governing permissions and
 ! limitations under the License.
 
-!> Determination of the optimal splitting parameter for the Ewald summation
+!> @dir multicharge/ewald
+!> Contains the 1D, 2D, and 3D periodic Ewald summation implementations
+!>
+!> The 1D and 2D Ewald decompositions follow:
+!> - F. Nestler and D. Potts, *Fast Ewald summation under 2d- and 1d-periodic
+!>   boundary conditions based on NFFTs*, Proc. Sampling Theory and Applications
+!>   (SampTA), 329-332 (2013).
+!> - F. Nestler, M. Pippig, and D. Potts, *Fast Ewald summation based on NFFT with
+!>   mixed periodicity*, J. Comput. Phys. **285**, 280-315 (2015),
+!>   DOI: [10.1016/j.jcp.2014.12.052](https://dx.doi.org/10.1016/j.jcp.2014.12.052).
+!> This implementation evaluates their 1D and 2D Ewald formulations by direct
+!> lattice summation within tolerance-derived cutoff spheres.
+
+!> @file multicharge/ewald.f90
+!> Provides the periodic Ewald summation interface
+
+!> Ewald splitting parameter, lattice translations and reciprocal-space kernels
+!> for 1D, 2D, and 3D periodic boundary conditions
 module multicharge_ewald
-   use mctc_env, only : wp
-   use mctc_io_constants, only : pi
-   use mctc_io_math, only : matdet_3x3, matinv_3x3
+   use mctc_env, only : error_type, wp
+   use mctc_io, only : structure_type
+   use multicharge_ewald_cutoff, only : get_alpha, get_ewald_geometry, &
+      & get_ewald_trans
+   use multicharge_ewald_pbc1d, only : get_amat_rec_1d, get_damat_rec_1d, &
+      & get_hess_rec_1d, get_strain_hess_rec_1d
+   use multicharge_ewald_pbc2d, only : get_amat_rec_2d, get_damat_rec_2d, &
+      & get_hess_rec_2d, get_strain_hess_rec_2d
+   use multicharge_ewald_pbc3d, only : get_rec_weights, get_amat_rec_3d, &
+      & get_damat_rec_3d, get_hess_rec_3d, add_strain_hess_rec_3d
+   use multicharge_lattice, only : get_pair_extent
    implicit none
    private
 
-   public :: get_alpha
+   public :: ewald_data, ewald_work, get_alpha, get_ewald_setup
+   public :: prepare_amat_rec, prepare_damat_rec, prepare_hess_rec
+   public :: get_amat_rec, get_damat_rec, get_hess_rec, add_strain_hess_rec
 
-   real(wp), parameter :: twopi = 2 * pi
-   real(wp), parameter :: eps = sqrt(epsilon(0.0_wp))
+   !> Geometry and translations, valid until the next structure update.
+   type :: ewald_data
 
-   abstract interface
-      !> Returns the max. value of a term in the reciprocal space part of the Ewald
-      !> summation for a given vector length.
-      pure function get_rec_term_gen(gg, alpha, vol) result(gTerm)
-         import :: wp
+      !> Number of active periodic dimensions; zero for nonperiodic structures
+      integer :: ndim = 0
 
-         !> Length of the reciprocal space vector
-         real(wp), intent(in) :: gg
+      !> Lattice covolume: length (1D), area (2D), or volume (3D)
+      real(wp) :: covolume = 0.0_wp
 
-         !> Parameter of the Ewald summation
-         real(wp), intent(in) :: alpha
+      !> Unit wire direction (1D) or slab normal (2D)
+      real(wp) :: axis_vec(3) = 0.0_wp
 
-         !> Volume of the real space unit cell
-         real(wp), intent(in) :: vol
+      !> Ewald splitting parameter
+      real(wp) :: alpha = 0.0_wp
 
-         !> Reciprocal term
-         real(wp) :: gTerm
+      !> Direct-space lattice translations
+      real(wp), allocatable :: dtrans(:, :)
 
-      end function get_rec_term_gen
-   end interface
+      !> Half-space reciprocal lattice vectors
+      real(wp), allocatable :: rtrans(:, :)
+
+   end type ewald_data
+
+   !> Per-evaluation reciprocal-space workspace
+   type :: ewald_work
+      private
+
+      !> Scalar 3D reciprocal-space weights
+      real(wp), allocatable :: weight(:)
+
+      !> 3D reciprocal-space strain tensors
+      real(wp), allocatable :: strain(:, :, :)
+
+      !> 3D reciprocal-space Hessian tensors
+      real(wp), allocatable :: hess(:, :, :)
+
+   end type ewald_work
+
+   real(wp), parameter :: zero(3) = 0.0_wp
 
 
 contains
 
 
-!> Determine the optimal Ewald splitting parameter for a given lattice
-subroutine get_alpha(lattice, alpha)
+!> Prepare periodic Ewald geometry, splitting parameter, and converged lattice translations
+subroutine get_ewald_setup(mol, gam, ewald, error)
 
-   !> Lattice vectors
-   real(wp), intent(in) :: lattice(:, :)
+   !> Molecular structure data
+   type(structure_type), intent(in) :: mol
 
-   !> Optimal Ewald splitting parameter
-   real(wp), intent(out) :: alpha
+   !> Smallest Gaussian charge exponent of all pairs
+   real(wp), intent(in) :: gam
 
-   real(wp) :: vol, rec_lat(3, 3)
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(out) :: ewald
 
-   vol = abs(matdet_3x3(lattice))
-   rec_lat = twopi*transpose(matinv_3x3(lattice))
+   !> Error handling
+   type(error_type), allocatable, intent(out) :: error
 
-   call search_alpha(lattice, rec_lat, vol, eps, alpha)
+   real(wp) :: rmax
 
-end subroutine get_alpha
+   call get_ewald_geometry(mol%periodic, mol%lattice, ewald%ndim, &
+      & ewald%covolume, ewald%axis_vec, error)
+   if (allocated(error)) return
+
+   call get_alpha(mol%periodic, mol%lattice, ewald%alpha, error)
+   if (allocated(error)) return
+
+   call get_pair_extent(mol, rmax, error)
+   if (allocated(error)) return
+
+   call get_ewald_trans(mol%periodic, mol%lattice, ewald%alpha, gam, &
+      & rmax, ewald%dtrans, ewald%rtrans, error)
+
+end subroutine get_ewald_setup
 
 
-!> Get optimal alpha-parameter for the Ewald summation by finding alpha, where
-!> decline of real and reciprocal part of Ewald are equal.
-subroutine search_alpha(lattice, rec_lat, volume, tolerance, alpha)
+!> Prepare reciprocal workspace and self-potential for Coulomb matrix assembly
+pure subroutine prepare_amat_rec(ewald, work, rself)
 
-   !> Lattice vectors
-   real(wp), intent(in) :: lattice(:, :)
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
 
-   !> Reciprocal vectors
-   real(wp), intent(in) :: rec_lat(:, :)
+   !> Per-evaluation reciprocal-space workspace
+   type(ewald_work), intent(out) :: work
 
-   !> Volume of the unit cell
-   real(wp), intent(in) :: volume
+   !> Reciprocal-space self-potential at zero displacement
+   real(wp), intent(out) :: rself
 
-   !> Tolerance for difference in real and rec. part
-   real(wp), intent(in) :: tolerance
+   if (ewald%ndim == 3) then
+      call get_rec_weights(ewald%covolume, ewald%alpha, ewald%rtrans, &
+         & weight=work%weight)
+      rself = sum(work%weight)
+   else
+      call get_amat_rec(ewald, work, zero, rself)
+   end if
 
-   !> Optimal alpha
-   real(wp), intent(out) :: alpha
+end subroutine prepare_amat_rec
 
-   real(wp) :: alpl, alpr, rlen, dlen, diff
-   real(wp), parameter :: alpha0 = 1.0e-8_wp
-   integer, parameter :: niter = 30
-   integer :: ibs, stat
 
-   rlen = sqrt(minval(sum(rec_lat(:, :)**2, dim=1)))
-   dlen = sqrt(minval(sum(lattice(:, :)**2, dim=1)))
+!> Prepare reciprocal workspace and self-strain for derivative assembly
+pure subroutine prepare_damat_rec(ewald, work, ds_self)
 
-   stat = 0
-   alpha = alpha0
-   diff = rec_dir_diff(alpha, get_rec_term_3d, rlen, dlen, volume)
-   do while (diff < -tolerance .and. alpha <= huge(1.0_wp))
-      alpha = 2.0_wp * alpha
-      diff = rec_dir_diff(alpha, get_rec_term_3d, rlen, dlen, volume)
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Per-evaluation reciprocal-space workspace
+   type(ewald_work), intent(out) :: work
+
+   !> Reciprocal-space self-strain tensor at zero displacement
+   real(wp), intent(out) :: ds_self(3, 3)
+
+   real(wp) :: dg(3)
+
+   if (ewald%ndim == 3) then
+      call get_rec_weights(ewald%covolume, ewald%alpha, ewald%rtrans, &
+         & weight=work%weight, strain=work%strain)
+      ds_self = sum(work%strain, dim=3)
+   else
+      call get_damat_rec(ewald, work, zero, dg, ds_self)
+   end if
+
+end subroutine prepare_damat_rec
+
+
+!> Prepare reciprocal workspace for Hessian assembly
+pure subroutine prepare_hess_rec(ewald, work)
+
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Per-evaluation reciprocal-space workspace
+   type(ewald_work), intent(out) :: work
+
+   if (ewald%ndim == 3) then
+      call get_rec_weights(ewald%covolume, ewald%alpha, ewald%rtrans, &
+         & hess=work%hess)
+   end if
+
+end subroutine prepare_hess_rec
+
+
+!> Reciprocal-space Coulomb matrix element contribution
+pure subroutine get_amat_rec(ewald, work, rij, amat)
+
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Prepared reciprocal-space workspace
+   type(ewald_work), intent(in) :: work
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: rij(3)
+
+   !> Reciprocal-space Coulomb matrix element contribution
+   real(wp), intent(out) :: amat
+
+   select case (ewald%ndim)
+   case (1)
+      call get_amat_rec_1d(rij, ewald%alpha, ewald%covolume, ewald%axis_vec, &
+         & ewald%rtrans, amat)
+   case (2)
+      call get_amat_rec_2d(rij, ewald%alpha, ewald%covolume, ewald%axis_vec, &
+         & ewald%rtrans, amat)
+   case (3)
+      call get_amat_rec_3d(rij, ewald%rtrans, work%weight, amat)
+   case default
+      amat = 0.0_wp
+   end select
+
+end subroutine get_amat_rec
+
+
+!> Reciprocal-space position and strain derivative contributions
+pure subroutine get_damat_rec(ewald, work, rij, dg, ds)
+
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Prepared reciprocal-space workspace
+   type(ewald_work), intent(in) :: work
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: rij(3)
+
+   !> Position derivative contribution
+   real(wp), intent(out) :: dg(3)
+
+   !> Strain derivative contribution
+   real(wp), intent(out) :: ds(3, 3)
+
+   select case (ewald%ndim)
+   case (1)
+      call get_damat_rec_1d(rij, ewald%alpha, ewald%covolume, ewald%axis_vec, &
+         & ewald%rtrans, dg, ds)
+   case (2)
+      call get_damat_rec_2d(rij, ewald%alpha, ewald%covolume, ewald%axis_vec, &
+         & ewald%rtrans, dg, ds)
+   case (3)
+      call get_damat_rec_3d(rij, ewald%rtrans, work%weight, work%strain, dg, ds)
+   case default
+      dg = 0.0_wp
+      ds = 0.0_wp
+   end select
+
+end subroutine get_damat_rec
+
+
+!> Reciprocal-space pair Hessian block contribution
+pure subroutine get_hess_rec(ewald, work, rij, rbox)
+
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Prepared reciprocal-space workspace
+   type(ewald_work), intent(in) :: work
+
+   !> Interatomic displacement vector
+   real(wp), intent(in) :: rij(3)
+
+   !> Reciprocal-space Hessian block
+   real(wp), intent(out) :: rbox(3, 3)
+
+   select case (ewald%ndim)
+   case (1)
+      call get_hess_rec_1d(rij, ewald%alpha, ewald%covolume, ewald%axis_vec, &
+         & ewald%rtrans, rbox)
+   case (2)
+      call get_hess_rec_2d(rij, ewald%alpha, ewald%covolume, ewald%axis_vec, &
+         & ewald%rtrans, rbox)
+   case (3)
+      call get_hess_rec_3d(rij, ewald%rtrans, work%hess, rbox)
+   case default
+      rbox = 0.0_wp
+   end select
+
+end subroutine get_hess_rec
+
+
+!> Second strain derivative of the reciprocal-space part of sum_ij left_i A_ij right_j,
+!> including the terms i = j
+subroutine add_strain_hess_rec(ewald, xyz, left, right, elst)
+
+   !> Prepared periodic Ewald geometry and lattice translations
+   type(ewald_data), intent(in) :: ewald
+
+   !> Cartesian coordinates of all atoms
+   real(wp), intent(in) :: xyz(:, :)
+
+   !> Left atomic weights
+   real(wp), intent(in) :: left(:)
+
+   !> Right atomic weights
+   real(wp), intent(in) :: right(:)
+
+   !> Second strain derivative, element (a, b, c, d) belongs to eps_ab and eps_cd
+   real(wp), intent(inout) :: elst(:, :, :, :)
+
+   integer :: iat, jat, nat
+   real(wp) :: weight, rij(3), tmp(3, 3, 3, 3), elst_local(3, 3, 3, 3)
+
+   if (ewald%ndim == 3) then
+      call add_strain_hess_rec_3d(xyz, ewald%covolume, ewald%alpha, ewald%rtrans, &
+         & left, right, elst)
+      return
+   end if
+   if (ewald%ndim == 0) return
+
+   nat = size(xyz, 2)
+   elst_local(:, :, :, :) = 0.0_wp
+   !$omp parallel do default(none) schedule(runtime) &
+   !$omp shared(ewald, xyz, left, right, nat) private(iat, jat, weight, rij, tmp) &
+   !$omp reduction(+:elst_local)
+   do iat = 1, nat
+      do jat = 1, iat
+         rij = xyz(:, jat) - xyz(:, iat)
+         weight = left(iat) * right(jat) + left(jat) * right(iat)
+         if (iat == jat) weight = 0.5_wp * weight
+         select case (ewald%ndim)
+         case (1)
+            call get_strain_hess_rec_1d(rij, ewald%alpha, ewald%covolume, &
+               & ewald%axis_vec, ewald%rtrans, tmp)
+         case (2)
+            call get_strain_hess_rec_2d(rij, ewald%alpha, ewald%covolume, &
+               & ewald%axis_vec, ewald%rtrans, tmp)
+         end select
+         elst_local(:, :, :, :) = elst_local + weight * tmp
+      end do
    end do
-   if (alpha > huge(1.0_wp)) then
-      stat = 1
-   elseif (alpha == alpha0) then
-      stat = 2
-   end if
+   !$omp end parallel do
+   elst(:, :, :, :) = elst + elst_local
 
-   if (stat == 0) then
-      alpl = 0.5_wp * alpha
-      do while (diff < tolerance .and. alpha <= huge(1.0_wp))
-         alpha = 2.0_wp * alpha
-         diff = rec_dir_diff(alpha, get_rec_term_3d, rlen, dlen, volume)
-      end do
-      if (alpha > huge(1.0_wp)) then
-         stat = 3
-      end if
-   end if
-
-   if (stat == 0) then
-      alpr = alpha
-      alpha = (alpl + alpr) * 0.5_wp
-      ibs = 0
-      diff = rec_dir_diff(alpha, get_rec_term_3d, rlen, dlen, volume)
-      do while (abs(diff) > tolerance .and. ibs <= niter)
-         if (diff < 0) then
-            alpl = alpha
-         else
-            alpr = alpha
-         end if
-         alpha = (alpl + alpr) * 0.5_wp
-         diff = rec_dir_diff(alpha, get_rec_term_3d, rlen, dlen, volume)
-         ibs = ibs + 1
-      end do
-      if (ibs > niter) then
-         stat = 4
-      end if
-   end if
-
-   if (stat /= 0) then
-      alpha = 0.25_wp
-   end if
-
-end subroutine search_alpha
-
-
-!> Returns the difference in the decrease of the real and reciprocal parts of the
-!> Ewald sum. In order to make the real space part shorter than the reciprocal
-!> space part, the values are taken at different distances for the real and the
-!> reciprocal space parts.
-pure function rec_dir_diff(alpha, get_rec_term, rlen, dlen, volume) result(diff)
-
-   !> Parameter for the Ewald summation
-   real(wp), intent(in) :: alpha
-
-   !> Procedure pointer to reciprocal routine
-   procedure(get_rec_term_gen) :: get_rec_term
-
-   !> Length of the shortest reciprocal space vector in the sum
-   real(wp), intent(in) :: rlen
-
-   !> Length of the shortest real space vector in the sum
-   real(wp), intent(in) :: dlen
-
-   !> Volume of the real space unit cell
-   real(wp), intent(in) :: volume
-
-   !> Difference between changes in the two terms
-   real(wp) :: diff
-
-   diff = ((get_rec_term(4*rlen, alpha, volume) &
-   & - get_rec_term(5*rlen, alpha, volume))) &
-   & - (get_dir_term(2*dlen, alpha) - get_dir_term(3*dlen, alpha))
-
-end function rec_dir_diff
-
-
-!> Returns the max. value of a term in the real space part of the Ewald summation
-!> for a given vector length.
-pure function get_dir_term(rr, alpha) result(dval)
-
-   !> Length of the real space vector
-   real(wp), intent(in) :: rr
-
-   !> Parameter of the Ewald summation
-   real(wp), intent(in) :: alpha
-
-   !> Real space term
-   real(wp) :: dval
-
-   dval = erfc(alpha*rr)/rr
-
-end function get_dir_term
-
-
-!> Returns the max. value of a term in the reciprocal space part of the Ewald
-!> summation for a given vector length.
-pure function get_rec_term_3d(gg, alpha, vol) result(rval)
-
-   !> Length of the reciprocal space vector
-   real(wp), intent(in) :: gg
-
-   !> Parameter of the Ewald summation
-   real(wp), intent(in) :: alpha
-
-   !> Volume of the real space unit cell
-   real(wp), intent(in) :: vol
-
-   !> Reciprocal term
-   real(wp) :: rval
-
-   rval = 4.0_wp*pi*(exp(-0.25_wp*gg*gg/(alpha**2))/(vol*gg*gg))
-
-end function get_rec_term_3d
+end subroutine add_strain_hess_rec
 
 
 end module multicharge_ewald

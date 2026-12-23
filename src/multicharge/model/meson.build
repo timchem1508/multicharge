@@ -15,9 +15,9 @@
 
 
 srcs += files(
+  'cache.f90',
   'eeq.f90',
   'eeqbc.f90',
-  'type.F90',
   'hessian.f90',
-  'cache.f90',
+  'type.F90',
 )

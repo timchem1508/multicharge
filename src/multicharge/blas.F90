@@ -17,7 +17,7 @@
 #define IK i4
 #endif
 
-!> Interface to BLAS library for scalar vector, matrix-vector and matrix-matrix operations
+!> Interface to BLAS library for vector, matrix-vector and matrix-matrix operations
 module multicharge_blas
    use mctc_env, only : sp, dp, ik => IK
    implicit none
@@ -25,26 +25,32 @@ module multicharge_blas
 
    public :: dot, scal, axpy, symv, gemv, gemm
 
-   !> Constant times a vector plus a vector: y := a*x + y
+
+   !> Performs the vector operation
+   !>
+   !>    y := alpha*x + y,
+   !>
+   !> where alpha is a scalar and x and y are vectors.
    interface axpy
-      module procedure :: mchrg_axpy_rsp
-      module procedure :: mchrg_axpy_csp
-      module procedure :: mchrg_axpy_rdp
-      module procedure :: mchrg_axpy_cdp
+      module procedure :: mchrg_saxpy
+      module procedure :: mchrg_daxpy
    end interface axpy
 
-   !> Scales a vector by a constant: x := a*x
+   !> Performs the vector operation
+   !>
+   !>    x := alpha*x,
+   !>
+   !> where alpha is a scalar and x is a vector.
    interface scal
-      module procedure :: mchrg_scal_rsp
-      module procedure :: mchrg_scal_csp
-      module procedure :: mchrg_scal_rcsp
-      module procedure :: mchrg_scal_rdp
-      module procedure :: mchrg_scal_cdp
-      module procedure :: mchrg_scal_rcdp
+      module procedure :: mchrg_sscal
+      module procedure :: mchrg_dscal
    end interface scal
 
-   !> Computes the dot product of two vectors.
-   !> Returns: sum_i x_i * y_i
+   !> Forms the dot product of two vectors
+   !>
+   !>    x**T*y,
+   !>
+   !> where arrays of higher rank are treated as vectors.
    interface dot
       module procedure :: mchrg_sdot
       module procedure :: mchrg_ddot
@@ -58,7 +64,7 @@ module multicharge_blas
 
    !> Performs one of the matrix-vector operations
    !>
-   !>    y := alpha*A*x + beta*y,  or   y := alpha*A**T*x + beta*y,
+   !>    y := alpha*A*x + beta*y,   or   y := alpha*A**T*x + beta*y,
    !>
    !> where alpha and beta are scalars, x and y are vectors and A is an
    !> m by n matrix.
@@ -90,8 +96,8 @@ module multicharge_blas
    !>
    !>    C := alpha*B*A + beta*C,
    !>
-   !> where alpha and beta are scalars, A is a symmetric matrix and  B and
-   !> C are m by n matrices.
+   !> where alpha and beta are scalars,  A is a symmetric matrix and  B and
+   !> C are  m by n matrices.
    interface gemm
       module procedure :: mchrg_sgemm
       module procedure :: mchrg_dgemm
@@ -104,103 +110,59 @@ module multicharge_blas
    end interface gemm
 
 
-   !> Constant times a vector plus a vector (BLAS level 1).
+   !> Performs the vector operation
+   !>
+   !>    y := alpha*x + y,
+   !>
+   !> where alpha is a scalar and x and y are vectors.
    interface blas_axpy
-      pure subroutine saxpy(n, a, x, incx, y, incy)
-         import :: ik, sp
-         integer, parameter :: wp = sp
-         integer(ik), intent(in) :: n
-         real(wp), intent(in) :: a
-         real(wp), intent(in) :: x(*)
+      pure subroutine saxpy(n, alpha, x, incx, y, incy)
+         import :: sp, ik
+         real(sp), intent(in) :: x(*)
+         real(sp), intent(inout) :: y(*)
+         real(sp), intent(in) :: alpha
          integer(ik), intent(in) :: incx
-         real(wp), intent(inout) :: y(*)
          integer(ik), intent(in) :: incy
+         integer(ik), intent(in) :: n
       end subroutine saxpy
-      pure subroutine daxpy(n, a, x, incx, y, incy)
-         import :: ik, dp
-         integer, parameter :: wp = dp
-         integer(ik), intent(in) :: n
-         real(wp), intent(in) :: a
-         real(wp), intent(in) :: x(*)
+      pure subroutine daxpy(n, alpha, x, incx, y, incy)
+         import :: dp, ik
+         real(dp), intent(in) :: x(*)
+         real(dp), intent(inout) :: y(*)
+         real(dp), intent(in) :: alpha
          integer(ik), intent(in) :: incx
-         real(wp), intent(inout) :: y(*)
          integer(ik), intent(in) :: incy
+         integer(ik), intent(in) :: n
       end subroutine daxpy
-      pure subroutine caxpy(n, a, x, incx, y, incy)
-         import :: ik, sp
-         integer, parameter :: wp = sp
-         integer(ik), intent(in) :: n
-         complex(wp), intent(in) :: a
-         complex(wp), intent(in) :: x(*)
-         integer(ik), intent(in) :: incx
-         complex(wp), intent(inout) :: y(*)
-         integer(ik), intent(in) :: incy
-      end subroutine caxpy
-      pure subroutine zaxpy(n, a, x, incx, y, incy)
-         import :: ik, dp
-         integer, parameter :: wp = dp
-         integer(ik), intent(in) :: n
-         complex(wp), intent(in) :: a
-         complex(wp), intent(in) :: x(*)
-         integer(ik), intent(in) :: incx
-         complex(wp), intent(inout) :: y(*)
-         integer(ik), intent(in) :: incy
-      end subroutine zaxpy
    end interface blas_axpy
 
-   !> Scales a vector by a constant (BLAS level 1).
+   !> Performs the vector operation
+   !>
+   !>    x := alpha*x,
+   !>
+   !> where alpha is a scalar and x is a vector.
    interface blas_scal
-      pure subroutine sscal(n, a, x, incx)
-         import :: ik, sp
-         integer, parameter :: wp = sp
-         integer(ik), intent(in) :: n
-         real(wp), intent(in) :: a
-         real(wp), intent(inout) :: x(*)
+      pure subroutine sscal(n, alpha, x, incx)
+         import :: sp, ik
+         real(sp), intent(inout) :: x(*)
+         real(sp), intent(in) :: alpha
          integer(ik), intent(in) :: incx
+         integer(ik), intent(in) :: n
       end subroutine sscal
-      pure subroutine dscal(n, a, x, incx)
-         import :: ik, dp
-         integer, parameter :: wp = dp
-         integer(ik), intent(in) :: n
-         real(wp), intent(in) :: a
-         real(wp), intent(inout) :: x(*)
+      pure subroutine dscal(n, alpha, x, incx)
+         import :: dp, ik
+         real(dp), intent(inout) :: x(*)
+         real(dp), intent(in) :: alpha
          integer(ik), intent(in) :: incx
+         integer(ik), intent(in) :: n
       end subroutine dscal
-      pure subroutine cscal(n, a, x, incx)
-         import :: ik, sp
-         integer, parameter :: wp = sp
-         integer(ik), intent(in) :: n
-         complex(wp), intent(in) :: a
-         complex(wp), intent(inout) :: x(*)
-         integer(ik), intent(in) :: incx
-      end subroutine cscal
-      pure subroutine zscal(n, a, x, incx)
-         import :: ik, dp
-         integer, parameter :: wp = dp
-         integer(ik), intent(in) :: n
-         complex(wp), intent(in) :: a
-         complex(wp), intent(inout) :: x(*)
-         integer(ik), intent(in) :: incx
-      end subroutine zscal
-      pure subroutine csscal(n, a, x, incx)
-         import :: ik, sp
-         integer, parameter :: wp = sp
-         integer(ik), intent(in) :: n
-         real(wp), intent(in) :: a
-         complex(wp), intent(inout) :: x(*)
-         integer(ik), intent(in) :: incx
-      end subroutine csscal
-      pure subroutine zdscal(n, a, x, incx)
-         import :: ik, dp
-         integer, parameter :: wp = dp
-         integer(ik), intent(in) :: n
-         real(wp), intent(in) :: a
-         complex(wp), intent(inout) :: x(*)
-         integer(ik), intent(in) :: incx
-      end subroutine zdscal
    end interface blas_scal
 
-   !> Forms the dot product of two vectors (BLAS level 1).
+   !> Forms the dot product of two vectors
+   !>
+   !>    x**T*y,
+   !>
+   !> where x and y are vectors.
    interface blas_dot
       pure function sdot(n, x, incx, y, incy)
          import :: sp, ik
@@ -222,7 +184,12 @@ module multicharge_blas
       end function ddot
    end interface blas_dot
 
-   !> Performs one of the matrix-vector operations (BLAS level 2).
+   !> Performs one of the matrix-vector operations
+   !>
+   !>    y := alpha*A*x + beta*y,   or   y := alpha*A**T*x + beta*y,
+   !>
+   !> where alpha and beta are scalars, x and y are vectors and A is an
+   !> m by n matrix.
    interface blas_gemv
       pure subroutine sgemv(trans, m, n, alpha, a, lda, x, incx, beta, y, incy)
          import :: sp, ik
@@ -254,7 +221,12 @@ module multicharge_blas
       end subroutine dgemv
    end interface blas_gemv
 
-   !> Performs the symmetric matrix-vector operation (BLAS level 2).
+   !> Performs the matrix-vector  operation
+   !>
+   !>    y := alpha*A*x + beta*y,
+   !>
+   !> where alpha and beta are scalars, x and y are n element vectors and
+   !> A is an n by n symmetric matrix.
    interface blas_symv
       pure subroutine ssymv(uplo, n, alpha, a, lda, x, incx, beta, y, incy)
          import :: sp, ik
@@ -284,7 +256,16 @@ module multicharge_blas
       end subroutine dsymv
    end interface blas_symv
 
-   !> Performs one of the matrix-matrix operations (BLAS level 3).
+   !> Performs one of the matrix-matrix operations
+   !>
+   !>    C := alpha*op( A )*op( B ) + beta*C,
+   !>
+   !> where  op( X ) is one of
+   !>
+   !>    op( X ) = X   or   op( X ) = X**T,
+   !>
+   !> alpha and beta are scalars, and A, B and C are matrices, with op( A )
+   !> an m by k matrix,  op( B )  a  k by n matrix and  C an m by n matrix.
    interface blas_gemm
       pure subroutine sgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, &
             & beta, c, ldc)
@@ -326,153 +307,90 @@ module multicharge_blas
 contains
 
 
-! implementation of axpy wrappers
-pure subroutine mchrg_axpy_rsp(xvec, yvec, alpha)
-   integer, parameter :: wp = sp
-   real(wp), contiguous, intent(in) :: xvec(:)
-   real(wp), contiguous, intent(inout) :: yvec(:)
-   real(wp), intent(in), optional :: alpha
-   integer(ik) :: n
-   real(wp) :: a
+pure subroutine mchrg_saxpy(xvec, yvec, alpha)
+   real(sp), intent(in) :: xvec(:)
+   real(sp), intent(inout) :: yvec(:)
+   real(sp), intent(in), optional :: alpha
+   real(sp) :: a
+   integer(ik) :: incx, incy, n
+   if (present(alpha)) then
+      a = alpha
+   else
+      a = 1.0_sp
+   end if
+   incx = 1
+   incy = 1
    n = size(xvec)
-   a = 1.0_wp
-   if (present(alpha)) a = alpha
-   call blas_axpy(n, a, xvec, 1_ik, yvec, 1_ik)
-end subroutine mchrg_axpy_rsp
+   call blas_axpy(n, a, xvec, incx, yvec, incy)
+end subroutine mchrg_saxpy
 
 
-pure subroutine mchrg_axpy_csp(xvec, yvec, alpha)
-   integer, parameter :: wp = sp
-   complex(wp), contiguous, intent(in) :: xvec(:)
-   complex(wp), contiguous, intent(inout) :: yvec(:)
-   complex(wp), intent(in), optional :: alpha
-   integer(ik) :: n
-   complex(wp) :: a
+pure subroutine mchrg_daxpy(xvec, yvec, alpha)
+   real(dp), intent(in) :: xvec(:)
+   real(dp), intent(inout) :: yvec(:)
+   real(dp), intent(in), optional :: alpha
+   real(dp) :: a
+   integer(ik) :: incx, incy, n
+   if (present(alpha)) then
+      a = alpha
+   else
+      a = 1.0_dp
+   end if
+   incx = 1
+   incy = 1
    n = size(xvec)
-   a = 1.0_wp
-   if (present(alpha)) a = alpha
-   call blas_axpy(n, a, xvec, 1_ik, yvec, 1_ik)
-end subroutine mchrg_axpy_csp
+   call blas_axpy(n, a, xvec, incx, yvec, incy)
+end subroutine mchrg_daxpy
 
 
-pure subroutine mchrg_axpy_rdp(xvec, yvec, alpha)
-   integer, parameter :: wp = dp
-   real(wp), contiguous, intent(in) :: xvec(:)
-   real(wp), contiguous, intent(inout) :: yvec(:)
-   real(wp), intent(in), optional :: alpha
-   integer(ik) :: n
-   real(wp) :: a
+pure subroutine mchrg_sscal(alpha, xvec)
+   real(sp), intent(in) :: alpha
+   real(sp), intent(inout) :: xvec(:)
+   integer(ik) :: incx, n
+   incx = 1
    n = size(xvec)
-   a = 1.0_wp
-   if (present(alpha)) a = alpha
-   call blas_axpy(n, a, xvec, 1_ik, yvec, 1_ik)
-end subroutine mchrg_axpy_rdp
+   call blas_scal(n, alpha, xvec, incx)
+end subroutine mchrg_sscal
 
 
-pure subroutine mchrg_axpy_cdp(xvec, yvec, alpha)
-   integer, parameter :: wp = dp
-   complex(wp), contiguous, intent(in) :: xvec(:)
-   complex(wp), contiguous, intent(inout) :: yvec(:)
-   complex(wp), intent(in), optional :: alpha
-   integer(ik) :: n
-   complex(wp) :: a
+pure subroutine mchrg_dscal(alpha, xvec)
+   real(dp), intent(in) :: alpha
+   real(dp), intent(inout) :: xvec(:)
+   integer(ik) :: incx, n
+   incx = 1
    n = size(xvec)
-   a = 1.0_wp
-   if (present(alpha)) a = alpha
-   call blas_axpy(n, a, xvec, 1_ik, yvec, 1_ik)
-end subroutine mchrg_axpy_cdp
+   call blas_scal(n, alpha, xvec, incx)
+end subroutine mchrg_dscal
 
 
-! implementation of scal wrappers
-pure subroutine mchrg_scal_rsp(alpha, xvec)
-   integer, parameter :: wp = sp
-   real(wp), intent(in) :: alpha
-   real(wp), contiguous, intent(inout) :: xvec(:)
-   integer(ik) :: n
-   n = size(xvec)
-   call blas_scal(n, alpha, xvec, 1_ik)
-end subroutine mchrg_scal_rsp
-
-
-pure subroutine mchrg_scal_rcsp(alpha, xvec)
-   integer, parameter :: wp = sp
-   real(wp), intent(in) :: alpha
-   complex(wp), contiguous, intent(inout) :: xvec(:)
-   integer(ik) :: n
-   n = size(xvec)
-   call blas_scal(n, alpha, xvec, 1_ik)
-end subroutine mchrg_scal_rcsp
-
-
-pure subroutine mchrg_scal_csp(alpha, xvec)
-   integer, parameter :: wp = sp
-   complex(wp), intent(in) :: alpha
-   complex(wp), contiguous, intent(inout) :: xvec(:)
-   integer(ik) :: n
-   n = size(xvec)
-   call blas_scal(n, alpha, xvec, 1_ik)
-end subroutine mchrg_scal_csp
-
-
-pure subroutine mchrg_scal_rdp(alpha, xvec)
-   integer, parameter :: wp = dp
-   real(wp), intent(in) :: alpha
-   real(wp), contiguous, intent(inout) :: xvec(:)
-   integer(ik) :: n
-   n = size(xvec)
-   call blas_scal(n, alpha, xvec, 1_ik)
-end subroutine mchrg_scal_rdp
-
-
-pure subroutine mchrg_scal_rcdp(alpha, xvec)
-   integer, parameter :: wp = dp
-   real(wp), intent(in) :: alpha
-   complex(wp), contiguous, intent(inout) :: xvec(:)
-   integer(ik) :: n
-   n = size(xvec)
-   call blas_scal(n, alpha, xvec, 1_ik)
-end subroutine mchrg_scal_rcdp
-
-
-pure subroutine mchrg_scal_cdp(alpha, xvec)
-   integer, parameter :: wp = dp
-   complex(wp), intent(in) :: alpha
-   complex(wp), contiguous, intent(inout) :: xvec(:)
-   integer(ik) :: n
-   n = size(xvec)
-   call blas_scal(n, alpha, xvec, 1_ik)
-end subroutine mchrg_scal_cdp
-
-
-! implementation of dot wrappers
 function mchrg_sdot(xvec, yvec) result(dot_prod)
-   real(sp) :: dot_prod
    real(sp), intent(in) :: xvec(:)
    real(sp), intent(in) :: yvec(:)
+   real(sp) :: dot_prod
    integer(ik) :: incx, incy, n
-   incx = 1_ik
-   incy = 1_ik
+   incx = 1
+   incy = 1
    n = size(xvec)
    dot_prod = blas_dot(n, xvec, incx, yvec, incy)
 end function mchrg_sdot
 
 
 function mchrg_ddot(xvec, yvec) result(dot_prod)
-   real(dp) :: dot_prod
    real(dp), intent(in) :: xvec(:)
    real(dp), intent(in) :: yvec(:)
+   real(dp) :: dot_prod
    integer(ik) :: incx, incy, n
-   incx = 1_ik
-   incy = 1_ik
+   incx = 1
+   incy = 1
    n = size(xvec)
    dot_prod = blas_dot(n, xvec, incx, yvec, incy)
 end function mchrg_ddot
 
 
 function mchrg_sdot12(xvec, yvec) result(dot_prod)
-   real(sp) :: dot_prod
    real(sp), intent(in) :: xvec(:)
    real(sp), intent(in), contiguous, target :: yvec(:, :)
+   real(sp) :: dot_prod
    real(sp), pointer :: yptr(:)
    yptr(1:size(yvec)) => yvec
    dot_prod = dot(xvec, yptr)
@@ -480,9 +398,9 @@ end function mchrg_sdot12
 
 
 function mchrg_sdot21(xvec, yvec) result(dot_prod)
-   real(sp) :: dot_prod
    real(sp), intent(in), contiguous, target :: xvec(:, :)
    real(sp), intent(in) :: yvec(:)
+   real(sp) :: dot_prod
    real(sp), pointer :: xptr(:)
    xptr(1:size(xvec)) => xvec
    dot_prod = dot(xptr, yvec)
@@ -490,9 +408,9 @@ end function mchrg_sdot21
 
 
 function mchrg_sdot22(xvec, yvec) result(dot_prod)
-   real(sp) :: dot_prod
    real(sp), intent(in), contiguous, target :: xvec(:, :)
    real(sp), intent(in), contiguous, target :: yvec(:, :)
+   real(sp) :: dot_prod
    real(sp), pointer :: xptr(:), yptr(:)
    xptr(1:size(xvec)) => xvec
    yptr(1:size(yvec)) => yvec
@@ -501,9 +419,9 @@ end function mchrg_sdot22
 
 
 function mchrg_ddot12(xvec, yvec) result(dot_prod)
-   real(dp) :: dot_prod
    real(dp), intent(in) :: xvec(:)
    real(dp), intent(in), contiguous, target :: yvec(:, :)
+   real(dp) :: dot_prod
    real(dp), pointer :: yptr(:)
    yptr(1:size(yvec)) => yvec
    dot_prod = dot(xvec, yptr)
@@ -511,9 +429,9 @@ end function mchrg_ddot12
 
 
 function mchrg_ddot21(xvec, yvec) result(dot_prod)
-   real(dp) :: dot_prod
    real(dp), intent(in), contiguous, target :: xvec(:, :)
    real(dp), intent(in) :: yvec(:)
+   real(dp) :: dot_prod
    real(dp), pointer :: xptr(:)
    xptr(1:size(xvec)) => xvec
    dot_prod = dot(xptr, yvec)
@@ -521,9 +439,9 @@ end function mchrg_ddot21
 
 
 function mchrg_ddot22(xvec, yvec) result(dot_prod)
-   real(dp) :: dot_prod
    real(dp), intent(in), contiguous, target :: xvec(:, :)
    real(dp), intent(in), contiguous, target :: yvec(:, :)
+   real(dp) :: dot_prod
    real(dp), pointer :: xptr(:), yptr(:)
    xptr(1:size(xvec)) => xvec
    yptr(1:size(yvec)) => yvec
@@ -531,7 +449,6 @@ function mchrg_ddot22(xvec, yvec) result(dot_prod)
 end function mchrg_ddot22
 
 
-! implementation of gemv wrappers
 subroutine mchrg_sgemv312(amat, xvec, yvec, alpha, beta, trans)
    real(sp), intent(in), contiguous, target :: amat(:, :, :)
    real(sp), intent(in) :: xvec(:)
@@ -544,9 +461,9 @@ subroutine mchrg_sgemv312(amat, xvec, yvec, alpha, beta, trans)
    if (present(trans)) then
       tra = trans
    else
-      tra = 'n'
+      tra = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1)*size(amat, 2), 1:size(amat, 3)) => amat
       yptr(1:size(yvec, 1)*size(yvec, 2)) => yvec
    else
@@ -569,9 +486,9 @@ subroutine mchrg_sgemv321(amat, xvec, yvec, alpha, beta, trans)
    if (present(trans)) then
       tra = trans
    else
-      tra = 'n'
+      tra = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1), 1:size(amat, 2)*size(amat, 3)) => amat
       xptr(1:size(xvec, 1)*size(xvec, 2)) => xvec
    else
@@ -594,9 +511,9 @@ subroutine mchrg_dgemv312(amat, xvec, yvec, alpha, beta, trans)
    if (present(trans)) then
       tra = trans
    else
-      tra = 'n'
+      tra = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1)*size(amat, 2), 1:size(amat, 3)) => amat
       yptr(1:size(yvec, 1)*size(yvec, 2)) => yvec
    else
@@ -604,7 +521,7 @@ subroutine mchrg_dgemv312(amat, xvec, yvec, alpha, beta, trans)
       yptr(1:size(yvec, 1) * size(yvec, 2)) => yvec
    end if
    call gemv(aptr, xvec, yptr, alpha, beta, tra)
-end subroutine
+end subroutine mchrg_dgemv312
 
 
 subroutine mchrg_dgemv321(amat, xvec, yvec, alpha, beta, trans)
@@ -619,9 +536,9 @@ subroutine mchrg_dgemv321(amat, xvec, yvec, alpha, beta, trans)
    if (present(trans)) then
       tra = trans
    else
-      tra = 'n'
+      tra = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1), 1:size(amat, 2)*size(amat, 3)) => amat
       xptr(1:size(xvec, 1)*size(xvec, 2)) => xvec
    else
@@ -655,7 +572,7 @@ pure subroutine mchrg_sgemv(amat, xvec, yvec, alpha, beta, trans)
    if (present(trans)) then
       tra = trans
    else
-      tra = 'n'
+      tra = "n"
    end if
    incx = 1_ik
    incy = 1_ik
@@ -689,7 +606,7 @@ pure subroutine mchrg_dgemv(amat, xvec, yvec, alpha, beta, trans)
    if (present(trans)) then
       tra = trans
    else
-      tra = 'n'
+      tra = "n"
    end if
    incx = 1_ik
    incy = 1_ik
@@ -700,17 +617,17 @@ pure subroutine mchrg_dgemv(amat, xvec, yvec, alpha, beta, trans)
 end subroutine mchrg_dgemv
 
 
-! implementation of symv wrappers
-pure subroutine mchrg_ssymv(amat, xvec, yvec, uplo, alpha, beta)
+pure subroutine mchrg_ssymv(amat, xvec, yvec, uplo, alpha, beta, n)
    real(sp), intent(in) :: amat(:, :)
    real(sp), intent(in) :: xvec(:)
    real(sp), intent(inout) :: yvec(:)
    character(len=1), intent(in), optional :: uplo
    real(sp), intent(in), optional :: alpha
    real(sp), intent(in), optional :: beta
+   integer, intent(in), optional :: n
    character(len=1) :: ula
    real(sp) :: a, b
-   integer(ik) :: incx, incy, n, lda
+   integer(ik) :: incx, incy, nn, lda
    if (present(alpha)) then
       a = alpha
    else
@@ -724,26 +641,31 @@ pure subroutine mchrg_ssymv(amat, xvec, yvec, uplo, alpha, beta)
    if (present(uplo)) then
       ula = uplo
    else
-      ula = 'u'
+      ula = "u"
    end if
    incx = 1_ik
    incy = 1_ik
    lda = max(1, size(amat, 1))
-   n = size(amat, 2)
-   call blas_symv(ula, n, a, amat, lda, xvec, incx, b, yvec, incy)
+   if (present(n)) then
+      nn = n
+   else
+      nn = size(amat, 2)
+   end if
+   call blas_symv(ula, nn, a, amat, lda, xvec, incx, b, yvec, incy)
 end subroutine mchrg_ssymv
 
 
-pure subroutine mchrg_dsymv(amat, xvec, yvec, uplo, alpha, beta)
+pure subroutine mchrg_dsymv(amat, xvec, yvec, uplo, alpha, beta, n)
    real(dp), intent(in) :: amat(:, :)
    real(dp), intent(in) :: xvec(:)
    real(dp), intent(inout) :: yvec(:)
    character(len=1), intent(in), optional :: uplo
    real(dp), intent(in), optional :: alpha
    real(dp), intent(in), optional :: beta
+   integer, intent(in), optional :: n
    character(len=1) :: ula
    real(dp) :: a, b
-   integer(ik) :: incx, incy, n, lda
+   integer(ik) :: incx, incy, nn, lda
    if (present(alpha)) then
       a = alpha
    else
@@ -757,17 +679,20 @@ pure subroutine mchrg_dsymv(amat, xvec, yvec, uplo, alpha, beta)
    if (present(uplo)) then
       ula = uplo
    else
-      ula = 'u'
+      ula = "u"
    end if
    incx = 1_ik
    incy = 1_ik
    lda = max(1, size(amat, 1))
-   n = size(amat, 2)
-   call blas_symv(ula, n, a, amat, lda, xvec, incx, b, yvec, incy)
+   if (present(n)) then
+      nn = n
+   else
+      nn = size(amat, 2)
+   end if
+   call blas_symv(ula, nn, a, amat, lda, xvec, incx, b, yvec, incy)
 end subroutine mchrg_dsymv
 
 
-! implementation of gemm wrappers
 pure subroutine mchrg_sgemm(amat, bmat, cmat, transa, transb, alpha, beta)
    real(sp), intent(in) :: amat(:, :)
    real(sp), intent(in) :: bmat(:, :)
@@ -792,14 +717,14 @@ pure subroutine mchrg_sgemm(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transa)) then
       tra = transa
    else
-      tra = 'n'
+      tra = "n"
    end if
    if (present(transb)) then
       trb = transb
    else
-      trb = 'n'
+      trb = "n"
    end if
-   if ((tra.eq.'n'.or.tra.eq.'N')) then
+   if ((tra=="n".or.tra=="N")) then
       k = size(amat, 2)
    else
       k = size(amat, 1)
@@ -837,14 +762,14 @@ pure subroutine mchrg_dgemm(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transa)) then
       tra = transa
    else
-      tra = 'n'
+      tra = "n"
    end if
    if (present(transb)) then
       trb = transb
    else
-      trb = 'n'
+      trb = "n"
    end if
-   if ((tra.eq.'n'.or.tra.eq.'N')) then
+   if ((tra=="n".or.tra=="N")) then
       k = size(amat, 2)
    else
       k = size(amat, 1)
@@ -871,9 +796,9 @@ subroutine mchrg_sgemm323(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transa)) then
       tra = transa
    else
-      tra = 'n'
+      tra = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1)*size(amat, 2), 1:size(amat, 3)) => amat
    else
       aptr(1:size(amat, 1), 1:size(amat, 2)*size(amat, 3)) => amat
@@ -896,9 +821,9 @@ subroutine mchrg_sgemm233(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transb)) then
       trb = transb
    else
-      trb = 'n'
+      trb = "n"
    end if
-   if (any(trb == ['n', 'N'])) then
+   if (any(trb == ["n", "N"])) then
       bptr(1:size(bmat, 1), 1:size(bmat, 2)*size(bmat, 3)) => bmat
    else
       bptr(1:size(bmat, 1)*size(bmat, 2), 1:size(bmat, 3)) => bmat
@@ -921,19 +846,19 @@ subroutine mchrg_sgemm332(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transa)) then
       tra = transa
    else
-      tra = 'n'
+      tra = "n"
    end if
    if (present(transb)) then
       trb = transb
    else
-      trb = 'n'
+      trb = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1), 1:size(amat, 2)*size(amat, 3)) => amat
    else
       aptr(1:size(amat, 1)*size(amat, 2), 1:size(amat, 3)) => amat
    end if
-   if (any(trb == ['n', 'N'])) then
+   if (any(trb == ["n", "N"])) then
       bptr(1:size(bmat, 1)*size(bmat, 2), 1:size(bmat, 3)) => bmat
    else
       bptr(1:size(bmat, 1), 1:size(bmat, 2)*size(bmat, 3)) => bmat
@@ -955,9 +880,9 @@ subroutine mchrg_dgemm323(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transa)) then
       tra = transa
    else
-      tra = 'n'
+      tra = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1)*size(amat, 2), 1:size(amat, 3)) => amat
    else
       aptr(1:size(amat, 1), 1:size(amat, 2)*size(amat, 3)) => amat
@@ -980,9 +905,9 @@ subroutine mchrg_dgemm233(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transb)) then
       trb = transb
    else
-      trb = 'n'
+      trb = "n"
    end if
-   if (any(trb == ['n', 'N'])) then
+   if (any(trb == ["n", "N"])) then
       bptr(1:size(bmat, 1), 1:size(bmat, 2)*size(bmat, 3)) => bmat
    else
       bptr(1:size(bmat, 1)*size(bmat, 2), 1:size(bmat, 3)) => bmat
@@ -1005,19 +930,19 @@ subroutine mchrg_dgemm332(amat, bmat, cmat, transa, transb, alpha, beta)
    if (present(transa)) then
       tra = transa
    else
-      tra = 'n'
+      tra = "n"
    end if
    if (present(transb)) then
       trb = transb
    else
-      trb = 'n'
+      trb = "n"
    end if
-   if (any(tra == ['n', 'N'])) then
+   if (any(tra == ["n", "N"])) then
       aptr(1:size(amat, 1), 1:size(amat, 2)*size(amat, 3)) => amat
    else
       aptr(1:size(amat, 1)*size(amat, 2), 1:size(amat, 3)) => amat
    end if
-   if (any(trb == ['n', 'N'])) then
+   if (any(trb == ["n", "N"])) then
       bptr(1:size(bmat, 1)*size(bmat, 2), 1:size(bmat, 3)) => bmat
    else
       bptr(1:size(bmat, 1), 1:size(bmat, 2)*size(bmat, 3)) => bmat

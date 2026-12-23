@@ -55,10 +55,10 @@ subroutine local_charge(ncoord_en, mol, trans, qloc, dqlocdr, dqlocdL, &
    real(wp), intent(out) :: qloc(:)
 
    !> Optional derivative of local atomic partial charges w.r.t. atomic positions
-   real(wp), intent(out), optional :: dqlocdr(3, mol%nat, mol%nat)
+   real(wp), intent(out), optional :: dqlocdr(:, :, :)
 
    !> Optional derivative of local atomic partial charges w.r.t. lattice vectors
-   real(wp), intent(out), optional :: dqlocdL(3, 3, mol%nat)
+   real(wp), intent(out), optional :: dqlocdL(:, :, :)
 
    !> Multicharge neighborlist type
    type(csr_list), intent(in), optional :: list

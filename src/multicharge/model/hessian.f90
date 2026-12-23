@@ -120,7 +120,7 @@ module procedure get_electrostatic_hessian_list
    call timer%push("inverse")
    select type (solver)
    class is (cg_solver)
-      call get_inverse_list(mol, solver, cache, list, error, unit, hessian%list)
+      call get_inverse_list(mol, solver, cache, list, error, hessian%list)
    end select
    call timer%pop
    if (allocated(error)) return
@@ -698,15 +698,14 @@ module procedure get_external_hessian_dense
       return
    end if
 
-   call get_adjoint_vector(mol, solver, cache, error, dfdq, padj, unit=unit, &
-      & verbosity=verbosity)
+   call get_adjoint_vector(mol, solver, cache, error, dfdq, padj)
    if (allocated(error)) return
 
    ! External gradient by adjoint contraction
    if (present(gradient) .and. present(sigma)) then
-      call self%get_capacitance_derivs(mol, cache)
-      call self%get_grad(mol, cache, padj(:mol%nat), gradient, sigma, &
+      call self%get_grad(mol, cache, padj(:mol%nat), gradient, sigma, error, &
          & alpha=-1.0_wp, beta=1.0_wp)
+      if (allocated(error)) return
    end if
 
    allocate(dqdr(3, mol%nat, mol%nat))
@@ -721,8 +720,8 @@ module procedure get_external_hessian_dense
    if (allocated(error)) return
 
    ! Mixed derivatives of the Lagrangian, G^T = d2f/dRdq - dA/dR*p
-   call new_partial_derivs(mol, size(padj), cache, dafdr=.true.)
-   call self%get_coulomb_derivs(mol, size(padj), cache, alpha=-1.0_wp, &
+   call new_partial_derivs(mol, cache, dafdr=.true.)
+   call self%get_coulomb_derivs(mol, cache, alpha=-1.0_wp, &
       & p=padj(:mol%nat), dadr=cache%dafdr, dadL=cache%dafdL)
    if (present(dfdrdq)) cache%dafdr = cache%dafdr + dfdrdq
 
@@ -799,27 +798,26 @@ module procedure get_external_hessian_list
    ! Adjoint vector p = S df/dq and optional response of the charge constraint
    call timer%push("adjoint")
    ! The solves with J only read its upper triangle on the list of the update
-   call get_adjoint_vector(mol, solver, cache, error, dfdq, padj, hessian%list, &
-      & unit, verbosity)
+   call get_adjoint_vector(mol, solver, cache, error, dfdq, padj, hessian%list)
    if (.not. allocated(error) .and. has_d2f) then
       call get_constraint_response(mol, solver, cache, hessian%list, d2fdq2, &
-         & d2fdq2_list, fuvec, tvec, print_unit, error)
+         & d2fdq2_list, fuvec, tvec, error)
    end if
    call timer%pop
    if (allocated(error)) return
 
    ! External gradient by adjoint contraction on the list of the update
    if (present(gradient) .and. present(sigma)) then
-      call self%get_capacitance_derivs(mol, cache, hessian%list)
-      call self%get_grad(mol, cache, padj(:mol%nat), gradient, sigma, &
+      call self%get_grad(mol, cache, padj(:mol%nat), gradient, sigma, error, &
          & alpha=-1.0_wp, beta=1.0_wp, list=hessian%list)
+      if (allocated(error)) return
    end if
 
    call print_hessian_header(print_unit, verbosity_hess)
    call timer%push("dabdr")
    call ensure_partial_derivs(self, mol, cache, list)
-   call new_partial_derivs(mol, mol%nat, cache, list, dafdr=.true.)
-   call self%get_coulomb_derivs(mol, mol%nat, cache, alpha=-1.0_wp, p=padj, &
+   call new_partial_derivs(mol, cache, list, dafdr=.true.)
+   call self%get_coulomb_derivs(mol, cache, alpha=-1.0_wp, p=padj(:mol%nat), &
       & list=list, dadrlist=cache%dafdrlist, dadL=cache%dafdL)
    if (has_dfdr) call add_list_derivs(mol%nat, list, cache%dafdrlist, &
       & dfdrdq_list, dfdrdq)
@@ -828,7 +826,7 @@ module procedure get_external_hessian_list
    call timer%push("inverse")
    select type (solver)
    class is (cg_solver)
-      call get_inverse_list(mol, solver, cache, list, error, unit, hessian%list)
+      call get_inverse_list(mol, solver, cache, list, error, hessian%list)
    end select
    call timer%pop
    if (allocated(error)) return
@@ -880,7 +878,7 @@ module procedure get_external_hessian_list
 
    ! Second derivatives of p^T (X - A*q) at fixed charges and adjoint vector
    call timer%push("explicit")
-   call self%get_explicit_hessian(mol, cache, padj, hessian, error, list, &
+   call self%get_explicit_hessian(mol, cache, padj(:mol%nat), hessian, error, list, &
       & elst=elst, alpha=-1.0_wp, beta=1.0_wp)
    call timer%pop
    call timer%pop
@@ -1008,7 +1006,7 @@ end subroutine add_list_derivs
 
 !> Response of the charge constraint to an external function
 subroutine get_constraint_response(mol, solver, cache, list, d2fdq2, &
-   & d2fdq2_list, fuvec, tvec, unit, error)
+   & d2fdq2_list, fuvec, tvec, error)
 
    !> Molecular structure data
    type(structure_type), intent(in) :: mol
@@ -1017,10 +1015,10 @@ subroutine get_constraint_response(mol, solver, cache, list, d2fdq2, &
    class(mchrg_solver_type), intent(in) :: solver
 
    !> Cache with the coefficient matrix on the list and the constraint response
-   type(mchrg_cache), intent(in) :: cache
+   type(mchrg_cache), intent(in), target :: cache
 
    !> Sorted list of the update with the coefficient matrix on its upper triangle
-   type(csr_list), intent(in) :: list
+   type(csr_list), intent(in), target :: list
 
    !> Second derivative w.r.t. atomic charges on the upper triangle of its list
    real(wp), intent(in), contiguous :: d2fdq2(:)
@@ -1034,24 +1032,16 @@ subroutine get_constraint_response(mol, solver, cache, list, d2fdq2, &
    !> Response t = A^-1 F u
    real(wp), allocatable, intent(out) :: tvec(:)
 
-   !> Output unit
-   integer, intent(in) :: unit
-
    !> Error handling
    type(error_type), allocatable, intent(out) :: error
 
-   integer :: iat
+   class(trialprod), allocatable :: tprod
 
    allocate(fuvec(mol%nat), tvec(mol%nat))
-   call spsymv_csr(mol%nat, d2fdq2, d2fdq2_list%inl, d2fdq2_list%nlat, cache%uvec, &
-      & fuvec, uplo='U')
+   call csr_matvec(mol%nat, d2fdq2, d2fdq2_list, cache%uvec, fuvec)
 
-   ! Diagonal guess of the CG solve
-   do iat = 1, mol%nat
-      tvec(iat) = fuvec(iat) / (cache%alist(list%inl(iat)) + eps)
-   end do
-   call solver%solve(alist=cache%alist, xvec=fuvec, vrhs=tvec, list=list, &
-      & new_unit=unit, error=error)
+   call new_trialprod(tprod, cache, list)
+   call solver%solve(tprod, fuvec, tvec, error)
 
 end subroutine get_constraint_response
 
@@ -1119,11 +1109,17 @@ module procedure get_numhess_packed
    if (periodic) lattice_orig(:, :) = mol%lattice
 
    ! Evaluate the unperturbed system
-   call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, trans)
-   call self%update(mol, cache, trans, list)
+   call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, trans, &
+      & error)
+   if (allocated(error)) return
+
+   call self%update(mol, error, cache, trans, list=list)
+   if (allocated(error)) return
+
    call self%solve(mol, solver, cache, error, energy=energy, qvec=qvec, list=list, &
       & unit=unit, verbosity=verbosity)
    if (allocated(error)) return
+
    call self%get_electrostatic_gradient(mol, cache, error, grad, sigma, list, &
       & unit, verbosity)
    if (allocated(error)) return
@@ -1282,27 +1278,34 @@ subroutine get_displaced_gradient(self, mol, solver, error, gradient, sigma, &
    gradient(:, :) = 0.0_wp
    sigma(:, :) = 0.0_wp
 
-   call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, trans)
+   call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, trans, &
+      & error)
+   if (allocated(error)) return
 
    if (present(list)) then
       allocate(list_work)
-      if (any(mol%periodic)) then
+      if (any(mol%periodic) .and. .not. allocated(list%nltr)) then
          call new_csr_list(list_work, screen, mol, error, cache%wsc, list%cutoff, &
-            & complete=.true.)
+            & complete=list%complete)
          if (allocated(error)) return
-         call sort_neighborlist(list_work, cache%wsc)
+
+         if (list%complete) call sort_neighborlist(list_work, cache%wsc)
       else
          call new_csr_list(list_work, screen, mol, error, cutoff=list%cutoff, &
-            & complete=.true.)
+            & complete=list%complete)
          if (allocated(error)) return
-         call sort_neighborlist(list_work)
+
+         if (list%complete) call sort_neighborlist(list_work)
       end if
    end if
 
-   call self%update(mol, cache, trans, list_work)
+   call self%update(mol, error, cache, trans, list=list_work)
+   if (allocated(error)) return
+
    call self%solve(mol, solver, cache, error, list=list_work, unit=unit, &
       & verbosity=verbosity)
    if (allocated(error)) return
+
    call self%get_electrostatic_gradient(mol, cache, error, gradient, sigma, &
       & list_work, unit, verbosity)
 

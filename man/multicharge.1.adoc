@@ -10,6 +10,8 @@ multicharge - Atomic partial charge model.
 
 == Description
 Electronegativity equilibration model for atomic partial charges.
+Supports molecular (0D) and periodic systems in 1D (wires), 2D (slabs), and 3D (crystals) across all periodicity masks.
+For 1D and 2D periodic systems, the standard EEQ model uses exact reduced-dimensional Ewald summation and requires a neutral unit cell (`--charge 0`), whereas the EEQBC model uses screened direct-space lattice summation and supports both neutral and charged periodic unit cells.
 
 
 == Options
@@ -23,33 +25,47 @@ Hint for the format of the input file
 *-c, -charge, --charge* _value_::
 Provide the molecular charge
 
+*-e, -efield, --efield* _x_,_y_,_z_::
+Provide the external electric field in atomic units
+
 *-solver, --solver* _type_::
-Provide the partial charge solver: 'cg' or 'direct' (default)
+Provide the partial charge solver: 'cg' or 'direct' (default, 'cg' with the neighbour list)
 
 *-it, -maxiter, --maxiter* _int_::
 Provide the maximal number of CG iterations
 
+*-acc, --acc* _real_::
+Factor scaling the CG residual tolerance of 1.0e-12 (default: 1.0)
+
 *-tol, -tolerance, --tolerance* _real_::
-Provide the tolerance of the solver
+Absolute CG residual tolerance, not compatible with *--acc*
 
-*-g, -eg, -grad, --grad, -egrad, --egrad*::
-Evaluate molecular energy gradient and virial
-
-*-qg, -qgrad, --qgrad*::
-Evaluate molecular charge gradient and virial
+*-invtol, --invtol* _real_::
+Tolerance of the inverse on the neighbour list (default: 1.0e-11)
 
 *-list, -nlist, --nlist*::
-Use neighborlist for solver (not compatible with charge gradient)
+Use the sparse neighbour list with the cg solver (eeqbc only)
 
 *-cut, -cutoff, --cutoff* _real_::
-Cutoff for neighborlist generation in Bohrs (default: 29.0 Bohr, 33.0 Bohr
-with charge gradient or Hessian)
+Neighbour list cutoff in Bohr (default: 29.0, 33.0 with charge gradient or Hessian)
+
+*-g, -eg, -grad, --grad, -egrad, --egrad*::
+Evaluate molecular energy gradient and virial.
+
+*-qg, -qgrad, --qgrad*::
+Evaluate molecular charge gradient and virial.
+
+*-hess, --hess*::
+Evaluate the analytical Hessian and strain Hessian (periodic systems only without neighbour list)
+
+*-numhess, --numhess*::
+Evaluate the semi-numerical Hessian and pressure tensor
 
 *-v, -verbose, --verbose*::
-Show more output
+Show more
 
 *-s, -silent, --silent*::
-Show less output
+Show less
 
 *-j, -json, --json*::
 Provide output in JSON format to the file 'multicharge.json'
