@@ -1608,7 +1608,7 @@ subroutine test_explicit_hessian(error, mol, model, alpha, beta, nlcutoff, pvec)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
-   call model%get_trans(mol, trans, error)
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -1849,7 +1849,7 @@ subroutine test_implicit_hessian(error, mol, model, nlcutoff)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
-   call model%get_trans(mol, trans, error)
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -1980,7 +1980,7 @@ subroutine test_hessian(error, mol, model)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
-   call model%get_trans(mol, trans, error)
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
    if (allocated(error)) return
 
    ndim = 3*mol%nat
@@ -2144,7 +2144,7 @@ subroutine test_external_hessian(error, mol, model)
    call new_mchrg_solver(solver, solver_input, error)
    if (allocated(error)) return
 
-   call model%get_trans(mol, trans, error)
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
    if (allocated(error)) return
 
    allocate(list, qlist, rlist)

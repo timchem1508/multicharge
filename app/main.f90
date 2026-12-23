@@ -17,6 +17,7 @@ program main
    use, intrinsic :: iso_fortran_env, only : output_unit, error_unit, input_unit
    use mctc_csrlist, only : csr_list, new_csr_list, distance_screening, &
       & sort_neighborlist
+   use mctc_cutoff, only : get_lattice_points
    use mctc_env, only : error_type, fatal_error, get_argument, wp, timer_type, &
       & format_time
    use mctc_io, only : structure_type, read_structure, filetype, get_filetype
@@ -129,7 +130,7 @@ program main
    end if
    call check_error(error)
 
-   call model%get_trans(mol, trans, error, list)
+   call get_lattice_points(mol%periodic, mol%lattice, model%ncoord%cutoff, trans, error)
    call check_error(error)
    call timer%pop
 

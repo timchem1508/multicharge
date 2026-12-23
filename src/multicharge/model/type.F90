@@ -24,7 +24,6 @@
 module multicharge_model_type
    use, intrinsic :: iso_fortran_env, only : output_unit
    use mctc_csrlist, only : csr_list, find_lower_start, spsymv_csr, spmm_csr
-   use mctc_cutoff, only : get_lattice_points
    use mctc_env, only : timer_type, format_time, error_type, wp, i8, ik => IK
    use mctc_io, only : structure_type
    use mctc_io_structure_atomsort, only : get_spatial_order
@@ -132,9 +131,6 @@ module multicharge_model_type
 
       !> Calculate local charges from electronegativity weighted CN
       procedure :: local_charge
-
-      !> Lattice translations of the lattice sums
-      procedure :: get_trans
 
       !> Update cache
       procedure(update), deferred :: update
@@ -1182,37 +1178,6 @@ subroutine new_trialprod(tprod, cache, list)
    tprod%cache => cache
 
 end subroutine new_trialprod
-
-
-!> Lattice translations of the lattice sums, a neighbour list already holds them
-subroutine get_trans(self, mol, trans, error, list)
-
-   !> Electronegativity-equilibration model
-   class(mchrg_model_type), intent(in) :: self
-
-   !> Molecular structure data
-   type(structure_type), intent(in) :: mol
-
-   !> Lattice translations, only the origin for molecules
-   real(wp), allocatable, intent(out) :: trans(:, :)
-
-   !> Error handling
-   type(error_type), allocatable, intent(out) :: error
-
-   !> Optional CSR neighbour list
-   type(csr_list), intent(in), optional :: list
-
-   if (present(list)) then
-      if (allocated(list%trans)) then
-         trans = list%trans
-         return
-      end if
-   end if
-
-   call get_lattice_points(mol%periodic, mol%lattice, self%ncoord%cutoff, trans, &
-      & error)
-
-end subroutine get_trans
 
 
 !> Local charges from the electronegativity weighted CN

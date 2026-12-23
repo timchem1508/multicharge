@@ -19,6 +19,7 @@
 !> High-level interface to the charge models
 module multicharge_charge
    use, intrinsic :: iso_fortran_env, only : output_unit
+   use mctc_cutoff, only : get_lattice_points
    use mctc_env, only : error_type, wp
    use mctc_io, only : structure_type
    use mctc_csrlist, only : csr_list
@@ -152,7 +153,8 @@ subroutine prepare_cache(mchrg_model, mol, error, cache, qcp, list)
    end if
    if (updated) return
 
-   call mchrg_model%get_trans(mol, trans, error, list)
+   call get_lattice_points(mol%periodic, mol%lattice, mchrg_model%ncoord%cutoff, &
+      & trans, error)
    if (allocated(error)) return
 
    call mchrg_model%update(mol, error, cache, trans, qcp=qcp, list=list)
@@ -335,7 +337,8 @@ subroutine get_charges_legacy(mchrg_model, mol, error, qvec, dqdr, dqdL, cache)
 
    call new_direct_solver(solver, direct_input())
 
-   call mchrg_model%get_trans(mol, trans, error)
+   call get_lattice_points(mol%periodic, mol%lattice, mchrg_model%ncoord%cutoff, &
+      & trans, error)
    if (allocated(error)) return
 
    call mchrg_model%update(mol, error, work, trans, qcp=grad)
